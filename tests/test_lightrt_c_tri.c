@@ -6349,6 +6349,122 @@ static void test_tlas_edge_cases2(void) {
     }
 }
 
+/* lrt_tri_intersect_n_window and the multi-hit walk.
+ * A random triangle soup with duplicated and near-duplicated triangles, hit
+ * from far away (t ~ 50) by rays aimed close to vertices, where triangles touch
+ * their BVH boxes: a window pruned exactly at its limit would skip closer hits
+ * whose box entry rounds a few ULPs past them. Checks, for every build quality:
+ *  - the window list equals the full lrt_tri_intersect_n list cut at the window;
+ *  - lrt_tri_intersect_n on BVH4 (SSE 4-child node test when compiled in) and
+ *    on BVH8 (scalar node test) report the same hits. */
+static uint32_t g_win_seed = 12345u;
+static float win_rnd(void) {
+    g_win_seed = g_win_seed * 1664525u + 1013904223u;
+    return (float)(g_win_seed >> 8) * (1.0f / 16777216.0f);
+}
+
+static int hit_less(const lrt_hit *a, const lrt_hit *b) {
+    if (a->t != b->t) return a->t < b->t;
+    return a->prim_id < b->prim_id;
+}
+
+static void sort_hits(lrt_hit *h, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        lrt_hit x = h[i];
+        size_t j = i;
+        while (j > 0 && hit_less(&x, &h[j - 1])) { h[j] = h[j - 1]; j--; }
+        h[j] = x;
+    }
+}
+
+static void test_intersect_n_window(void) {
+    enum { NTRI = 3000, NRAY = 40000, MAXH = 64 };
+    float *v = (float *)malloc(sizeof(float) * 9 * NTRI);
+    CHECK(v != NULL, "intersect_n_window: alloc");
+    if (!v) return;
+    g_win_seed = 12345u;
+    for (int i = 0; i < NTRI; i++) {
+        float *tri = v + 9 * i;
+        if (i % 3 == 2) { /* a duplicate or near duplicate of the previous one */
+            memcpy(tri, tri - 9, sizeof(float) * 9);
+            if (i % 2) tri[2] += 1.0e-5f;
+        } else {
+            const float c[3] = {win_rnd(), win_rnd(), win_rnd()};
+            for (int k = 0; k < 9; k++) tri[k] = c[k % 3] + (win_rnd() - 0.5f) * 0.2f;
+        }
+    }
+    const lrt_tri_quality qs[3] = {LRT_TRI_BUILD_FAST, LRT_TRI_BUILD_DEFAULT,
+                                   LRT_TRI_BUILD_HQ};
+    for (int qi = 0; qi < 3; qi++) {
+        lrt_tri_build_options o4 = {.quality = qs[qi], .layout = LRT_TRI_LAYOUT_BVH4};
+        lrt_tri_build_options o8 = {.quality = qs[qi], .layout = LRT_TRI_LAYOUT_BVH8};
+        lrt_tri_scene *s4 = lrt_tri_scene_build(v, NTRI, &o4, NULL);
+        lrt_tri_scene *s8 = lrt_tri_scene_build(v, NTRI, &o8, NULL);
+        CHECK(s4 && s8, "intersect_n_window: build failed (quality %d)", (int)qs[qi]);
+        if (!s4 || !s8) {
+            lrt_tri_scene_free(s4);
+            lrt_tri_scene_free(s8);
+            continue;
+        }
+        size_t bad_window = 0, bad_layout = 0;
+        for (int r = 0; r < NRAY; r++) {
+            const int graze = r % 2 == 1; /* nearly parallel to the surface hit */
+            const size_t vtx = (size_t)(win_rnd() * (float)(3 * NTRI - 1));
+            float target[3], d[3];
+            for (int k = 0; k < 3; k++)
+                target[k] = v[vtx * 3 + k] + (win_rnd() - 0.5f) * 1.0e-4f;
+            const float a = win_rnd() * 6.2831853f;
+            const float h = graze ? (win_rnd() - 0.5f) * 0.5f : (win_rnd() - 0.5f) * 60.0f;
+            lrt_ray ray;
+            memset(&ray, 0, sizeof(ray));
+            ray.org[0] = target[0] + cosf(a) * 50.0f;
+            ray.org[1] = target[1] + sinf(a) * 50.0f;
+            ray.org[2] = target[2] + h;
+            for (int k = 0; k < 3; k++) d[k] = target[k] - ray.org[k];
+            const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            for (int k = 0; k < 3; k++) ray.dir[k] = d[k] / len;
+            ray.tmin = 0.0f;
+            ray.tmax = 1.0e30f;
+            lrt_hit full[MAXH], win[MAXH], full8[MAXH];
+            const size_t nf = lrt_tri_intersect_n(s4, &ray, full, MAXH);
+            const size_t n8 = lrt_tri_intersect_n(s8, &ray, full8, MAXH);
+            if (nf < MAXH && n8 < MAXH) {
+                lrt_hit x4[MAXH];
+                memcpy(x4, full, sizeof(lrt_hit) * nf);
+                sort_hits(x4, nf);
+                sort_hits(full8, n8);
+                int same = nf == n8;
+                for (size_t k = 0; same && k < nf; k++)
+                    same = x4[k].prim_id == full8[k].prim_id && x4[k].t == full8[k].t;
+                bad_layout += !same;
+            }
+            const float rels[2] = {0.0f, 1.0e-4f};
+            for (int ri = 0; ri < 2; ri++) {
+                const float rel = rels[ri];
+                const size_t nw = lrt_tri_intersect_n_window(s4, &ray, win, MAXH, rel, 1.0e-6f);
+                size_t expect = 0;
+                if (nf > 0) {
+                    const float w0 = fabsf(full[0].t) * rel;
+                    const float limit = full[0].t + (w0 < 1.0e-6f ? 1.0e-6f : w0);
+                    while (expect < nf && full[expect].t <= limit) expect++;
+                }
+                int same = nw == expect;
+                for (size_t k = 0; same && k < nw; k++)
+                    same = win[k].prim_id == full[k].prim_id && win[k].t == full[k].t &&
+                           win[k].u == full[k].u && win[k].v == full[k].v;
+                bad_window += !same;
+            }
+        }
+        CHECK(bad_window == 0, "intersect_n_window (quality %d): %zu lists differ "
+              "from the full list cut at the window", (int)qs[qi], bad_window);
+        CHECK(bad_layout == 0, "intersect_n bvh4 vs bvh8 (quality %d): %zu rays "
+              "report different hits", (int)qs[qi], bad_layout);
+        lrt_tri_scene_free(s4);
+        lrt_tri_scene_free(s8);
+    }
+    free(v);
+}
+
 int main(void) {
     printf("lightrt_c_tri test\n");
 
@@ -6380,6 +6496,7 @@ int main(void) {
     test_tlas();
     test_packets();
     test_anyhit_filter();
+    test_intersect_n_window();
 
     /* New edge-case tests. */
     test_null_inputs();

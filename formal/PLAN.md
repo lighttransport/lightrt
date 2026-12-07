@@ -47,6 +47,12 @@ not axioms.
   k-nearest), two-level world-hit bound, `EXACT_NEAREST` conservativity where proved;
   region queries = filtered brute force (sound + complete); kNN via `KBest.runN`
   with the exact point-triangle distance (sound + complete).
+  Not covered: `lrt_tri_intersect_n_window` (the multi-hit loop pruned at the
+  closest hit's window; `KBest.runN` models the unwindowed loop, which is
+  unchanged) and the SSE 4-child node test in the `lrt_tri_intersect_n` walk
+  (an SSE copy of `tri_slab_scalar`, same operations per lane). Both are
+  checked by testing only (`test_intersect_n_window` in
+  `tests/test_lightrt_c_tri.c`).
 - **Newton/Bez**: local quadratic contraction of the 2D contact system;
   safeguarded bracket convergence to a critical point of `φ`; algebraic bridge
   (`F = 0` at a critical contact); guarded-step model and two conditional
