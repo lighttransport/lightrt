@@ -18,6 +18,7 @@
 //   --spp N                Samples per pixel
 //   --output FILE          Output image path
 //   --reference            Also output diffuse-only reference image
+//   --env-sky              Add a sky-gradient environment map (no area lights)
 
 #include "common/renderer.hh"
 #include "common/scene.hh"
@@ -150,6 +151,7 @@ int main(int argc, char* argv[]) {
   settings.height = 384;
   settings.spp = 64;
   std::string output_file = "hair_output.ppm";
+  bool env_sky = false;
   bool save_reference = false;
 
   // Parse command line
@@ -169,6 +171,8 @@ int main(int argc, char* argv[]) {
       mat.hair_color.y = (float)std::atof(argv[++i]);
       mat.hair_color.z = (float)std::atof(argv[++i]);
       mat.base_color = mat.hair_color;
+    } else if (!std::strcmp(argv[i], "--env-sky")) {
+      env_sky = true;
     } else if (!std::strcmp(argv[i], "--hair-absorption") && i + 3 < argc) {
       mat.hair_absorption.x = (float)std::atof(argv[++i]);
       mat.hair_absorption.y = (float)std::atof(argv[++i]);
@@ -214,8 +218,27 @@ int main(int argc, char* argv[]) {
   addInstance(sc, curve_mesh_id, Vec3(0, -0.6f, 0));
 
   // Lights
-  addSphereLight(sc, Vec3(-2.0f, 3.0f, 2.5f), Vec3(1.0f, 0.95f, 0.85f), 60.0f, 0.5f);
-  addSphereLight(sc, Vec3(1.5f, 1.0f, -2.5f), Vec3(0.7f, 0.8f, 1.0f), 40.0f, 0.3f);
+  if (env_sky) {
+    // Lat-long sky: bright warm band near the horizon behind the hair, blue zenith.
+    EnvmapData& env = sc.envmap;
+    env.width = 128;
+    env.height = 64;
+    env.pixels.resize(size_t(env.width) * env.height * 3);
+    for (int y = 0; y < env.height; ++y)
+      for (int x = 0; x < env.width; ++x) {
+        float v = (y + 0.5f) / env.height;  // 0 = zenith
+        float u = (x + 0.5f) / env.width;
+        float sun = std::exp(-((u - 0.75f) * (u - 0.75f) + (v - 0.35f) * (v - 0.35f)) * 400.0f);
+        float* px = &env.pixels[(size_t(y) * env.width + x) * 3];
+        px[0] = 0.25f + 0.3f * v + 40.0f * sun;
+        px[1] = 0.35f + 0.25f * v + 36.0f * sun;
+        px[2] = 0.6f + 0.1f * v + 30.0f * sun;
+      }
+    scene::shading::buildEnvmapCDF(env);
+  } else {
+    addSphereLight(sc, Vec3(-2.0f, 3.0f, 2.5f), Vec3(1.0f, 0.95f, 0.85f), 60.0f, 0.5f);
+    addSphereLight(sc, Vec3(1.5f, 1.0f, -2.5f), Vec3(0.7f, 0.8f, 1.0f), 40.0f, 0.3f);
+  }
 
   // Camera setup
   CameraView cam;

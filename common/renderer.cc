@@ -441,7 +441,47 @@ void renderFrame(const scene::Scene& scene,
                 brdf_ndl.z * light_contribution.z) * brdf_scale;
             }
 
-            if (has_envmap && mat.base_metalness > 0.5f && mat.specular_roughness < 0.05f) {
+            if (has_envmap && is_curve && mat.hair_weight > 0.01f) {
+              // MaterialX Chiang hair under the environment: MIS between envmap
+              // importance sampling and the matched Chiang sampler. Hair scatters
+              // into both hemispheres, so there is no N.L gate; shadow rays are
+              // offset along L.
+              lightrt_common::hair::HairParams hp = lightrt_common::hair::HairParams::fromMaterial(mat);
+              const lightrt_common::hair_chiang::Params cp = lightrt_common::hair::chiangParams(hp);
+              auto d3 = [](const lightrt::Vec3& v) {
+                return lightrt_common::hair_chiang::Vec3d{v.x, v.y, v.z};
+              };
+              const lightrt::Vec3 Tn = fiber_T.normalize();
+              const auto st = lightrt_common::hair_chiang::chiangSetup(cp, d3(Tn), d3(N), d3(V));
+              auto shade = [&](const lightrt::Vec3& L, float pdf_self, float pdf_other) {
+                lightrt::Ray shadow_ray(hit_pos + L * bias, L);
+                if (scene::traceSceneAnyHit(scene, shadow_ray, hit.instance_id, hit_prim_id, ray_time))
+                  return;
+                double f[3];
+                lightrt_common::hair_chiang::chiangEval(cp, d3(Tn), d3(N), d3(L), d3(V), f);
+                lightrt::Vec3 env_col = evalEnvmap(scene.envmap, L);
+                float w = misBalance(pdf_self, pdf_other) / pdf_self;
+                color = color + lightrt::Vec3(float(f[0]) * env_col.x * w,
+                                              float(f[1]) * env_col.y * w,
+                                              float(f[2]) * env_col.z * w) * brdf_scale;
+              };
+              {
+                float env_pdf = 0.0f;
+                lightrt::Vec3 L = sampleEnvmap(scene.envmap, dist01(rng), dist01(rng), env_pdf);
+                if (env_pdf > 1e-8f)
+                  shade(L, env_pdf, float(lightrt_common::hair_chiang::chiangPdf(st, d3(Tn), d3(L))));
+              }
+              {
+                lightrt_common::hair_chiang::Vec3d wi;
+                double hpdf = 0.0;
+                if (lightrt_common::hair_chiang::chiangSample(st, d3(Tn), dist01(rng), dist01(rng),
+                                                              dist01(rng), dist01(rng), wi, hpdf) &&
+                    hpdf > 1e-8) {
+                  lightrt::Vec3 L = lightrt::Vec3(float(wi.x), float(wi.y), float(wi.z)).normalize();
+                  shade(L, float(hpdf), envmapPDF(scene.envmap, L));
+                }
+              }
+            } else if (has_envmap && mat.base_metalness > 0.5f && mat.specular_roughness < 0.05f) {
               float NdotV = std::max(0.0f, N.dot(V));
               float r0 = ((mat.specular_ior - 1.0f) / (mat.specular_ior + 1.0f));
               r0 = r0 * r0;

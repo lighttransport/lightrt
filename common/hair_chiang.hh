@@ -195,5 +195,126 @@ inline void chiangEval(const Params &p, const Vec3d &T, const Vec3d &N, const Ve
   }
 }
 
+// ---------------------------------------------------------------------------
+// Importance sampling matched to chiangEval.
+//
+// Lobe p is chosen with probability w_p proportional to its channel-averaged
+// tinted attenuation. Within the lobe, theta_i^p = theta_i + (2-3p) alpha is drawn
+// exactly from M_p (a von Mises-Fisher law on the sphere, d'Eon et al. 2013) and
+// phi from the trimmed logistic around Phi_p (uniform for TRRT+). The solid-angle
+// density of lobe p is M_p(theta_i^p) cos(theta_i^p) N_p(phi) / cos(theta_i),
+// since d omega = cos(theta_i) d theta_i d phi and d theta_i^p = d theta_i.
+// ---------------------------------------------------------------------------
+
+struct Setup {
+  Vec3d ex, ey;
+  double so, co, gammaO, gammaT, alpha;
+  double w[4];       // lobe selection probabilities
+  double v[4], sp[3];  // longitudinal variance, scaled logistic width
+  bool ok = false;
+};
+
+inline Setup chiangSetup(const Params &p, const Vec3d &T, const Vec3d &N, const Vec3d &Wo) {
+  Setup st;
+  st.so = dot(Wo, T);
+  st.co = std::sqrt(std::fmax(0.0, 1.0 - st.so * st.so));
+  if (st.co < 1e-9) return st;
+  st.ex = scale(sub(Wo, scale(T, st.so)), 1.0 / st.co);
+  st.ey = cross(T, st.ex);
+  Vec3d n = sub(N, scale(T, dot(N, T)));
+  const double nl = std::sqrt(dot(n, n));
+  if (nl < 1e-12) return st;
+  n = scale(n, 1.0 / nl);
+  if (dot(n, st.ex) < 0.0) n = scale(n, -1.0);
+  const double h = std::fmax(-1.0, std::fmin(1.0, -dot(n, st.ey)));
+  st.gammaO = std::asin(h);
+  const double etaP = std::sqrt(std::fmax(0.0, p.ior * p.ior - st.so * st.so)) / st.co;
+  st.gammaT = std::asin(std::fmax(-1.0, std::fmin(1.0, h / etaP)));
+  st.alpha = kPi * p.cuticle - kPi / 2.0;
+  const double sinT = st.so / p.ior;
+  const double cosT = std::sqrt(std::fmax(0.0, 1.0 - sinT * sinT));
+  const double f = fresnel(p.ior, st.co * std::cos(st.gammaO));
+  const double oneF = 1.0 - f;
+  const double *tint[4] = {p.tintR, p.tintTT, p.tintTRT, p.tintTRT};
+  double sum = 0.0;
+  for (int k = 0; k < 4; ++k) st.w[k] = 0.0;
+  for (int c = 0; c < 3; ++c) {
+    const double t = std::exp(-p.absorption[c] * (2.0 * std::cos(st.gammaT) / cosT));
+    const double a[4] = {f, oneF * oneF * t, oneF * oneF * f * t * t,
+                         oneF * oneF * f * f * t * t * t / (1.0 - f * t)};
+    for (int k = 0; k < 4; ++k) st.w[k] += tint[k][c] * a[k];
+  }
+  for (int k = 0; k < 4; ++k) sum += st.w[k];
+  if (!(sum > 0.0)) return st;
+  for (int k = 0; k < 4; ++k) st.w[k] /= sum;
+  st.v[0] = p.vR; st.v[1] = p.vTT; st.v[2] = p.vTRT; st.v[3] = p.vTRT;
+  const double k8 = std::sqrt(kPi / 8.0);
+  st.sp[0] = p.sR * k8; st.sp[1] = p.sTT * k8; st.sp[2] = p.sTRT * k8;
+  st.ok = true;
+  return st;
+}
+
+inline double lobeShift(int k, double alpha) {
+  return k == 3 ? 0.0 : (2.0 - 3.0 * k) * alpha;  // theta_i^p - theta_i
+}
+
+// Solid-angle pdf of chiangSample for incident direction Wi.
+inline double chiangPdf(const Setup &st, const Vec3d &T, const Vec3d &Wi) {
+  if (!st.ok) return 0.0;
+  const double si = std::fmax(-1.0, std::fmin(1.0, dot(Wi, T)));
+  const double ci = std::sqrt(std::fmax(0.0, 1.0 - si * si));
+  if (ci < 1e-12) return 0.0;
+  const double thetaI = std::asin(si);
+  const double phi = std::atan2(dot(Wi, st.ey), dot(Wi, st.ex));
+  double pdf = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    if (st.w[k] <= 0.0) continue;
+    const double tp = thetaI + lobeShift(k, st.alpha);
+    if (std::fabs(tp) > kPi / 2.0) continue;
+    const double m = longitudinal(st.v[k], std::sin(tp), std::cos(tp), st.so, st.co);
+    const double nAz = k < 3
+        ? trimmedLogistic(wrapPi(phi - (2.0 * k * st.gammaT - 2.0 * st.gammaO + k * kPi)), st.sp[k])
+        : 1.0 / (2.0 * kPi);
+    pdf += st.w[k] * m * std::cos(tp) * nAz;
+  }
+  return pdf / ci;
+}
+
+// Draws Wi from four uniforms; returns false when the tilted sample leaves the
+// sphere (|theta_i| > pi/2) or the setup is degenerate.
+inline bool chiangSample(const Setup &st, const Vec3d &T, double u0, double u1, double u2,
+                         double u3, Vec3d &Wi, double &pdf) {
+  pdf = 0.0;
+  if (!st.ok) return false;
+  int k = 0;
+  double acc = st.w[0];
+  while (k < 3 && u0 >= acc) acc += st.w[++k];
+  // theta_i^p from M_p: cos(theta) of the vMF deviation, then rotate about -Wo.
+  const double v = st.v[k];
+  const double cosD = 1.0 + v * std::log(u1 + (1.0 - u1) * std::exp(-2.0 / v));
+  const double sinD = std::sqrt(std::fmax(0.0, 1.0 - cosD * cosD));
+  const double sinTp = -cosD * st.so + sinD * std::cos(2.0 * kPi * u2) * st.co;
+  const double tp = std::asin(std::fmax(-1.0, std::fmin(1.0, sinTp)));
+  const double thetaI = tp - lobeShift(k, st.alpha);
+  if (std::fabs(thetaI) >= kPi / 2.0) return false;
+  double phi;
+  if (k < 3) {
+    const double s = st.sp[k];
+    auto cdf = [s](double x) { return 1.0 / (1.0 + std::exp(-x / s)); };
+    const double lo = cdf(-kPi), span = cdf(kPi) - lo;
+    double x = -s * std::log(1.0 / (u3 * span + lo) - 1.0);
+    x = std::fmax(-kPi, std::fmin(kPi, x));
+    phi = wrapPi(2.0 * k * st.gammaT - 2.0 * st.gammaO + k * kPi + x);
+  } else {
+    phi = 2.0 * kPi * u3 - kPi;
+  }
+  const double ct = std::cos(thetaI);
+  Wi = {std::sin(thetaI) * T.x + ct * (std::cos(phi) * st.ex.x + std::sin(phi) * st.ey.x),
+        std::sin(thetaI) * T.y + ct * (std::cos(phi) * st.ex.y + std::sin(phi) * st.ey.y),
+        std::sin(thetaI) * T.z + ct * (std::cos(phi) * st.ex.z + std::sin(phi) * st.ey.z)};
+  pdf = chiangPdf(st, T, Wi);
+  return pdf > 0.0;
+}
+
 }  // namespace hair_chiang
 }  // namespace lightrt_common
