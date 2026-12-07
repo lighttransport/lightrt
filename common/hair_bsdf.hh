@@ -27,6 +27,9 @@ struct HairParams {
   float cuticle_angle;           // cuticle tilt in degrees (~3° for human hair)
   lightrt::Vec3 absorption;      // per-channel Beer absorption
   lightrt::Vec3 color;           // base hair color (for diffuse fallback)
+  lightrt::Vec3 tintR{1, 1, 1}, tintTT{1, 1, 1}, tintTRT{1, 1, 1};
+  float lobeRoughness[6] = {0.1f, 0.1f, 0.05f, 0.05f, 0.2f, 0.2f};
+  bool lobeRoughnessSet = false;
 
   static HairParams fromMaterial(const MaterialData& mat) {
     HairParams p;
@@ -36,6 +39,11 @@ struct HairParams {
     p.cuticle_angle          = mat.hair_cuticle_angle;
     p.absorption             = mat.hair_absorption;
     p.color                  = mat.hair_color;
+    p.tintR = mat.hair_tint_R;
+    p.tintTT = mat.hair_tint_TT;
+    p.tintTRT = mat.hair_tint_TRT;
+    for (int k = 0; k < 6; ++k) p.lobeRoughness[k] = mat.hair_lobe_roughness[k];
+    p.lobeRoughnessSet = mat.hair_lobe_roughness_set;
     return p;
   }
 };
@@ -323,6 +331,16 @@ inline hair_chiang::Params chiangParams(const HairParams& hp) {
   hair_chiang::Params p;
   hair_chiang::roughnessFromArtist(hp.roughness_longitudinal, hp.roughness_azimuthal,
                                    0.5, 2.0, p);
+  if (hp.lobeRoughnessSet) {
+    p.vR = hp.lobeRoughness[0];   p.sR = hp.lobeRoughness[1];
+    p.vTT = hp.lobeRoughness[2];  p.sTT = hp.lobeRoughness[3];
+    p.vTRT = hp.lobeRoughness[4]; p.sTRT = hp.lobeRoughness[5];
+  }
+  const lightrt::Vec3 *tints[3] = {&hp.tintR, &hp.tintTT, &hp.tintTRT};
+  double *dst[3] = {p.tintR, p.tintTT, p.tintTRT};
+  for (int k = 0; k < 3; ++k) {
+    dst[k][0] = tints[k]->x; dst[k][1] = tints[k]->y; dst[k][2] = tints[k]->z;
+  }
   p.ior = hp.ior;
   p.cuticle = 0.5 + hp.cuticle_angle / 180.0;
   p.absorption[0] = hp.absorption.x;
