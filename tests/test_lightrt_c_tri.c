@@ -6377,6 +6377,42 @@ static void sort_hits(lrt_hit *h, size_t n) {
     }
 }
 
+/* Rays that cross the diagonal two triangles of a quad share. Whenever
+ * intersect1 hits, the multi-hit query must report a hit as well: it runs the
+ * scalar leaf test, which a compiler that contracts a*b-c*d into FMA (clang
+ * with -mfma) broke for the watertight Woop leaf, so the shared edge was
+ * missed by both triangles. lightrt_c_tri.c now disables contraction. */
+static void test_intersect_n_shared_edge(void) {
+    const float q[4][3] = {{-1.5f, -1.5f, -2}, {1.5f, -1.5f, -2},
+                           {1.5f, 1.5f, -2}, {-1.5f, 1.5f, -2}};
+    const int ix[6] = {0, 1, 2, 0, 2, 3};
+    float v[18];
+    for (int j = 0; j < 6; j++)
+        for (int c = 0; c < 3; c++) v[j * 3 + c] = q[ix[j]][c];
+    for (int L = 0; L < 2; L++) {
+        lrt_tri_build_options o;
+        memset(&o, 0, sizeof(o));
+        o.layout = L ? LRT_TRI_LAYOUT_BVH8 : LRT_TRI_LAYOUT_BVH4;
+        lrt_result err;
+        lrt_tri_scene *s = lrt_tri_scene_build(v, 2, &o, &err);
+        CHECK(s != NULL, "shared-edge: build failed");
+        if (!s) continue;
+        size_t missed = 0, rays = 0;
+        for (int i = -200; i <= 200; i++) {
+            const float d = (float)i * 0.007f; /* on the diagonal x == y */
+            lrt_ray r = {{d, d, 10.0f}, 0.0f, {0.0f, 0.0f, -1.0f}, 1e30f};
+            lrt_hit h, hs[4];
+            if (!lrt_tri_intersect1(s, &r, &h)) continue;
+            rays++;
+            if (lrt_tri_intersect_n(s, &r, hs, 4) == 0) missed++;
+        }
+        CHECK(rays > 0 && missed == 0,
+              "shared-edge (layout %d): intersect_n missed %zu of %zu rays "
+              "that intersect1 hits", L ? 8 : 4, missed, rays);
+        lrt_tri_scene_free(s);
+    }
+}
+
 static void test_intersect_n_window(void) {
     enum { NTRI = 3000, NRAY = 40000, MAXH = 64 };
     float *v = (float *)malloc(sizeof(float) * 9 * NTRI);
@@ -6497,6 +6533,7 @@ int main(void) {
     test_packets();
     test_anyhit_filter();
     test_intersect_n_window();
+    test_intersect_n_shared_edge();
 
     /* New edge-case tests. */
     test_null_inputs();
