@@ -128,6 +128,32 @@ inline void roughnessFromArtist(double l, double a, double scaleTT, double scale
   p.vTRT = scaleTRT * scaleTRT * v;  p.sTRT = s;
 }
 
+// chiang_hair_absorption_from_color (PBRSpec L1328-1350 lists ports only; equations
+// as in HairSpec.hairAbsorptionFromColor / the GLSL reference): the absorption that
+// gives `color` as multiple-scattering albedo for azimuthal roughness beta.
+inline double hairRoughnessFactor(double b) {
+  return 5.969 - 0.215 * b + 2.532 * b * b - 10.73 * b * b * b + 5.574 * std::pow(b, 4) +
+         0.245 * std::pow(b, 5);
+}
+inline void absorptionFromColor(const double color[3], double beta, double out[3]) {
+  const double f = hairRoughnessFactor(beta);
+  for (int c = 0; c < 3; ++c) {
+    const double l = std::log(std::fmin(std::fmax(color[c], 1e-3), 1.0)) / f;
+    out[c] = l * l;
+  }
+}
+
+// deon_hair_absorption_from_melanin (HairSpec.hairAbsorptionFromMelanin).
+inline void absorptionFromMelanin(double concentration, double redness,
+                                  const double eumelanin[3], const double pheomelanin[3],
+                                  double out[3]) {
+  const double m = -std::log(std::fmax(1.0 - concentration, 1e-4));
+  for (int c = 0; c < 3; ++c)
+    out[c] = std::fmax(m * (1 - redness) * -std::log(eumelanin[c]) +
+                           m * redness * -std::log(pheomelanin[c]),
+                       0.0);
+}
+
 // Wrap an angle to [-pi, pi].
 inline double wrapPi(double a) {
   a = std::fmod(a + kPi, 2.0 * kPi);
