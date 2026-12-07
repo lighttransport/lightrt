@@ -22,10 +22,14 @@
 //   --tint-r/--tint-tt/--tint-trt R G B  chiang_hair_bsdf per-lobe tints (default 1)
 //   --lobe-roughness vR sR vTT sTT vTRT sTRT  per-lobe roughness, replacing the
 //                          artist mapping of --hair-roughness/--hair-azimuth-rough
+//   --mtlx FILE            load the first chiang_hair_bsdf node (common/hair_mtlx.hh)
 //   --absorption-from-color  absorption = chiang_hair_absorption_from_color(hair
 //                          color, azimuthal roughness); uses values given before it
 
 #include "common/hair_chiang.hh"
+#include "common/hair_mtlx.hh"
+#include <fstream>
+#include <sstream>
 #include "common/renderer.hh"
 #include "common/scene.hh"
 #include "common/materials.hh"
@@ -195,6 +199,27 @@ int main(int argc, char* argv[]) {
       // roughness_R, roughness_TT, roughness_TRT as chiang_hair_bsdf vector2 inputs
       for (int k = 0; k < 6; ++k) mat.hair_lobe_roughness[k] = (float)std::atof(argv[++i]);
       mat.hair_lobe_roughness_set = true;
+    } else if (!std::strcmp(argv[i], "--mtlx") && i + 1 < argc) {
+      std::ifstream f(argv[++i]);
+      std::stringstream ss;
+      ss << f.rdbuf();
+      lightrt_common::hair_chiang::Params hp;
+      std::string err;
+      if (!f || !lightrt_common::hair_mtlx::loadChiangHair(ss.str(), hp, err)) {
+        std::fprintf(stderr, "--mtlx %s: %s\n", argv[i], f ? err.c_str() : "cannot read");
+        return 1;
+      }
+      auto v3 = [](const double *c) { return lightrt::Vec3((float)c[0], (float)c[1], (float)c[2]); };
+      mat.hair_tint_R = v3(hp.tintR);
+      mat.hair_tint_TT = v3(hp.tintTT);
+      mat.hair_tint_TRT = v3(hp.tintTRT);
+      const double lr[6] = {hp.vR, hp.sR, hp.vTT, hp.sTT, hp.vTRT, hp.sTRT};
+      for (int k = 0; k < 6; ++k) mat.hair_lobe_roughness[k] = (float)lr[k];
+      mat.hair_lobe_roughness_set = true;
+      mat.hair_ior = (float)hp.ior;
+      mat.hair_cuticle_angle = (float)((hp.cuticle - 0.5) * 180.0);  // chiangParams inverts this
+      mat.hair_absorption = v3(hp.absorption);
+      mat.hair_weight = 1.0f;
     } else if (!std::strcmp(argv[i], "--absorption-from-color")) {
       // chiang_hair_absorption_from_color(hair_color, azimuthal roughness)
       const double c[3] = {mat.hair_color.x, mat.hair_color.y, mat.hair_color.z};
