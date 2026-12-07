@@ -12,3 +12,7 @@ mtlxvk
 !golden/*.png
 deps/
 lean_vectors
+# test binaries built by the Makefile
+cert_energy
+film_energy
+certified_bsdf_test

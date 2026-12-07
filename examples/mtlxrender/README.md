@@ -125,6 +125,9 @@ cmake -S . -B build && cmake --build build -j
 
 `vendor_deps.sh` prefers local clones under `$HOME/work` (override with
 `TINYGLTF_DIR=` / `TINYEXR_DIR=`) and falls back to cloning from GitHub.
+tinyexr is pinned to commit `99fd7e8` (override with `TINYEXR_REF=`): later
+upstream commits add sources whose headers live outside `src/`, which the
+`src/*.c` glob in the build does not pick up.
 
 Everything is C11. It links `lightrt_c_tri.c`, `tiny_gltf_v3.c`, and the
 tinyexr v3 `src/*.c` directly (vendored under `deps/`). No external libraries.

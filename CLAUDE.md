@@ -1261,6 +1261,10 @@ pass `-DCMAKE_C_FLAGS=-Nclang`.
 
 ## Formal verification (`formal/`)
 
+Milestone references (`PLAN.md M7`–`M21`) point to the milestone log that
+`formal/PLAN.md` carried before it was rewritten as a document of record in
+commit `3a10c48`; read it with `git show 3a10c48^:formal/PLAN.md`.
+
 Lean 4 + Mathlib (v4.35.0) specs and proofs for slab/MT/Woop/BVH, a binary32
 rounding model, and a C→Lean bridge (`formal/tools/c2lean.py`, ported from
 tinygltf) that translates the scalar kernels of `lightrt_c_tri.c`

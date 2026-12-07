@@ -31,12 +31,18 @@ done
 echo "vendored tinygltf v3_c -> deps/"
 
 # ---- tinyexr v3 (pure-C EXR + tinycolorio) --------------------------------
-EXR_SRC="${TINYEXR_DIR:-$HOME/work/tinyexr}"
-if [ ! -d "$EXR_SRC/include" ]; then
+# Pinned: later upstream commits add TUs (e.g. exr_math.c) whose headers live
+# outside src/ and break the src/*.c glob in Makefile/CMakeLists.txt.
+TINYEXR_REF="${TINYEXR_REF:-99fd7e8}"
+EXR_REPO="${TINYEXR_DIR:-$HOME/work/tinyexr}"
+if [ ! -d "$EXR_REPO/.git" ] || ! git -C "$EXR_REPO" cat-file -e "$TINYEXR_REF^{commit}" 2>/dev/null; then
     echo "cloning tinyexr..."
-    git clone --quiet https://github.com/syoyo/tinyexr "$TMP/tinyexr"
-    EXR_SRC="$TMP/tinyexr"
+    git clone --quiet https://github.com/syoyo/tinyexr "$TMP/tinyexr-repo"
+    EXR_REPO="$TMP/tinyexr-repo"
 fi
+EXR_SRC="$TMP/tinyexr"
+mkdir -p "$EXR_SRC"
+git -C "$EXR_REPO" archive "$TINYEXR_REF" include src sandbox/tocio | tar -x -C "$EXR_SRC"
 cp "$EXR_SRC"/include/exr.h "$TINYEXR_DST/include/"
 cp "$EXR_SRC"/src/*.c "$EXR_SRC"/src/*.h "$EXR_SRC"/src/*.inc "$TINYEXR_DST/src/" 2>/dev/null || true
 cp "$EXR_SRC"/sandbox/tocio/include/*.h "$TINYEXR_DST/tocio/include/" 2>/dev/null || true
@@ -48,6 +54,6 @@ rm -f "$TINYEXR_DST"/src/exr_gpu_cuda.c \
       "$TINYEXR_DST"/src/exr_zstd.c \
       "$TINYEXR_DST"/src/*.cuh.inc \
       "$TINYEXR_DST"/src/exr_vk_shaders.spv.inc
-echo "vendored tinyexr v3 -> deps/tinyexr/"
+echo "vendored tinyexr v3 @ $TINYEXR_REF -> deps/tinyexr/"
 
 echo "done. Now run: make    (or cmake -S . -B build && cmake --build build -j)"
