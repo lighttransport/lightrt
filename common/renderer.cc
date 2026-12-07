@@ -421,7 +421,7 @@ void renderFrame(const scene::Scene& scene,
               lightrt::Vec3 brdf_ndl;
               if (is_curve && mat.hair_weight > 0.01f) {
                 lightrt_common::hair::HairParams hp = lightrt_common::hair::HairParams::fromMaterial(mat);
-                brdf_ndl = lightrt_common::hair::evalHair(hp, fiber_T, N, L, V);
+                brdf_ndl = lightrt_common::hair::evalChiangHair(hp, fiber_T, N, L, V);
               } else {
                 brdf_ndl = evalBRDF(N, V, L, mat);
               }

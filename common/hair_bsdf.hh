@@ -7,6 +7,7 @@
 
 #include "lightrt.hh"
 #include "common/materials.hh"
+#include "common/hair_chiang.hh"
 #include <cmath>
 #include <algorithm>
 
@@ -308,6 +309,37 @@ inline lightrt::Vec3 sampleHair(const HairParams& params,
   pdf = probs[lobe] * pdf_theta * pdf_phi * jacobian;
 
   return Wi;
+}
+
+// ---------------------------------------------------------------------------
+// MaterialX chiang_hair_bsdf path (default for hair materials).
+//
+// LightRT's material stores artist-facing roughness, IOR, the cuticle tilt in
+// degrees and sigma_a. They map onto the MaterialX node inputs through
+// chiang_hair_roughness (scale_TT = 0.5, scale_TRT = 2 defaults) and
+// cuticle = 0.5 + degrees/180 (so alpha = degrees in radians).
+// ---------------------------------------------------------------------------
+inline hair_chiang::Params chiangParams(const HairParams& hp) {
+  hair_chiang::Params p;
+  hair_chiang::roughnessFromArtist(hp.roughness_longitudinal, hp.roughness_azimuthal,
+                                   0.5, 2.0, p);
+  p.ior = hp.ior;
+  p.cuticle = 0.5 + hp.cuticle_angle / 180.0;
+  p.absorption[0] = hp.absorption.x;
+  p.absorption[1] = hp.absorption.y;
+  p.absorption[2] = hp.absorption.z;
+  return p;
+}
+
+// BCSDF * |cos theta_i| of the MaterialX Chiang model, in LightRT's frame.
+inline lightrt::Vec3 evalChiangHair(const HairParams& params,
+                                    const lightrt::Vec3& T, const lightrt::Vec3& N,
+                                    const lightrt::Vec3& Wi, const lightrt::Vec3& Wo) {
+  auto d = [](const lightrt::Vec3& v) { return hair_chiang::Vec3d{v.x, v.y, v.z}; };
+  double out[3];
+  hair_chiang::chiangEval(chiangParams(params), d(T.normalize()), d(N), d(Wi.normalize()),
+                          d(Wo.normalize()), out);
+  return lightrt::Vec3(float(out[0]), float(out[1]), float(out[2]));
 }
 
 // ---------------------------------------------------------------------------
