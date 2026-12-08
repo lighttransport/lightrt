@@ -250,76 +250,6 @@ inline lightrt::Vec3 evalHair(const HairParams& params,
 }
 
 // ---------------------------------------------------------------------------
-// Hair BSDF sampling.
-// Returns the sampled direction, PDF, and the BSDF value at that direction.
-// ---------------------------------------------------------------------------
-inline lightrt::Vec3 sampleHair(const HairParams& params,
-                                 const lightrt::Vec3& T,
-                                 const lightrt::Vec3& N,
-                                 const lightrt::Vec3& Wo,
-                                 float xi1, float xi2, float xi3,
-                                 float& pdf, lightrt::Vec3& bsdf_val) {
-  // First, compute theta_o and phi_o from Wo
-  float theta_o, phi_o;
-  computeAngles(T, N, Wo, theta_o, phi_o);
-
-  float gamma = params.cuticle_angle * kPi / 180.0f;
-  float phi_centers[3] = {0.0f, kPi, 2.0f * gamma};
-  float theta_shift[3] = {0.0f, 0.0f, gamma * 0.5f};
-  float probs[3];
-  float psum = 0.0f;
-  float r = std::max(params.roughness_longitudinal, 0.01f);
-  for (int l = 0; l < 3; l++) {
-    probs[l] = lobeProbability(l, r);
-    psum += probs[l];
-  }
-  float inv_psum = 1.0f / psum;
-  for (int l = 0; l < 3; l++) probs[l] *= inv_psum;
-
-  // Sample lobe
-  int lobe = 0;
-  float xi = xi3;
-  for (int l = 0; l < 3; l++) {
-    if (xi < probs[l]) { lobe = l; break; }
-    xi -= probs[l];
-  }
-
-  // Sample longitudinal deviation
-  float theta_delta = sampleLongitudinal(params.roughness_longitudinal, xi1, xi2);
-  float theta_i = 2.0f * theta_o - 2.0f * theta_shift[lobe] - theta_delta;
-  // Actually, sample from the lobe center:
-  // Wi is sampled such that theta_h = (theta_o + theta_i)/2 is the lobe center
-  // So theta_i = 2 * (lobe_center + shift) - theta_o + noise
-  float theta_h_center = theta_shift[lobe];
-  float theta_i_sampled = 2.0f * theta_h_center - theta_o + theta_delta;
-
-  // Sample azimuthal deviation (use xi2 as second uniform for Box-Muller)
-  float phi_diff = sampleAzimuthal(phi_centers[lobe], params.roughness_azimuthal, xi1, xi2);
-  float phi_i_sampled = phi_o - phi_diff;
-
-  // Reconstruct Wi direction
-  lightrt::Vec3 B = T.cross(N).normalize();
-  float cos_theta = std::cos(theta_i_sampled);
-  float sin_theta = std::sin(theta_i_sampled);
-  float cos_phi = std::cos(phi_i_sampled);
-  float sin_phi = std::sin(phi_i_sampled);
-  lightrt::Vec3 Wi = T * sin_theta + N * (cos_theta * cos_phi) + B * (cos_theta * sin_phi);
-  Wi = Wi.normalize();
-
-  // Evaluate BSDF at sampled direction
-  bsdf_val = evalHair(params, T, N, Wi, Wo);
-
-  // Compute PDF: sum over lobes of p(lobe) * p(theta|lobe) * p(phi|lobe) / |J|
-  // Jacobian from (theta,phi) to solid angle = 1/cos(theta_i)
-  float pdf_theta = longitudinalPDF(theta_delta, params.roughness_longitudinal);
-  float pdf_phi = azimuthal(phi_diff, phi_centers[lobe], params.roughness_azimuthal);
-  float jacobian = 1.0f / std::max(std::abs(std::cos(theta_i_sampled)), 1e-7f);
-  pdf = probs[lobe] * pdf_theta * pdf_phi * jacobian;
-
-  return Wi;
-}
-
-// ---------------------------------------------------------------------------
 // MaterialX chiang_hair_bsdf path (default for hair materials).
 //
 // LightRT's material stores artist-facing roughness, IOR, the cuticle tilt in
@@ -358,6 +288,35 @@ inline lightrt::Vec3 evalChiangHair(const HairParams& params,
   hair_chiang::chiangEval(chiangParams(params), d(T.normalize()), d(N), d(Wi.normalize()),
                           d(Wo.normalize()), out);
   return lightrt::Vec3(float(out[0]), float(out[1]), float(out[2]));
+}
+
+// ---------------------------------------------------------------------------
+// Hair BSDF sampling, matched to evalChiangHair.
+//
+// Draws Wi with hair_chiang::chiangSample (lobe by tinted attenuation, exact
+// M_p, trimmed logistic N_p) and returns it with its solid-angle pdf and
+// bsdf_val = evalChiangHair(Wi, Wo) (BCSDF * |cos theta_i|), so
+// bsdf_val / pdf is the path weight. Returns false (pdf = 0) when the tilted
+// sample leaves the sphere. The legacy Marschner evalHair has no sampler.
+// ---------------------------------------------------------------------------
+inline bool sampleHair(const HairParams& params,
+                       const lightrt::Vec3& T, const lightrt::Vec3& N,
+                       const lightrt::Vec3& Wo,
+                       float xi0, float xi1, float xi2, float xi3,
+                       lightrt::Vec3& Wi, float& pdf, lightrt::Vec3& bsdf_val) {
+  auto d = [](const lightrt::Vec3& v) { return hair_chiang::Vec3d{v.x, v.y, v.z}; };
+  pdf = 0.0f;
+  bsdf_val = lightrt::Vec3(0.0f, 0.0f, 0.0f);
+  const hair_chiang::Vec3d Tn = d(T.normalize());
+  const auto st = hair_chiang::chiangSetup(chiangParams(params), Tn, d(N), d(Wo.normalize()));
+  hair_chiang::Vec3d wi;
+  double hpdf = 0.0;
+  if (!hair_chiang::chiangSample(st, Tn, xi0, xi1, xi2, xi3, wi, hpdf) || !(hpdf > 0.0))
+    return false;
+  Wi = lightrt::Vec3(float(wi.x), float(wi.y), float(wi.z)).normalize();
+  pdf = float(hpdf);
+  bsdf_val = evalChiangHair(params, T, N, Wi, Wo);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
