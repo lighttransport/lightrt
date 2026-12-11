@@ -3178,7 +3178,7 @@ static uint32_t tri_emit_leaf(tri_collapse_ctx *cc, const tri_bnode *bn) {
                     memset(vtx[lane], 0, 9 * sizeof(float));
                 }
             }
-            tri_qtri_emit_block(s, blk, vtx, prims);
+            tri_qtri_emit_block(s, blk, (const float (*)[9])vtx, prims);
         }
         cc->leaf_count++;
         cc->sah_leaf +=
