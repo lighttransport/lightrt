@@ -786,6 +786,15 @@ typedef struct lrt_knn_result {
 int lrt_tri_closest_point(const lrt_tri_scene *s, const float p[3],
                           lrt_point_hit *out);
 
+/* Conservative nearest distance for distance-bounded algorithms (e.g. Walk on
+ * Spheres). Stops as soon as every unexplored node is at least ratio times as
+ * far as the best primitive found, and reports in out->dist_sq a lower bound
+ * on the true squared distance d^2 with ratio^2 * d^2 <= dist_sq <= d^2.
+ * out->point / prim_id are the best primitive found (its distance may exceed
+ * the reported bound). ratio >= 1 gives the exact lrt_tri_closest_point. */
+int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
+                                float ratio, lrt_point_hit *out);
+
 /* The k nearest primitives to p, written sorted nearest-first into out[0..cap).
  * Returns the number written (<= min(k, cap)). */
 size_t lrt_tri_knn(const lrt_tri_scene *s, const float p[3], uint32_t k,

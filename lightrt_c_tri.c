@@ -12976,6 +12976,114 @@ int lrt_tri_closest_point(const lrt_tri_scene *s, const float p[3],
     return 1;
 }
 
+int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
+                                float ratio, lrt_point_hit *out) {
+    if (!s || !p || s->prim_kind != TRI_PRIM_TRI) return 0;
+    if (!(ratio < 1.0f)) {
+        lrt_point_hit h;
+        if (!lrt_tri_closest_point(s, p, &h)) return 0;
+        if (out) *out = h;
+        return 1;
+    }
+    if (ratio < 0.0f) ratio = 0.0f;
+    const float r2 = ratio * ratio;
+    const int width = s->layout;
+    struct { uint32_t ref; float d; } stack[TRI_STACK_SIZE];
+    int sp = 0;
+    stack[sp].ref = s->root;
+    stack[sp].d = 0.0f;
+    sp++;
+    float best = TRI_INF_F * TRI_INF_F, best_pt[3] = {0, 0, 0};
+    uint32_t best_id = LRT_TRI_NO_HIT;
+    while (sp > 0) {
+        uint32_t ref = stack[sp - 1].ref;
+        float bd = stack[sp - 1].d;
+        sp--;
+        if (bd >= best) continue;
+        if (TRI_REF_IS_LEAF(ref)) {
+            uint32_t blk0 = TRI_REF_BLOCK(ref), nblk = TRI_REF_NBLOCKS(ref);
+            int improved = 0;
+            for (uint32_t b = 0; b < nblk; b++) {
+                const float *f = tri_block_floats(s->blocks, blk0 + b, width);
+                const uint32_t *ids = (const uint32_t *)(f + 9 * width);
+                for (int lane = 0; lane < width; lane++) {
+                    if (ids[lane] == LRT_TRI_NO_HIT) continue;
+                    float A[3], B[3], C[3], q[3];
+                    tri_leaf_verts(f, width, lane, A, B, C, tri_vfmt(s));
+                    float dsq = tri_point_tri_distsq(A, B, C, p, q);
+                    if (dsq < best) {
+                        best = dsq;
+                        best_id = ids[lane];
+                        best_pt[0] = q[0];
+                        best_pt[1] = q[1];
+                        best_pt[2] = q[2];
+                        improved = 1;
+                    }
+                }
+            }
+            if (improved && sp > 0) {
+                /* Every unexplored primitive lies in a pending node, so the
+                 * smallest pending box distance bounds them from below. */
+                float lb = best;
+                for (int i = 0; i < sp; i++)
+                    if (stack[i].d < lb) lb = stack[i].d;
+                if (lb >= r2 * best) {
+                    if (out) {
+                        out->dist_sq = lb;
+                        out->prim_id = best_id;
+                        out->point[0] = best_pt[0];
+                        out->point[1] = best_pt[1];
+                        out->point[2] = best_pt[2];
+                    }
+                    return 1;
+                }
+            }
+            continue;
+        }
+        float dec[48];
+        tri_node_view nv;
+        tri_node_load(s, ref, dec, &nv);
+        uint32_t cref[16];
+        float cd[16];
+        int m = 0;
+        for (int i = 0; i < nv.n; i++) {
+            float d = tri_point_box_distsq(&nv, i, p);
+            if (d < best) {
+                int j = m++;
+                while (j > 0 && cd[j - 1] < d) {
+                    cd[j] = cd[j - 1];
+                    cref[j] = cref[j - 1];
+                    j--;
+                }
+                cd[j] = d;
+                cref[j] = nv.child[i];
+            }
+        }
+        if (sp + m > TRI_STACK_SIZE) {
+            /* Unreachable with the depth cap; fall back to the exact query
+             * rather than drop children. */
+            lrt_point_hit h;
+            if (!lrt_tri_closest_point(s, p, &h)) return 0;
+            if (out) *out = h;
+            return 1;
+        }
+        for (int i = 0; i < m; i++) {
+            stack[sp].ref = cref[i];
+            stack[sp].d = cd[i];
+            sp++;
+        }
+    }
+    if (best_id == LRT_TRI_NO_HIT) return 0;
+    if (out) {
+        out->dist_sq = best;
+        out->prim_id = best_id;
+        out->point[0] = best_pt[0];
+        out->point[1] = best_pt[1];
+        out->point[2] = best_pt[2];
+    }
+    return 1;
+}
+
 size_t lrt_tri_knn(const lrt_tri_scene *s, const float p[3], uint32_t k,
                    lrt_knn_result *out, size_t cap) {
     if (!s || !p || !out || cap == 0 || k == 0 || s->prim_kind != TRI_PRIM_TRI)
