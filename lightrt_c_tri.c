@@ -12934,8 +12934,8 @@ static size_t tri_nearest_core(const lrt_tri_scene *s, const float p[3],
         float dec[48];
         tri_node_view nv;
         tri_node_load(s, ref, dec, &nv);
-        uint32_t cref[8];
-        float cd[8];
+        uint32_t cref[16]; /* up to 16 children (BVH16 on SVE builds) */
+        float cd[16];
         int m = 0;
         for (int i = 0; i < nv.n; i++) {
             float d = tri_point_box_distsq(&nv, i, p);
@@ -13301,8 +13301,8 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
         float dec[48];
         tri_node_view nv;
         tri_node_load(s, e.ref, dec, &nv);
-        uint32_t cref[8];
-        float cd[8];
+        uint32_t cref[16]; /* up to 16 children (BVH16 on SVE builds) */
+        float cd[16];
         int m = 0;
 #if LRT_TRI_HAS_SSE4
         if (width == 4) {
