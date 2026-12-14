@@ -1,0 +1,272 @@
+/*
+ * LightBSDF on the GPU: the GLSL port against examples/mtlxrender/lightbsdf.h
+ * and the Lean response rows, sampled albedo, and a white furnace through
+ * trace_materialx_path.comp. Skips (exit 0) without a ray-query Vulkan device.
+ * Includes the backend source to reach its dispatch helpers.
+ */
+#include "lightrt_c_vk.c"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "lightbsdf.h"
+#include "lightbsdf_vk_test.spv.h"
+
+#define STRIDE 32
+static int g_fail = 0;
+
+static void pack(float *d, const LbParams *p, LbV wo, const float x[4]) {
+    const float v[STRIDE] = {
+        p->base_weight, p->base_color[0], p->base_color[1], p->base_color[2], p->base_metalness,
+        p->specular_weight, p->specular_roughness, p->specular_ior, p->transmission_weight,
+        p->transmission_color[0], p->transmission_color[1], p->transmission_color[2],
+        p->transmission_depth, p->subsurface_weight, p->subsurface_color[0],
+        p->subsurface_color[1], p->subsurface_color[2], p->coat_weight, p->coat_color[0],
+        p->coat_color[1], p->coat_color[2], p->coat_roughness, p->coat_ior, (float)p->thin_walled,
+        wo.x, wo.y, wo.z, 0, x[0], x[1], x[2], x[3]};
+    memcpy(d, v, sizeof v);
+}
+
+static int run(lrt_vk_engine *e, uint32_t mode, const float *in, float *out, uint32_t n,
+               uint32_t samples) {
+    static vk_pipeline pipe;
+    const VkDescriptorType types[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    if (!pipe.valid && !vk_pipeline_build(e, lightbsdf_vk_test_spv, sizeof lightbsdf_vk_test_spv,
+                                          2, types, 16, NULL, &pipe))
+        return 0;
+    vk_buffer b[2];
+    memset(b, 0, sizeof b);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set;
+    const uint32_t push[4] = {mode, n, samples, 12345u};
+    int ok = vk_buffer_create(e, (VkDeviceSize)n * STRIDE * 4, &b[0]) &&
+             vk_buffer_create(e, (VkDeviceSize)n * 16, &b[1]) &&
+             vk_buffer_write(e, &b[0], in, (size_t)n * STRIDE * 4) &&
+             vk_descriptors_bind(e, pipe.dsl, b, 2, &pool, &set) &&
+             vk_dispatch(e, &pipe, set, push, 16, (n + 63) / 64) &&
+             vk_buffer_read(e, &b[1], out, (size_t)n * 16);
+    if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(e->device, pool, NULL);
+    vk_buffer_destroy(e, &b[0]);
+    vk_buffer_destroy(e, &b[1]);
+    return ok;
+}
+
+static uint64_t g_state = 0x853c49e6748fea9bULL;
+static float rnd(void) {
+    g_state = g_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (float)(uint32_t)(g_state >> 40) * 0x1p-24f;
+}
+static float range(void) { return -0.2f + 1.4f * rnd(); }
+static void random_params(LbParams *p) {
+    memset(p, 0, sizeof *p);
+    p->base_weight = range(); p->base_metalness = range(); p->specular_weight = range();
+    p->specular_roughness = range(); p->specular_ior = 0.8f + 2.6f * rnd();
+    p->transmission_weight = range(); p->transmission_depth = rnd() < 0.5f ? 0.0f : 1.0f;
+    p->subsurface_weight = range(); p->coat_weight = range(); p->coat_roughness = range();
+    p->coat_ior = 0.8f + 2.6f * rnd(); p->thin_walled = rnd() < 0.3f;
+    for (int i = 0; i < 3; ++i) {
+        p->base_color[i] = range(); p->transmission_color[i] = range();
+        p->subsurface_color[i] = range(); p->coat_color[i] = range();
+    }
+}
+static LbV direction(float z) {
+    float phi = 6.2831853f * rnd(), r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+    return lb_v(r * cosf(phi), r * sinf(phi), z);
+}
+
+/* ---- Lean response rows ------------------------------------------------- */
+typedef struct { float in[STRIDE]; double want[3]; } Row;
+static Row g_rows[64];
+static int g_nrows = 0;
+
+static void eval_row(LbParams p, const double *x) {
+    const float wi[4] = {(float)x[3], (float)x[4], (float)x[5], 0};
+    pack(g_rows[g_nrows].in, &p, lb_v((float)x[0], (float)x[1], (float)x[2]), wi);
+    memcpy(g_rows[g_nrows].want, x + 6, 3 * sizeof(double));
+    ++g_nrows;
+}
+
+static void load_rows(void) {
+#define F(x) ((float)(x))
+#define MTLX_LIGHTBSDF_BOUND(...)
+#define MTLX_LIGHTBSDF_WEIGHTS(...)
+#define MTLX_LIGHTBSDF_REFL(...)
+#define MTLX_LIGHTBSDF_GLASS(...)
+#define MTLX_LIGHTBSDF_EVAL(id, bw, bc0, bc1, bc2, m, sw, sr, ior, tw, t0, t1, t2, ssw, s0, s1, s2, cw, c0, c1, c2, cr, ci, thin, inside, ...) \
+    { LbParams p = {F(bw), {F(bc0), F(bc1), F(bc2)}, F(m), F(sw), F(sr), F(ior), F(tw), {F(t0), F(t1), F(t2)}, 1.0f, \
+                    F(ssw), {F(s0), F(s1), F(s2)}, F(cw), {F(c0), F(c1), F(c2)}, F(cr), F(ci), thin, 0}; \
+      const double x[9] = {__VA_ARGS__}; eval_row(p, x); }
+#include "generated/lightbsdf.inc"
+}
+
+static void check_eval(lrt_vk_engine *e) {
+    load_rows();
+    static float in[64 * STRIDE], out[64 * 4];
+    for (int i = 0; i < g_nrows; ++i) memcpy(in + i * STRIDE, g_rows[i].in, sizeof g_rows[i].in);
+    if (g_nrows != 19 || !run(e, 0, in, out, (uint32_t)g_nrows, 0)) { ++g_fail; puts("FAIL rows"); return; }
+    double worst = 0.0;
+    for (int i = 0; i < g_nrows; ++i)
+        for (int c = 0; c < 3; ++c) {
+            double w = g_rows[i].want[c], err = fabs(out[i * 4 + c] - w) / fmax(1.0, fabs(w));
+            if (err > worst) worst = err;
+        }
+    printf("%d Lean eval rows: worst error %.2g\n", g_nrows, worst);
+    if (!(worst <= 2e-5)) { ++g_fail; puts("FAIL Lean rows"); }
+
+    enum { N = 65536 };
+    float *gin = malloc(sizeof(float) * N * STRIDE), *gout = malloc(sizeof(float) * N * 4);
+    float *cpu = malloc(sizeof(float) * N * 4);
+    for (int i = 0; i < N; ++i) {
+        LbParams p;
+        random_params(&p);
+        /* away from grazing and from mirror-like lobes, where rounding of the
+         * direction dominates the comparison */
+        p.specular_roughness = 0.3f + 0.7f * rnd();
+        p.coat_roughness = 0.3f + 0.7f * rnd();
+        LbV wo = direction((rnd() < 0.3f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
+        LbV wi = direction((rnd() < 0.5f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
+        const float x[4] = {wi.x, wi.y, wi.z, 0};
+        pack(gin + (size_t)i * STRIDE, &p, wo, x);
+        cpu[i * 4 + 3] = lb_eval(&p, wo, wi, cpu + i * 4);
+    }
+    if (!run(e, 0, gin, gout, N, 0)) { ++g_fail; puts("FAIL dispatch"); return; }
+    int bad = 0;
+    worst = 0.0;
+    for (int i = 0; i < N * 4; ++i) {
+        double err = fabs((double)gout[i] - cpu[i]) / fmax(1.0, fabs((double)cpu[i]));
+        if (err > worst) worst = err;
+        if (!(err <= 1e-3)) ++bad;
+    }
+    printf("%d random evaluations, GPU against C: worst %.2g, %d over 1e-3\n", N, worst, bad);
+    if (bad > N / 10000) { ++g_fail; puts("FAIL GPU/C agreement"); }
+    free(gin); free(gout); free(cpu);
+}
+
+static void check_albedo(lrt_vk_engine *e) {
+    enum { N = 1024 };
+    float *in = malloc(sizeof(float) * N * STRIDE), *out = malloc(sizeof(float) * N * 4);
+    for (int i = 0; i < N; ++i) {
+        LbParams p;
+        random_params(&p);
+        float mu = i % 4 == 0 ? 0.002f + 0.05f * rnd() : 0.002f + 0.998f * rnd();
+        const float zero[4] = {0, 0, 0, 0};
+        pack(in + (size_t)i * STRIDE, &p, direction(rnd() < 0.3f ? -mu : mu), zero);
+    }
+    if (!run(e, 1, in, out, N, 20000)) { ++g_fail; puts("FAIL dispatch"); return; }
+    double largest = 0.0;
+    int bad = 0;
+    for (int i = 0; i < N; ++i)
+        for (int c = 0; c < 3; ++c) {
+            if (out[i * 4 + c] > largest) largest = out[i * 4 + c];
+            if (!(out[i * 4 + c] <= 1.0f + 5.0f * out[i * 4 + 3] + 1e-4f)) ++bad;
+        }
+    printf("%d random materials on the GPU: largest albedo %.4f, %d above one\n", N, largest, bad);
+    if (bad) { ++g_fail; puts("FAIL energy"); }
+    free(in); free(out);
+}
+
+/* ---- furnace through the path tracer ------------------------------------ */
+static float tonemap(float x) {
+    float y = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return powf(y < 0 ? 0 : (y > 1 ? 1 : y), 1.0f / 2.2f);
+}
+
+static void check_furnace(lrt_vk_engine *e) {
+    enum { NT = 48, NP = 96, W = 128, H = 128, NV = (NT + 1) * NP };
+    static float verts[NV * 8], rgba[W * H * 4];
+    static uint32_t idx[NT * NP * 6], trimat[NT * NP * 2];
+    for (int i = 0; i <= NT; ++i)
+        for (int j = 0; j < NP; ++j) {
+            float t = 3.14159265f * i / NT, p = 6.2831853f * j / NP, *v = verts + (i * NP + j) * 8;
+            v[0] = v[3] = sinf(t) * cosf(p); v[1] = v[4] = cosf(t); v[2] = v[5] = sinf(t) * sinf(p);
+        }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < NT; ++i)
+        for (uint32_t j = 0; j < NP; ++j) {
+            uint32_t a = i * NP + j, b = i * NP + (j + 1) % NP, c = a + NP, d = b + NP;
+            const uint32_t q[6] = {a, b, d, a, d, c};
+            memcpy(idx + k, q, sizeof q);
+            k += 6;
+        }
+    static float pos[NV * 3];
+    for (int i = 0; i < NV; ++i) memcpy(pos + 3 * i, verts + 8 * i, 3 * sizeof(float));
+    lrt_result err = LRT_RESULT_OK;
+    lrt_vk_rtx_scene *s = lrt_vk_rtx_scene_build_indexed(e, pos, NV, idx, NT * NP * 2, &err);
+    if (!s) { ++g_fail; printf("FAIL scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+
+    static const struct { const char *name; float metal, rough, trans, coat, thin, sss; } m[] = {
+        {"diffuse", 0, 0.4f, 0, 0, 0, 0}, {"metal", 1, 0.6f, 0, 0, 0, 0},
+        {"glass", 0, 0.3f, 1, 0, 0, 0},   {"thin", 0, 0.5f, 1, 0, 1, 0},
+        {"coated", 0, 0.5f, 0, 1, 0, 0},  {"subsurface", 0, 0.5f, 0, 0, 0, 1}};
+    static float graphs[50 + 64 * 21];
+    float plain[6] = {0};
+    /* a white dome light, so next-event estimation and MIS run too */
+    float dome[LRT_VK_MATERIAL_PATH_LIGHT_FLOATS] = {0};
+    dome[3] = 6.0f; dome[8] = dome[9] = dome[10] = 0.5f; dome[15] = -1.0f;
+    for (int k2 = 0; k2 < 12; ++k2) {
+        const int c = k2 % 6, lit = k2 >= 6;
+        float mat[80] = {0};
+        mat[0] = mat[1] = mat[2] = mat[3] = 1; mat[7] = 1;
+        mat[8] = mat[9] = mat[10] = 1; mat[11] = m[c].trans;
+        mat[16] = mat[17] = mat[18] = 1; mat[19] = m[c].sss;
+        mat[24] = mat[25] = mat[26] = 1; mat[27] = m[c].coat;
+        mat[39] = 1; mat[40] = m[c].metal; mat[42] = m[c].rough; mat[43] = 1.5f;
+        mat[44] = 0.1f; mat[45] = 1.6f; mat[51] = m[c].thin; mat[71] = 1;
+        lrt_vk_material_path_desc d;
+        memset(&d, 0, sizeof d);
+        d.vertices = verts; d.nverts = NV; d.indices = idx; d.ntris = NT * NP * 2;
+        d.triangle_materials = trimat; d.materials = mat; d.nmaterials = 1;
+        d.material_stride_floats = 80; d.graphs = graphs; d.graph_stride_floats = 50 + 64 * 21;
+        /* camera at z = 4 looking down -z */
+        d.inv_view_proj[0] = d.inv_view_proj[5] = 0.3f;
+        d.inv_view_proj[14] = 3.0f; d.inv_view_proj[15] = 1.0f;
+        d.camera[2] = 4.0f;
+        d.clear_color[0] = d.clear_color[1] = d.clear_color[2] = 0.5f;
+        d.width = W; d.height = H; d.samples = 256; d.max_depth = 16; d.rr_depth = 8; d.seed = 1;
+        d.lights = dome; d.nlights = (uint32_t)lit;
+        if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, rgba, &err) != 0) {
+            ++g_fail;
+            printf("FAIL render %s: %s\n", m[c].name, lrt_vk_engine_last_error(e));
+            continue;
+        }
+        double sum = 0.0;
+        float hi = 0.0f;
+        int n = 0;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                float u = (2.0f * (x + 0.5f) / W - 1.0f) * 0.3f, v = (2.0f * (y + 0.5f) / H - 1.0f) * 0.3f;
+                if (sqrtf(u * u + v * v) > 0.2f) continue; /* inside the sphere's disc */
+                float g = rgba[(y * W + x) * 4 + 1];
+                sum += g;
+                if (g > hi) hi = g;
+                ++n;
+            }
+        float env = tonemap(0.5f), mean = (float)(sum / n);
+        printf("furnace %-10s %s mean %.3f max %.3f, environment %.3f\n", m[c].name,
+               lit ? "dome light" : "background", mean, hi, env);
+        if (lit && !(fabsf(mean - plain[c]) <= 0.006f)) { ++g_fail; puts("FAIL light sampling"); }
+        plain[c] = mean;
+        if (!(mean <= env + 0.005f) || !(mean > 0.5f * env)) { ++g_fail; puts("FAIL furnace"); }
+    }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
+int main(void) {
+    lrt_vk_engine_options opt;
+    memset(&opt, 0, sizeof opt);
+    opt.device_index = -1;
+    opt.prefer_discrete = 1;
+    opt.want_ray_tracing = 1;
+    lrt_result err = LRT_RESULT_OK;
+    lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
+    if (!e) { puts("no Vulkan device, skipped"); return 0; }
+    printf("device: %s\n", lrt_vk_engine_device_name(e));
+    check_eval(e);
+    check_albedo(e);
+    check_furnace(e);
+    lrt_vk_engine_destroy(e);
+    printf("%d failures\n", g_fail);
+    return g_fail != 0;
+}

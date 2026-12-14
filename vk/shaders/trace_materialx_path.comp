@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
+#include "lightbsdf.glsl"
 
 // Headless triangle MaterialX/OpenPBR path tracer. All variable-sized inputs
 // are descriptor-backed SSBOs so the pipeline needs no sampled-image objects or
@@ -402,6 +404,30 @@ void main(){
       if(alphaMode==0)opacity=1.0;else if(alphaMode==1)opacity=opacity>=materials[mb+55u]?1.0:0.0;
       if(opacity<1.0&&rnd(seed)>opacity){o=h.p+d*1e-4;continue;}
       radiance+=beta*emission;
+      // Material slot 71 == 1 selects LightBSDF; slot 51 != 0 is thin-walled.
+      if(int(round(materials[mb+71u]))==1){
+        vec3 N=front?h.n:-h.n;
+        vec3 T=normalize(abs(N.z)<0.9?cross(N,vec3(0,0,1)):cross(N,vec3(0,1,0))),B=cross(N,T);
+        LbParams lp=LbParams(materials[mb+3u],vec3(materials[mb],materials[mb+1u],materials[mb+2u]),metal,
+            specWeight,rough,ior,transmission,transmissionColor,transmissionDepth,subsurface,subsurfaceColor,
+            coatWeight,coatColor,coatRough,coatIor,materials[mb+51u]!=0.0);
+        // A graph drives the weighted base colour directly.
+        if(graphs[gb]>0.0&&graphs[gb+1u]>=0.0){lp.base_color=base;lp.base_weight=1.0;}
+        vec3 wo=vec3(dot(-d,T),dot(-d,B),dot(-d,N));
+        if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,conditionalPdf;bool lightDelta;int targetTri;if(sampleDirectLight(li,h.p,seed,l,lr,lightT,conditionalPdf,lightDelta,targetTri)){vec3 value;float bsdfPdf=lb_eval(lp,wo,vec3(dot(l,T),dot(l,B),dot(l,N)),value);if(dot(value,vec3(1))>0.0){Hit sh;bool blocked=traceClosest(h.p+N*(dot(N,l)<0.0?-1e-4:1e-4),l,1e-4,lightT,sh);if(!blocked||(targetTri>=0&&sh.prim==uint(targetTri))){float lightPdf=conditionalPdf*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,bsdfPdf);radiance+=beta*lr*value*mis/max(lightPdf,1e-8);}}}}
+        vec3 wl,weight;float pdf;bool transmitted;
+        float r0=rnd(seed),r1=rnd(seed),r2=rnd(seed),r3=rnd(seed);
+        if(!lb_sample(lp,wo,vec4(r0,r1,r2,r3),wl,weight,pdf,transmitted))break;
+        d=normalize(T*wl.x+B*wl.y+N*wl.z);beta*=weight;previousPdf=pdf;previousDelta=false;
+        if(transmitted&&!lp.thin_walled){
+          mediumSigmaS=vec3(0);mediumEmission=vec3(0);mediumG=0.0;
+          mediumIor=front?lb_ior(ior):1.0;
+          mediumExt=front&&transmissionDepth>0.0?-log(clamp(transmissionColor,vec3(1e-3),vec3(1)))/transmissionDepth:vec3(0);
+        }
+        o=h.p+N*(dot(N,d)<0.0?-1e-4:1e-4);
+        if(depth>=pc.path.x){float p=clamp(max(beta.r,max(beta.g,beta.b)),0.05,0.95);if(rnd(seed)>p)break;beta/=p;}
+        continue;
+      }
       base*=1.0-0.2*clamp(coatWeight*coatDarkening,0.0,1.0);
       base*=mix(vec3(1),coatColor,clamp(coatWeight*coatAffectColor,0.0,1.0));
       rough=mix(rough,coatRough,clamp(coatWeight*coatAffectRoughness,0.0,1.0));

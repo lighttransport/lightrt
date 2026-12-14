@@ -73,4 +73,7 @@ else
     gen trace_materialx_path trace_materialx_path_spv trace_materialx_path
 fi
 
+"${GLSLANG}" -V --target-env vulkan1.2 --vn lightbsdf_vk_test_spv \
+    -o "${REPO_ROOT}/tests/lightbsdf_vk_test.spv.h" "${REPO_ROOT}/tests/lightbsdf_vk_test.comp"
+
 echo "done."

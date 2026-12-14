@@ -301,6 +301,24 @@ if(BUILD_TESTING)
             target_link_libraries(lightrt_c_vk_test m)
         endif()
         add_test(NAME lightrt_c_vk_test COMMAND lightrt_c_vk_test)
+
+        # LightBSDF GLSL port against the C header and the Lean rows, and a
+        # furnace through trace_materialx_path.comp. Skips without a device.
+        add_executable(lightbsdf_vk_test
+            lightrt_vkew.c lightrt_c_tri.c tests/test_lightbsdf_vk.c)
+        target_include_directories(lightbsdf_vk_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender/tests)
+        target_link_libraries(lightbsdf_vk_test ${CMAKE_DL_LIBS})
+        if(Threads_FOUND)
+            target_link_libraries(lightbsdf_vk_test Threads::Threads)
+        endif()
+        if(NOT MSVC)
+            target_compile_options(lightbsdf_vk_test PRIVATE -ffp-contract=off)
+            target_link_libraries(lightbsdf_vk_test m)
+        endif()
+        add_test(NAME lightbsdf_vk_test COMMAND lightbsdf_vk_test)
     endif()
 endif()
 

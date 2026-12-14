@@ -1,0 +1,245 @@
+// LightBSDF (lightbsdf_surface, EXT-003): GLSL port of
+// examples/mtlxrender/lightbsdf.h, without thick-glass compensation.
+// Directions are in the local frame of the OUTWARD normal; wo.z < 0 is inside.
+
+#define LB_PI 3.14159265358979323846
+#define LB_MU_MIN 1e-4
+
+struct LbParams {
+  float base_weight; vec3 base_color; float metalness;
+  float specular_weight, specular_roughness, specular_ior;
+  float transmission_weight; vec3 transmission_color; float transmission_depth;
+  float subsurface_weight; vec3 subsurface_color;
+  float coat_weight; vec3 coat_color; float coat_roughness, coat_ior;
+  bool thin_walled;
+};
+
+float lb_clamp01(float x) { return x > 0.0 ? (x < 1.0 ? x : 1.0) : 0.0; }
+vec3 lb_clamp013(vec3 x) { return vec3(lb_clamp01(x.x), lb_clamp01(x.y), lb_clamp01(x.z)); }
+float lb_alpha(float r) { r = lb_clamp01(r); return max(r * r, 1.0 / 64.0); }
+float lb_ior(float n) { return max(1.05, min(3.0, n)); }
+float lb_f0(float n) { n = lb_ior(n); float r = (n - 1.0) / (n + 1.0); return r * r; }
+
+float lb_ramp(float mu) { return max(0.0, min(1.0, 2.0 - 64.0 * mu)); }
+float lb_a_raw(float a, float mu) {
+  float t = max(0.0, a - 0.28);
+  return 1.0 - 1.13 * (mu / (mu + 0.62)) * ((t * t) / (t + 0.075));
+}
+float lb_b_raw(float a, float mu) {
+  float o = 1.0 - mu, o2 = o * o;
+  float poly = 0.017 + 0.044 * o + 0.122 * o2;
+  float scale = 0.74 * a + 7.7 * a * a;
+  return poly + (1.16 * o2 * o2 * o) / (1.0 + scale / (mu + 0.087));
+}
+float lb_white_upper(float a, float mu) { return min(1.0, max(lb_ramp(mu), lb_a_raw(a, mu))); }
+float lb_albedo_upper(float a, float f0, float mu) {
+  return min(1.0, max(lb_ramp(mu), f0 * lb_a_raw(a, mu) + (1.0 - f0) * lb_b_raw(a, mu)));
+}
+
+struct LbWeights { vec3 coat_through; float spec_through, white_through; vec3 diffuse, metal_comp; };
+
+LbWeights lb_weights(LbParams p, float mu) {
+  LbWeights w;
+  float a = lb_alpha(p.specular_roughness), cw = lb_clamp01(p.coat_weight);
+  float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
+  float ss = lb_clamp01(p.subsurface_weight);
+  float coat_pass = max(0.0, 1.0 - cw * lb_albedo_upper(lb_alpha(p.coat_roughness), lb_f0(p.coat_ior), mu));
+  w.spec_through = max(0.0, 1.0 - lb_albedo_upper(a, lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior), mu));
+  w.white_through = max(0.0, 1.0 - lb_white_upper(a, mu));
+  vec3 bc = lb_clamp013(p.base_color);
+  w.coat_through = (vec3(1.0) - cw * (vec3(1.0) - lb_clamp013(p.coat_color))) * coat_pass;
+  w.diffuse = (1.0 - m) * (1.0 - tw) * w.spec_through *
+      ((1.0 - ss) * (lb_clamp01(p.base_weight) * bc) + ss * lb_clamp013(p.subsurface_color));
+  w.metal_comp = m * w.white_through * bc;
+  return w;
+}
+
+vec3 lb_normalize(vec3 a) { float l = sqrt(dot(a, a)); return l > 0.0 ? a / l : vec3(0.0, 0.0, 1.0); }
+
+vec3 lb_half(float a, vec3 v, float u, float w) {
+  vec3 s = lb_normalize(vec3(a * v.x, a * v.y, v.z));
+  float z = (1.0 - w) * (1.0 + s.z) - s.z;
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float phi = 2.0 * LB_PI * u;
+  vec3 h = vec3(r * cos(phi) + s.x, r * sin(phi) + s.y, z + s.z);
+  return lb_normalize(vec3(a * h.x, a * h.y, max(h.z, 0.0)));
+}
+vec3 lb_reflect(vec3 v, vec3 h) { return 2.0 * dot(v, h) * h - v; }
+float lb_snell_k(float eta, float c) { return 1.0 - eta * eta * (1.0 - c * c); }
+vec3 lb_refract(float eta, vec3 v, vec3 h) {
+  float c = dot(v, h);
+  float s = eta * c - sqrt(max(0.0, lb_snell_k(eta, c)));
+  return s * h - eta * v;
+}
+float lb_fresnel(float eta, float c) {
+  float k = lb_snell_k(eta, c);
+  if (k <= 0.0) return 1.0;
+  float t = sqrt(k);
+  float a = (eta * c - t) / (eta * c + t), b = (c - eta * t) / (c + eta * t);
+  return (a * a + b * b) / 2.0;
+}
+float lb_schlick(float f0, float c) { float o = max(0.0, 1.0 - c), o2 = o * o; return f0 + (1.0 - f0) * (o2 * o2 * o); }
+float lb_root(float a, float x, float y, float z) { return sqrt((a * x) * (a * x) + (a * y) * (a * y) + z * z); }
+float lb_mask(float a, vec3 v, float lx, float ly, float cl) {
+  if (cl <= 0.0) return 0.0;
+  float rv = lb_root(a, v.x, v.y, v.z);
+  return cl * (v.z + rv) / (v.z * lb_root(a, lx, ly, cl) + cl * rv);
+}
+float lb_visible_d(float a, vec3 v, vec3 h) {
+  float t = h.x * h.x + h.y * h.y + a * a * h.z * h.z;
+  float d = a * a / (LB_PI * t * t);
+  float c = dot(v, h);
+  return c > 0.0 ? d * c * 2.0 / (v.z + lb_root(a, v.x, v.y, v.z)) : 0.0;
+}
+
+#define LB_COAT 0
+#define LB_SPEC 1
+#define LB_GLASS 2
+#define LB_UP 3
+#define LB_DOWN 4
+#define LB_LOBES 5
+
+struct LbState {
+  LbParams p; LbWeights w; vec3 v; bool inside;
+  float a, ac, f0s, f0c, eta, back;
+  float prob[LB_LOBES];
+};
+
+bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
+  s.p = p;
+  s.inside = wo.z < 0.0;
+  s.v = lb_normalize(vec3(wo.x, wo.y, abs(wo.z)));
+  if (s.v.z < LB_MU_MIN) s.v.z = LB_MU_MIN;
+  s.a = lb_alpha(p.specular_roughness);
+  s.ac = lb_alpha(p.coat_roughness);
+  s.f0s = lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior);
+  s.f0c = lb_f0(p.coat_ior);
+  float n = lb_ior(p.specular_ior);
+  s.eta = s.inside && !p.thin_walled ? n : 1.0 / n;
+  s.back = lb_fresnel(s.eta, s.v.z);
+  s.w = lb_weights(p, s.v.z);
+  float cw = lb_clamp01(p.coat_weight);
+  float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
+  float below = dot(s.w.coat_through, vec3(1.0 / 3.0));
+  float diff = dot(s.w.diffuse + s.w.metal_comp, vec3(1.0 / 3.0));
+  float thin = p.thin_walled ? below * (1.0 - m) * tw * s.w.white_through : 0.0;
+  s.prob[LB_COAT] = cw * lb_albedo_upper(s.ac, s.f0c, s.v.z);
+  s.prob[LB_SPEC] = below * ((1.0 - m) * (1.0 - tw) * lb_albedo_upper(s.a, s.f0s, s.v.z) + m);
+  s.prob[LB_GLASS] = below * (1.0 - m) * tw;
+  s.prob[LB_UP] = below * diff + thin * s.back;
+  s.prob[LB_DOWN] = thin * (1.0 - s.back);
+  float sum = 0.0;
+  for (int i = 0; i < LB_LOBES; ++i) sum += s.prob[i];
+  if (!(sum > 0.0)) return false;
+  for (int i = 0; i < LB_LOBES; ++i) s.prob[i] /= sum;
+  return true;
+}
+
+// value * |cos| and the sampling density; wi in the frame of the view's side.
+float lb_eval_local(LbState s, vec3 wi, out vec3 value) {
+  LbParams p = s.p;
+  vec3 v = s.v;
+  float cw = lb_clamp01(p.coat_weight);
+  float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
+  float pdf = 0.0;
+  value = vec3(0.0);
+  if (wi.z > 0.0) {
+    vec3 h = lb_normalize(v + wi);
+    float voh = dot(v, h);
+    if (voh <= 0.0) return 0.0;
+    float lam = wi.z / LB_PI;
+    float d = lb_visible_d(s.a, v, h) / (4.0 * voh);
+    float dc = lb_visible_d(s.ac, v, h) / (4.0 * voh);
+    float g = lb_mask(s.a, v, wi.x, wi.y, wi.z) * d;
+    float coat = cw * lb_schlick(s.f0c, voh) * lb_mask(s.ac, v, wi.x, wi.y, wi.z) * dc;
+    float f = lb_fresnel(s.eta, voh);
+    float glass = f * g + (p.thin_walled ? s.w.white_through * s.back * lam : 0.0);
+    vec3 bc = lb_clamp013(p.base_color);
+    vec3 cos_part = (s.w.diffuse + s.w.metal_comp) * lam;
+    vec3 metal = vec3(lb_schlick(bc.x, voh), lb_schlick(bc.y, voh), lb_schlick(bc.z, voh));
+    vec3 spec = vec3((1.0 - m) * (1.0 - tw) * lb_schlick(s.f0s, voh) * g) + m * metal * g;
+    value = vec3(coat) + s.w.coat_through * (spec + vec3((1.0 - m) * tw * glass) + cos_part);
+    pdf = s.prob[LB_COAT] * dc + s.prob[LB_SPEC] * d + s.prob[LB_GLASS] * f * d + s.prob[LB_UP] * lam;
+  } else if (wi.z < 0.0) {
+    float ci = -wi.z, val = 0.0, comp = 0.0, lam = ci / LB_PI;
+    bool tint = p.thin_walled || p.transmission_depth <= 0.0;
+    if (p.thin_walled) {
+      vec3 h = lb_normalize(vec3(v.x + wi.x, v.y + wi.y, v.z + ci));
+      float voh = dot(v, h);
+      if (voh > 0.0) {
+        float d = lb_visible_d(s.a, v, h) / (4.0 * voh);
+        float f = lb_fresnel(s.eta, voh);
+        val = (1.0 - f) * lb_mask(s.a, v, wi.x, wi.y, ci) * d;
+        pdf = s.prob[LB_GLASS] * (1.0 - f) * d;
+      }
+      comp = s.w.white_through * (1.0 - s.back) * lam;
+      pdf += s.prob[LB_DOWN] * lam;
+    } else {
+      float e = 1.0 / s.eta;
+      vec3 raw = v + e * wi;
+      float sgn = raw.z < 0.0 ? -1.0 : 1.0;
+      vec3 h = sgn * lb_normalize(raw);
+      float voh = dot(v, h), vih = dot(wi, h);
+      if (voh > 0.0 && vih < 0.0) {
+        float jac = e * e * -vih / ((voh + e * vih) * (voh + e * vih));
+        float d = lb_visible_d(s.a, v, h) * jac;
+        float f = lb_fresnel(s.eta, voh);
+        val = (1.0 - f) * lb_mask(s.a, v, wi.x, wi.y, ci) * d;
+        pdf = s.prob[LB_GLASS] * (1.0 - f) * d;
+      }
+    }
+    vec3 t = tint ? lb_clamp013(p.transmission_color) : vec3(1.0);
+    value = s.w.coat_through * (1.0 - m) * tw * t * (val + comp);
+  }
+  return pdf;
+}
+
+// wo, wi in the outward-normal frame.
+float lb_eval(LbParams p, vec3 wo, vec3 wi, out vec3 value) {
+  LbState s;
+  value = vec3(0.0);
+  if (!lb_prepare(p, wo, s)) return 0.0;
+  if (s.inside) wi.z = -wi.z;
+  return lb_eval_local(s, wi, value);
+}
+
+// r.x picks the lobe, r.yz the direction, r.w reflection or refraction.
+bool lb_sample(LbParams p, vec3 wo, vec4 r, out vec3 wi, out vec3 weight, out float pdf,
+               out bool transmitted) {
+  wi = vec3(0.0); weight = vec3(0.0); pdf = 0.0; transmitted = false;
+  LbState s;
+  if (!lb_prepare(p, wo, s)) return false;
+  int lobe = 0;
+  float acc = 0.0;
+  for (int i = 0; i < LB_LOBES; ++i) {
+    if (s.prob[i] <= 0.0) continue;
+    lobe = i;
+    acc += s.prob[i];
+    if (r.x < acc) break;
+  }
+  vec3 l;
+  if (lobe == LB_UP || lobe == LB_DOWN) {
+    float rr = sqrt(r.y), phi = 2.0 * LB_PI * r.z;
+    float z = sqrt(max(0.0, 1.0 - r.y));
+    l = vec3(rr * cos(phi), rr * sin(phi), lobe == LB_UP ? z : -z);
+  } else {
+    vec3 h = lb_half(lobe == LB_COAT ? s.ac : s.a, s.v, r.y, r.z);
+    l = lb_reflect(s.v, h);
+    if (lobe == LB_GLASS && r.w >= lb_fresnel(s.eta, dot(s.v, h))) {
+      if (p.thin_walled) l.z = -l.z;
+      else l = lb_refract(s.eta, s.v, h);
+      if (!(l.z < 0.0)) return false;
+    } else if (!(l.z > 0.0)) {
+      return false;
+    }
+  }
+  l = lb_normalize(l);
+  vec3 value;
+  pdf = lb_eval_local(s, l, value);
+  if (!(pdf > 0.0)) return false;
+  weight = value / pdf;
+  transmitted = l.z < 0.0;
+  if (s.inside) l.z = -l.z;
+  wi = l;
+  return true;
+}
