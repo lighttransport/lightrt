@@ -17,7 +17,7 @@ static void check(int kind, const char *what, int id, double got, double want, d
 #define F(x) ((float)(x))
 #define PARAMS(bw, bc0, bc1, bc2, m, sw, sr, ior, tw, t0, t1, t2, ssw, s0, s1, s2, cw, c0, c1, c2, cr, ci, thin) \
     { F(bw), {F(bc0), F(bc1), F(bc2)}, F(m), F(sw), F(sr), F(ior), F(tw), {F(t0), F(t1), F(t2)}, 1.0f, \
-      F(ssw), {F(s0), F(s1), F(s2)}, F(cw), {F(c0), F(c1), F(c2)}, F(cr), F(ci), thin }
+      F(ssw), {F(s0), F(s1), F(s2)}, F(cw), {F(c0), F(c1), F(c2)}, F(cr), F(ci), thin, 0 }
 
 static void bound_row(int id, double a, double f0, double mu, double albedo, double white) {
     ++g_rows;

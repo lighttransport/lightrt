@@ -52,6 +52,7 @@ static void random_params(LbParams *p) {
     p->transmission_weight = range(); p->transmission_depth = rnd() < 0.5f ? 0.0f : 1.0f;
     p->subsurface_weight = range(); p->coat_weight = range(); p->coat_roughness = range();
     p->coat_ior = 0.8f + 2.6f * rnd(); p->thin_walled = rnd() < 0.3f;
+    p->compensate = 0;
     for (int i = 0; i < 3; ++i) {
         p->base_color[i] = range(); p->transmission_color[i] = range();
         p->subsurface_color[i] = range(); p->coat_color[i] = range();
@@ -106,6 +107,42 @@ int main(void) {
                 printf("FAIL pdf material %d channel %d: sampled %f evaluated %f\n", m, i, a[i], b[i]);
             }
     }
+    /* compensated white thick glass in the table's slabs: never above one, and
+     * never darker than without compensation */
+    double plain_sum = 0.0, comp_sum = 0.0, top = 0.0;
+    for (int m = 0; m < 300; ++m) {
+        LbParams p = {0};
+        p.specular_weight = 1.0f; p.transmission_weight = 1.0f; p.transmission_depth = 1.0f;
+        for (int i = 0; i < 3; ++i) p.transmission_color[i] = p.coat_color[i] = 1.0f;
+        p.specular_ior = m % 2 ? 1.6f : 1.5f;
+        p.specular_roughness = 0.3f + 0.7f * rnd();
+        float mu = m % 5 == 0 ? 0.01f + 0.1f * rnd() : 0.05f + 0.95f * rnd();
+        LbV wo = lb_v(sqrtf(1.0f - mu * mu), 0.0f, rnd() < 0.5f ? -mu : mu);
+        double a[3], ea[3], b[3], eb[3];
+        uint64_t seed = g_state;
+        albedo(&p, wo, 100000, a, ea);
+        g_state = seed;
+        p.compensate = 1;
+        albedo(&p, wo, 100000, b, eb);
+        plain_sum += a[0]; comp_sum += b[0];
+        if (b[0] > top) top = b[0];
+        if (!(b[0] <= 1.0 + 4.0 * eb[0] + 1e-5) || !(b[0] >= a[0] - 1e-9)) {
+            ++fail;
+            printf("FAIL compensation %d: %f without, %f with +- %f\n", m, a[0], b[0], eb[0]);
+        }
+        if (m < 20) {
+            double u[3], eu[3];
+            p.specular_roughness = 0.6f + 0.4f * rnd();
+            albedo(&p, wo, 200000, b, eb);
+            uniform_albedo(&p, wo, 2000000, u, eu);
+            if (!(fabs(b[0] - u[0]) <= 5.0 * sqrt(eb[0] * eb[0] + eu[0] * eu[0]) + 2e-3)) {
+                ++fail;
+                printf("FAIL compensated pdf %d: sampled %f evaluated %f\n", m, b[0], u[0]);
+            }
+        }
+    }
+    printf("300 compensated thick glasses: mean albedo %.3f -> %.3f, largest %.4f\n",
+           plain_sum / 300, comp_sum / 300, top);
     printf("%d failures\n", fail);
     return fail != 0;
 }

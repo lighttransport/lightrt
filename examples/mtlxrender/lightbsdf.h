@@ -9,11 +9,18 @@
  * The albedo bounds are the model's formulas evaluated in binary32 without the
  * upward corrections of LightBsdfBinary32.lean, so they may round a few units
  * below the exact formula.
+ *
+ * Optional thick-glass compensation (LbParams.compensate) follows
+ * LightBsdfCompensation.lean: both branches of a thick interface are scaled by
+ * 1 / (E_up + reserve), E_up from the certified albedo table. It applies only
+ * inside the table's IOR slabs (about 1.5 and 1.6) and for alpha >= 0.09, the
+ * range the binary32 lobe error was measured over; elsewhere the gain is one.
  */
 #ifndef MTLXRENDER_LIGHTBSDF_H_
 #define MTLXRENDER_LIGHTBSDF_H_
 
 #include <math.h>
+#include "cert_albedo_table.h"
 
 #define LB_PI 3.14159265358979323846f
 #define LB_MU_MIN 1e-4f
@@ -25,6 +32,7 @@ typedef struct {
     float subsurface_weight, subsurface_color[3];
     float coat_weight, coat_color[3], coat_roughness, coat_ior;
     int thin_walled;
+    int compensate; /* certified thick-glass compensation */
 } LbParams;
 
 typedef struct { float x, y, z; } LbV;
@@ -164,6 +172,40 @@ static inline float lb_visible_d(float a, LbV v, LbV h) {
     return c > 0.0f ? d * c * 2.0f / (v.z + lb_root(a, v.x, v.y, v.z)) : 0.0f;
 }
 
+/* ---- thick-glass compensation ------------------------------------------- */
+
+#define LB_RESERVE 1.5e-3
+#define LB_LOOKUP_EPS 1.0e-5
+#define LB_COMP_ALPHA_MIN 0.09f
+
+/* Largest E_up over every cell that may contain the exact (mu, alpha, eta);
+ * one when unsupported. */
+static inline double lb_table_upper(float mu, float alpha, float eta) {
+    if (!(mu > 0.0f && mu <= 1.0f && alpha > 0.0f && alpha <= 1.0f)) return 1.0;
+    int e = -1;
+    for (int k = 0; k < CERT_ALBEDO_ETA_COUNT; ++k)
+        if (fabs((double)eta - cert_albedo_eta[k]) <= CERT_ALBEDO_ETA_HALFWIDTH - LB_LOOKUP_EPS) e = k;
+    if (e < 0) return 1.0;
+    int i0 = (int)floor(((double)mu - LB_LOOKUP_EPS) * CERT_ALBEDO_MU);
+    int i1 = (int)floor(((double)mu + LB_LOOKUP_EPS) * CERT_ALBEDO_MU);
+    int j0 = (int)floor(((double)alpha - LB_LOOKUP_EPS) * CERT_ALBEDO_ALPHA);
+    int j1 = (int)floor(((double)alpha + LB_LOOKUP_EPS) * CERT_ALBEDO_ALPHA);
+    if (i0 < 0 || j0 < 0) return 1.0;
+    if (i1 >= CERT_ALBEDO_MU) i1 = CERT_ALBEDO_MU - 1;
+    if (j1 >= CERT_ALBEDO_ALPHA) j1 = CERT_ALBEDO_ALPHA - 1;
+    double up = 0.0;
+    for (int j = j0; j <= j1; ++j)
+        for (int i = i0; i <= i1; ++i)
+            up = fmax(up, (double)cert_albedo_upper_tab[e][j][i]);
+    return up;
+}
+
+static inline float lb_glass_gain(float mu, float alpha, float eta) {
+    if (alpha < LB_COMP_ALPHA_MIN) return 1.0f;
+    double up = lb_table_upper(mu, alpha, eta);
+    return up >= 1.0 ? 1.0f : (float)(1.0 / fmin(1.0, up + LB_RESERVE));
+}
+
 /* ---- evaluation ----------------------------------------------------------- */
 
 enum { LB_COAT, LB_SPEC, LB_GLASS, LB_UP, LB_DOWN, LB_LOBES };
@@ -173,7 +215,7 @@ typedef struct {
     LbWeights w;
     LbV v;            /* view in the frame of its own side, v.z > 0 */
     int inside;
-    float a, ac, f0s, f0c, eta, back;
+    float a, ac, f0s, f0c, eta, back, gain;
     float prob[LB_LOBES];
 } LbState;
 
@@ -191,6 +233,7 @@ static inline int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
     s->eta = s->inside && !p->thin_walled ? n : 1.0f / n;
     s->back = lb_fresnel(s->eta, s->v.z);
     s->w = lb_weights(p, s->v.z);
+    s->gain = p->compensate && !p->thin_walled ? lb_glass_gain(s->v.z, s->a, s->eta) : 1.0f;
 
     float cw = lb_clamp01(p->coat_weight);
     float m = lb_clamp01(p->base_metalness), tw = lb_clamp01(p->transmission_weight);
@@ -231,7 +274,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
         float g = lb_mask(s->a, v, wi.x, wi.y, wi.z) * d;
         float coat = cw * lb_schlick(s->f0c, voh) * lb_mask(s->ac, v, wi.x, wi.y, wi.z) * dc;
         float f = lb_fresnel(s->eta, voh);
-        float glass = f * g + (p->thin_walled ? s->w.white_through * s->back * lam : 0.0f);
+        float glass = s->gain * f * g + (p->thin_walled ? s->w.white_through * s->back * lam : 0.0f);
         for (int i = 0; i < 3; ++i) {
             float bc = lb_clamp01(p->base_color[i]);
             float cos_part = s->w.diffuse[i] * lam + s->w.metal_comp[i] * lam;
@@ -268,7 +311,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
                 float jac = e * e * -vih / ((voh + e * vih) * (voh + e * vih));
                 float d = lb_visible_d(s->a, v, h) * jac;
                 float f = lb_fresnel(s->eta, voh);
-                val = (1.0f - f) * lb_mask(s->a, v, wi.x, wi.y, ci) * d;
+                val = s->gain * (1.0f - f) * lb_mask(s->a, v, wi.x, wi.y, ci) * d;
                 pdf = s->prob[LB_GLASS] * (1.0f - f) * d;
             }
         }
