@@ -2167,6 +2167,29 @@ int mtlx_eval_surface(ShadeContext *ctx, int surface_node, OpenPBRParams *out) {
         out->emission_color = in_color(ctx, n, "emission_color", out->emission_color);
         out->opacity = in_float(ctx, n, "geometry_opacity", 1.0f);
         apply_normal_input(ctx, n, "geometry_normal", out);
+    } else if (!strcmp(cat, "lightbsdf_surface")) {
+        out->surface_model = MTLX_SURFACE_LIGHTBSDF;
+        out->base_weight = in_float(ctx, n, "base_weight", 1.0f);
+        out->base_color = in_color(ctx, n, "base_color", out->base_color);
+        out->metalness = in_float(ctx, n, "base_metalness", 0.0f);
+        out->specular_weight = in_float(ctx, n, "specular_weight", 1.0f);
+        out->specular_roughness = in_float(ctx, n, "specular_roughness", 0.3f);
+        out->specular_ior = in_float(ctx, n, "specular_ior", 1.5f);
+        out->transmission = in_float(ctx, n, "transmission_weight", 0.0f);
+        out->transmission_color = in_color(ctx, n, "transmission_color", out->transmission_color);
+        out->transmission_depth = in_float(ctx, n, "transmission_depth", 0.0f);
+        out->subsurface = in_float(ctx, n, "subsurface_weight", 0.0f);
+        out->subsurface_color = in_color(ctx, n, "subsurface_color", out->subsurface_color);
+        out->subsurface_radius = in_color(ctx, n, "subsurface_radius", out->subsurface_radius);
+        out->coat_weight = in_float(ctx, n, "coat_weight", 0.0f);
+        out->coat_color = in_color(ctx, n, "coat_color", out->coat_color);
+        out->coat_roughness = in_float(ctx, n, "coat_roughness", 0.0f);
+        out->coat_ior = in_float(ctx, n, "coat_ior", 1.6f);
+        out->emission = in_float(ctx, n, "emission_luminance", 0.0f);
+        out->emission_color = in_color(ctx, n, "emission_color", out->emission_color);
+        out->opacity = in_float(ctx, n, "geometry_opacity", 1.0f);
+        out->thin_walled = in_float(ctx, n, "geometry_thin_walled", 0.0f) != 0.0f;
+        apply_normal_input(ctx, n, "geometry_normal", out);
     } else if (!strcmp(cat, "gltf_pbr")) {
         out->base_color = in_color(ctx, n, "base_color", out->base_color);
         out->metalness = in_float(ctx, n, "metallic", 1.0f);

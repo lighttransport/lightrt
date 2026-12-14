@@ -19,6 +19,9 @@ enum {
     MTLX_DIFFUSE_BURLEY = 3
 };
 
+#define MTLX_SURFACE_DEFAULT 0
+#define MTLX_SURFACE_LIGHTBSDF 1
+
 #define MTLX_MAX_DIFFUSE_LOBES 32
 
 typedef struct {
@@ -127,6 +130,10 @@ typedef struct {
     /* geometry */
     v3    normal;   /* world-space shading normal (normal-map applied) */
     float opacity;
+    /* lightbsdf_surface (lightbsdf.h) shades by its own model; the fields above
+     * that share OpenPBR names carry its inputs. */
+    int   surface_model; /* MTLX_SURFACE_* */
+    int   thin_walled;   /* geometry_thin_walled, read for LightBSDF */
 } OpenPBRParams;
 
 /* Preserve distinct phase functions in composed VDFs. Exceeding this bound

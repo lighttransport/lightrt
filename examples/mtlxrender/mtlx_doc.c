@@ -261,6 +261,7 @@ static int resolve_graph_output(Builder *b, int graph_id, const char *outname, c
 static const char *is_shader_category(const char *tag) {
     if (!strcmp(tag, "standard_surface")) return tag;
     if (!strcmp(tag, "open_pbr_surface")) return tag;
+    if (!strcmp(tag, "lightbsdf_surface")) return tag;
     return NULL;
 }
 

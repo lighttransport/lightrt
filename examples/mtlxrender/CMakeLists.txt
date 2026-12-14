@@ -125,6 +125,20 @@ target_include_directories(pixel_filter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LI
 target_link_libraries(pixel_filter PRIVATE m)
 add_test(NAME pixel_filter COMMAND pixel_filter)
 
+add_executable(lightbsdf_response tests/lightbsdf_response.c)
+add_executable(lightbsdf_furnace tests/lightbsdf_furnace.c)
+add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
+    bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
+foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_bind)
+    target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(${t} PRIVATE _POSIX_C_SOURCE=200809L)
+    target_link_libraries(${t} PRIVATE m)
+    if(NOT MSVC)
+        target_compile_options(${t} PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
 add_executable(eon_response tests/eon_response.c bsdf.c)
 target_include_directories(eon_response PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(eon_response PRIVATE m)

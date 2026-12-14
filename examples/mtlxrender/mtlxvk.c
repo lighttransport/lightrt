@@ -135,6 +135,9 @@ int main(int argc, char **argv) {
             openpbr_defaults(&p);
             if (mtlx_eval_surface(&ctx, mat->surface_node, &p) == 0)
                 map_params(&p, prim);
+            if (p.surface_model == MTLX_SURFACE_LIGHTBSDF)
+                fprintf(stderr, "mtlxvk: %s: lightbsdf_surface is shaded by the OpenPBR model here\n",
+                        mat->name);
             printf("  [%2u] %-28s base=(%.3f %.3f %.3f) metal=%.2f rough=%.2f ior=%.2f%s\n",
                    n, mat->name, prim->base_color[0], prim->base_color[1],
                    prim->base_color[2], prim->metalness, prim->roughness,

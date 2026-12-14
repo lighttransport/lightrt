@@ -1,4 +1,5 @@
 #include "bsdf.h"
+#include "lightbsdf.h"
 #include "certified_bsdf.h"
 #include <pthread.h>
 
@@ -1392,7 +1393,62 @@ static void interior_glass_rebalance(Layers *L, int entering) {
     L->pd /= n; L->ps = (L->ps + add) / n; L->pc /= n; L->pg /= n; L->pm /= n;
 }
 
+/* ---- LightBSDF ------------------------------------------------------- */
+static LbParams lb_from_params(const OpenPBRParams *p) {
+    LbParams q = {
+        p->base_weight, {p->base_color.x, p->base_color.y, p->base_color.z}, p->metalness,
+        p->specular_weight, p->specular_roughness, p->specular_ior,
+        p->transmission, {p->transmission_color.x, p->transmission_color.y, p->transmission_color.z},
+        p->transmission_depth,
+        p->subsurface, {p->subsurface_color.x, p->subsurface_color.y, p->subsurface_color.z},
+        p->coat_weight, {p->coat_color.x, p->coat_color.y, p->coat_color.z},
+        p->coat_roughness, p->coat_ior, p->thin_walled};
+    return q;
+}
+
+static v3 lb_eval_world(const OpenPBRParams *p, v3 Ns, v3 wo, v3 wi, v3 *out_diffuse,
+                        v3 *out_specular, float *pdf_out) {
+    v3 N = v3_normalize(Ns), t, b;
+    onb(N, &t, &b);
+    LbParams q = lb_from_params(p);
+    LbState s;
+    float val[3] = {0.0f, 0.0f, 0.0f}, diff[3] = {0.0f, 0.0f, 0.0f}, pdf = 0.0f;
+    float cl = fabsf(v3_dot(wi, N));
+    if (cl > 0.0f &&
+        lb_prepare(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), &s)) {
+        LbV l = lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N));
+        if (s.inside) l.z = -l.z;
+        pdf = lb_eval_local(&s, l, val, diff);
+    }
+    float k = cl > 0.0f ? 1.0f / cl : 0.0f;
+    v3 f = v3_scale(v3_make(val[0], val[1], val[2]), k);
+    v3 d = v3_scale(v3_make(diff[0], diff[1], diff[2]), k);
+    if (out_diffuse) *out_diffuse = d;
+    if (out_specular) *out_specular = v3_sub(f, d);
+    if (pdf_out) *pdf_out = pdf;
+    return f;
+}
+
+static int lb_sample_world(const OpenPBRParams *p, v3 Ns, v3 wo, pcg32 *rng, BsdfSample *out) {
+    v3 N = v3_normalize(Ns), t, b;
+    onb(N, &t, &b);
+    LbParams q = lb_from_params(p);
+    float r0 = pcg32_f(rng), r1 = pcg32_f(rng), r2 = pcg32_f(rng), r3 = pcg32_f(rng);
+    LbSample s;
+    if (!lb_sample(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, &s))
+        return 0;
+    memset(out, 0, sizeof(*out));
+    out->wi = v3_normalize(to_world(v3_make(s.wi.x, s.wi.y, s.wi.z), t, b, N));
+    out->throughput = v3_make(s.weight[0], s.weight[1], s.weight[2]);
+    out->pdf = s.pdf;
+    out->transmission = s.transmitted;
+    out->crossed = s.transmitted && !p->thin_walled;
+    return 1;
+}
+
 int bsdf_sample(const OpenPBRParams *p, v3 Ns, v3 wo, pcg32 *rng, BsdfSample *out) {
+    if (p->surface_model == MTLX_SURFACE_LIGHTBSDF)
+        return lb_sample_world(p, Ns, wo, rng, out);
     v3 Nn = v3_normalize(Ns);
     /* Sign of the raw (outward) normal vs the view direction tells us which side
      * of the dielectric interface we are on: entering air->glass (wo on the
@@ -1567,6 +1623,7 @@ VolumeMedium transmission_medium(const OpenPBRParams *p) {
     VolumeMedium m;
     m.sigma_t = v3_splat(0.0f); m.sigma_s = v3_splat(0.0f); m.g = 0.0f;
     if (p->transmission_depth <= 0.0f) return m;
+    if (p->surface_model == MTLX_SURFACE_LIGHTBSDF && p->thin_walled) return m;
     float inv = 1.0f / p->transmission_depth;
     /* extinction = -ln(clamp(transmission_color))/depth (clamp the color away
      * from 0 = infinite extinction and 1 = none for stability). */
@@ -1583,6 +1640,8 @@ VolumeMedium transmission_medium(const OpenPBRParams *p) {
 }
 
 v3 bsdf_eval(const OpenPBRParams *p, v3 Ns, v3 wo, v3 wi, float *pdf_out) {
+    if (p->surface_model == MTLX_SURFACE_LIGHTBSDF)
+        return lb_eval_world(p, Ns, wo, wi, 0, 0, pdf_out);
     v3 outward = v3_normalize(Ns);
     v3 N = face_forward(outward, wo);
     Layers L = extract(p);
@@ -1598,6 +1657,8 @@ v3 bsdf_eval(const OpenPBRParams *p, v3 Ns, v3 wo, v3 wi, float *pdf_out) {
 
 v3 bsdf_eval_lobes(const OpenPBRParams *p, v3 Ns, v3 wo, v3 wi, v3 *out_diffuse,
                    v3 *out_specular, float *pdf_out) {
+    if (p->surface_model == MTLX_SURFACE_LIGHTBSDF)
+        return lb_eval_world(p, Ns, wo, wi, out_diffuse, out_specular, pdf_out);
     v3 outward = v3_normalize(Ns);
     v3 N = face_forward(outward, wo);
     Layers L = extract(p);
