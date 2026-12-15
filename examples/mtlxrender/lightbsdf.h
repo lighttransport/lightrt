@@ -212,8 +212,10 @@ LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
 
 /* Height after a collision draw r in [0, 1). l is the signed Smith lambda of the ray (lb_lambda):
  * positive up, minus (1 + Lambda(-w)) down. Upward this is upHeight and downward downHeight of
- * LightBsdfWalkStep.lean, which prove that it samples the Smith free path and that the cap at
- * one is never active for a draw that does not escape. */
+ * LightBsdfWalkStep.lean, which prove that it samples the Smith free path and that, in exact
+ * arithmetic, the cap at one is never active for a draw that does not escape. In binary32 the
+ * escape threshold 1 - u^l is rounded, so the cap absorbs an overshoot of at most about
+ * 1.2e-7 / (l u^l) (tests/lightbsdf_walk_dir.c). */
 LB_FN float lb_collide(float l, float u, float r) {
     return fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
 }

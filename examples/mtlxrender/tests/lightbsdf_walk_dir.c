@@ -227,7 +227,9 @@ static int check_step(long n) {
             if (r > 1.0f - powf((float)u, (float)L)) { ++esc; continue; }
             float h = lb_collide((float)L, (float)u, r);
             double raw = u * pow(fmax(1.0 - r, 0x1p-24), -1.0 / L);
-            if (raw > 1.0 + 1e-5 || h < u * (1.0 - 1e-6)) ++bad;
+            /* The escape threshold 1 - u^L is rounded in binary32 (absolute error under 1.2e-7), so a
+             * draw next to it can exceed one by about 1.2e-7 / (L u^L): the cap is what absorbs it. */
+            if (raw > 1.0 + 1e-5 + 3e-7 / (L * pow(u, L)) || h < u * (1.0 - 1e-6)) ++bad;
             for (int k = 0; k < 4; ++k) below[k] += h <= x[k];
         }
         STEP_Z(esc, pow(u, L), "escape");
