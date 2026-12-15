@@ -210,6 +210,14 @@ LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
     return lb_half(a, v, r1, r2);
 }
 
+/* Height after a collision draw r in [0, 1). l is the signed Smith lambda of the ray (lb_lambda):
+ * positive up, minus (1 + Lambda(-w)) down. Upward this is upHeight and downward downHeight of
+ * LightBsdfWalkStep.lean, which prove that it samples the Smith free path and that the cap at
+ * one is never active for a draw that does not escape. */
+LB_FN float lb_collide(float l, float u, float r) {
+    return fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
+}
+
 typedef struct {
     LbV wi;        /* exit direction in the starting side's frame */
     int bounces;   /* microfacet interactions */
@@ -231,7 +239,7 @@ LB_FN int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
         } else if (fabsf(w.z) > 1e-5f) {
             float l = LB_WALK_LAMBDA(a, w), r = lb_rng(seed);
             if (w.z > 0.0f && r > 1.0f - powf(u, l)) break; /* escapes */
-            u = fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
+            u = lb_collide(l, u, r);
         }
         if (out->bounces == LB_WALK_MAX) return 0;
         ++out->bounces;

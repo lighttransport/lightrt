@@ -199,6 +199,58 @@ static int check_reciprocity(long n) {
 }
 #endif
 
+#ifndef WALK_BECKMANN
+/* The height step of lb_walk against LightBsdfWalkStep.lean: an upward ray at height u with
+ * Smith lambda L escapes with probability u^L and otherwise collides at or below x with
+ * probability 1 - (u/x)^L; a downward ray (signed lambda -k) collides below x with probability
+ * (x/u)^k, never above u. Binomial z-scores over many draws. */
+static int check_step(long n) {
+    static const double LAM[] = {0.02, 0.3, 1.0, 4.0, 30.0};
+    static const double HT[] = {0.05, 0.3, 0.7, 1.0};
+    static const double FR[] = {0.1, 0.5, 0.9};
+    int fails = 0, checks = 0;
+    double worst = 0.0;
+    uint32_t seed = 12345u;
+#define STEP_Z(count, p, what) do { \
+        double sd = sqrt((double)n * (p) * (1.0 - (p))); \
+        double z = sd > 0.0 ? ((double)(count) - (double)n * (p)) / sd : 0.0; \
+        /* probability 0 or 1: the 24-bit draw may hit the endpoint (probability 2^-24 each) */ \
+        if (sd == 0.0 && fabs((double)(count) - (double)n * (p)) > 2.0 + (double)n * 0x1p-23) z = 1e9; \
+        ++checks; if (fabs(z) > worst) worst = fabs(z); \
+        if (fabs(z) > 5.0) { ++fails; printf("FAIL step %s: z %.2f\n", what, z); } } while (0)
+    for (int a = 0; a < 5; ++a) for (int b = 0; b < 4; ++b) {
+        double L = LAM[a], u = HT[b];
+        long esc = 0, below[4] = {0, 0, 0, 0}, bad = 0;
+        double x[4] = {u + (1.0 - u) * 0.25, u + (1.0 - u) * 0.5, u + (1.0 - u) * 0.9, 1.0};
+        for (long i = 0; i < n; ++i) {
+            float r = lb_rng(&seed);
+            if (r > 1.0f - powf((float)u, (float)L)) { ++esc; continue; }
+            float h = lb_collide((float)L, (float)u, r);
+            double raw = u * pow(fmax(1.0 - r, 0x1p-24), -1.0 / L);
+            if (raw > 1.0 + 1e-5 || h < u * (1.0 - 1e-6)) ++bad;
+            for (int k = 0; k < 4; ++k) below[k] += h <= x[k];
+        }
+        STEP_Z(esc, pow(u, L), "escape");
+        for (int k = 0; k < 4; ++k) STEP_Z(below[k], 1.0 - pow(u / x[k], L), "up cdf");
+        if (bad) { ++fails; printf("FAIL step: %ld draws left [u, 1] (L %.2f, u %.2f)\n", bad, L, u); }
+    }
+    for (int a = 0; a < 5; ++a) for (int b = 0; b < 3; ++b) {
+        double k = LAM[a] + 0.5, u = HT[b + 1];
+        long below[3] = {0, 0, 0}, bad = 0;
+        for (long i = 0; i < n; ++i) {
+            float r = lb_rng(&seed);
+            float h = lb_collide((float)-k, (float)u, r);
+            if (!(h >= 0.0f && h <= (float)u)) ++bad;
+            for (int j = 0; j < 3; ++j) below[j] += h <= (float)(u * FR[j]);
+        }
+        for (int j = 0; j < 3; ++j) STEP_Z(below[j], pow(FR[j], k), "down cdf");
+        if (bad) { ++fails; printf("FAIL step: %ld downward draws left [0, u]\n", bad); }
+    }
+    printf("height step: %d checks, %d fail, max|z| %.2f\n", checks, fails, worst);
+    return fails;
+}
+#endif
+
 #ifdef WALK_BECKMANN
 #define FN 4096
 #define FL 16 /* filter deviation in cells */
@@ -313,7 +365,8 @@ int main(int argc, char **argv) {
 #ifdef __CUDACC__
     check_gpu_against_cpu();
 #endif
-    int fails = check_reference(n);
+    int fails = check_step(n);
+    fails += check_reference(n);
     fails += check_reciprocity(n);
     return fails != 0;
 #endif
