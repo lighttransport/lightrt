@@ -10,17 +10,18 @@
  * upward corrections of LightBsdfBinary32.lean, so they may round a few units
  * below the exact formula.
  *
- * Optional thick-glass compensation (LbParams.compensate) follows
- * LightBsdfCompensation.lean: both branches of a thick interface are scaled by
- * 1 / (E_up + reserve), E_up from the certified albedo table. It applies only
- * inside the table's IOR slabs (about 1.5 and 1.6) and for alpha >= 0.09, the
- * range the binary32 lobe error was measured over; elsewhere the gain is one.
+ * LbParams.compensate replaces the single-scatter lobe of THICK glass by a
+ * random walk on the Smith microsurface (Heitz et al. 2016), so light that
+ * would be lost to masking scatters again. A walk only multiplies factors in
+ * [0, 1], so it cannot gain energy (LightBsdfWalk.lean). Its single-scatter
+ * reflection equals the lobe lb_eval returns, which keeps light sampling; the
+ * rest is sampled only (LbSample.delta).
  */
 #ifndef MTLXRENDER_LIGHTBSDF_H_
 #define MTLXRENDER_LIGHTBSDF_H_
 
 #include <math.h>
-#include "cert_albedo_table.h"
+#include <stdint.h>
 
 #define LB_PI 3.14159265358979323846f
 #define LB_MU_MIN 1e-4f
@@ -32,7 +33,7 @@ typedef struct {
     float subsurface_weight, subsurface_color[3];
     float coat_weight, coat_color[3], coat_roughness, coat_ior;
     int thin_walled;
-    int compensate; /* certified thick-glass compensation */
+    int compensate; /* multiple scattering in thick glass */
 } LbParams;
 
 typedef struct { float x, y, z; } LbV;
@@ -172,38 +173,66 @@ static inline float lb_visible_d(float a, LbV v, LbV h) {
     return c > 0.0f ? d * c * 2.0f / (v.z + lb_root(a, v.x, v.y, v.z)) : 0.0f;
 }
 
-/* ---- thick-glass compensation ------------------------------------------- */
+/* ---- random walk on the microsurface ------------------------------------ */
 
-#define LB_RESERVE 1.5e-3
-#define LB_LOOKUP_EPS 1.0e-5
-#define LB_COMP_ALPHA_MIN 0.09f
+#define LB_WALK_MAX 32
 
-/* Largest E_up over every cell that may contain the exact (mu, alpha, eta);
- * one when unsupported. */
-static inline double lb_table_upper(float mu, float alpha, float eta) {
-    if (!(mu > 0.0f && mu <= 1.0f && alpha > 0.0f && alpha <= 1.0f)) return 1.0;
-    int e = -1;
-    for (int k = 0; k < CERT_ALBEDO_ETA_COUNT; ++k)
-        if (fabs((double)eta - cert_albedo_eta[k]) <= CERT_ALBEDO_ETA_HALFWIDTH - LB_LOOKUP_EPS) e = k;
-    if (e < 0) return 1.0;
-    int i0 = (int)floor(((double)mu - LB_LOOKUP_EPS) * CERT_ALBEDO_MU);
-    int i1 = (int)floor(((double)mu + LB_LOOKUP_EPS) * CERT_ALBEDO_MU);
-    int j0 = (int)floor(((double)alpha - LB_LOOKUP_EPS) * CERT_ALBEDO_ALPHA);
-    int j1 = (int)floor(((double)alpha + LB_LOOKUP_EPS) * CERT_ALBEDO_ALPHA);
-    if (i0 < 0 || j0 < 0) return 1.0;
-    if (i1 >= CERT_ALBEDO_MU) i1 = CERT_ALBEDO_MU - 1;
-    if (j1 >= CERT_ALBEDO_ALPHA) j1 = CERT_ALBEDO_ALPHA - 1;
-    double up = 0.0;
-    for (int j = j0; j <= j1; ++j)
-        for (int i = i0; i <= i1; ++i)
-            up = fmax(up, (double)cert_albedo_upper_tab[e][j][i]);
-    return up;
+static inline float lb_rng(uint32_t *state) {
+    *state = *state * 747796405u + 2891336453u;
+    uint32_t r = ((*state >> ((*state >> 28) + 4u)) ^ *state) * 277803737u;
+    return (float)(((r >> 22) ^ r) >> 8) * 0x1p-24f;
 }
 
-static inline float lb_glass_gain(float mu, float alpha, float eta) {
-    if (alpha < LB_COMP_ALPHA_MIN) return 1.0f;
-    double up = lb_table_upper(mu, alpha, eta);
-    return up >= 1.0 ? 1.0f : (float)(1.0 / fmin(1.0, up + LB_RESERVE));
+/* Smith Lambda of GGX; negative (-1 - Lambda) for a downward direction. */
+static inline float lb_lambda(float a, LbV w) {
+    float x = a * w.x / w.z, y = a * w.y / w.z;
+    float r = sqrtf(1.0f + x * x + y * y);
+    return ((w.z > 0.0f ? r : -r) - 1.0f) / 2.0f;
+}
+
+typedef struct {
+    LbV wi;        /* exit direction in the starting side's frame */
+    int bounces;   /* microfacet interactions */
+    int crossings; /* refractions */
+} LbWalk;
+
+/* v is the view (v.z > 0), eta the incident over transmitted index on its side.
+ * u is the height as the fraction of the surface below the ray. Returns 0 if
+ * the walk does not leave within LB_WALK_MAX interactions. */
+static inline int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
+    LbV w = lb_v(-v.x, -v.y, -v.z); /* propagation, in the current side's frame */
+    float u = 1.0f;
+    int flipped = 0;
+    out->bounces = out->crossings = 0;
+    for (;;) {
+        if (w.z > 0.99999f) break;
+        if (w.z < -0.99999f) {
+            u *= lb_rng(seed);
+        } else if (fabsf(w.z) > 1e-5f) {
+            float l = lb_lambda(a, w), r = lb_rng(seed);
+            if (w.z > 0.0f && r > 1.0f - powf(u, l)) break; /* escapes */
+            u = fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
+        }
+        if (out->bounces == LB_WALK_MAX) return 0;
+        ++out->bounces;
+        LbV from = lb_v(-w.x, -w.y, -w.z);
+        float r1 = lb_rng(seed), r2 = lb_rng(seed);
+        LbV h = lb_half(a, from, r1, r2);
+        if (lb_rng(seed) < lb_fresnel(eta, lb_dot(from, h))) {
+            w = lb_reflect(from, h);
+        } else {
+            LbV t = lb_refract(eta, from, h);
+            w = lb_v(t.x, t.y, -t.z); /* mirror into the other side's frame */
+            u = 1.0f - u;
+            eta = 1.0f / eta;
+            flipped ^= 1;
+            ++out->crossings;
+        }
+        w = lb_normalize(w);
+    }
+    if (out->bounces == 0) return 0;
+    out->wi = lb_v(w.x, w.y, flipped ? -w.z : w.z);
+    return 1;
 }
 
 /* ---- evaluation ----------------------------------------------------------- */
@@ -215,7 +244,8 @@ typedef struct {
     LbWeights w;
     LbV v;            /* view in the frame of its own side, v.z > 0 */
     int inside;
-    float a, ac, f0s, f0c, eta, back, gain;
+    float a, ac, f0s, f0c, eta, back;
+    int walk;
     float prob[LB_LOBES];
 } LbState;
 
@@ -233,7 +263,7 @@ static inline int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
     s->eta = s->inside && !p->thin_walled ? n : 1.0f / n;
     s->back = lb_fresnel(s->eta, s->v.z);
     s->w = lb_weights(p, s->v.z);
-    s->gain = p->compensate && !p->thin_walled ? lb_glass_gain(s->v.z, s->a, s->eta) : 1.0f;
+    s->walk = p->compensate && !p->thin_walled;
 
     float cw = lb_clamp01(p->coat_weight);
     float m = lb_clamp01(p->base_metalness), tw = lb_clamp01(p->transmission_weight);
@@ -256,8 +286,11 @@ static inline int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
 
 /* value * |cos| into out[3] and the sampling density. wi is in the frame of the
  * view's side (wi.z < 0 is transmission). *diffuse_out, if set, gets the part
- * of out[] that comes from the cosine lobes. */
-static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float diffuse_out[3]) {
+ * of out[] that comes from the cosine lobes. glass_on = 0 leaves out the rough
+ * glass that the walk samples. Thick glass under the walk has no evaluated
+ * transmission. */
+static inline float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_out[3],
+                                  int glass_on) {
     const LbParams *p = &s->p;
     LbV v = s->v;
     float cw = lb_clamp01(p->coat_weight);
@@ -274,7 +307,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
         float g = lb_mask(s->a, v, wi.x, wi.y, wi.z) * d;
         float coat = cw * lb_schlick(s->f0c, voh) * lb_mask(s->ac, v, wi.x, wi.y, wi.z) * dc;
         float f = lb_fresnel(s->eta, voh);
-        float glass = s->gain * f * g + (p->thin_walled ? s->w.white_through * s->back * lam : 0.0f);
+        float glass = (glass_on ? f * g : 0.0f) + (p->thin_walled ? s->w.white_through * s->back * lam : 0.0f);
         for (int i = 0; i < 3; ++i) {
             float bc = lb_clamp01(p->base_color[i]);
             float cos_part = s->w.diffuse[i] * lam + s->w.metal_comp[i] * lam;
@@ -283,7 +316,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
             out[i] = coat + s->w.coat_through[i] * (spec + (1.0f - m) * tw * glass + cos_part);
             if (diffuse_out) diffuse_out[i] = s->w.coat_through[i] * cos_part;
         }
-        pdf = s->prob[LB_COAT] * dc + s->prob[LB_SPEC] * d + s->prob[LB_GLASS] * f * d +
+        pdf = s->prob[LB_COAT] * dc + s->prob[LB_SPEC] * d + (glass_on ? s->prob[LB_GLASS] * f * d : 0.0f) +
               s->prob[LB_UP] * lam;
     } else if (wi.z < 0.0f) {
         float ci = -wi.z, val = 0.0f, comp = 0.0f, lam = ci / LB_PI;
@@ -300,7 +333,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
             }
             comp = s->w.white_through * (1.0f - s->back) * lam;
             pdf += s->prob[LB_DOWN] * lam;
-        } else {
+        } else if (!s->walk) {
             float e = 1.0f / s->eta;
             LbV raw = lb_v(v.x + e * wi.x, v.y + e * wi.y, v.z + e * wi.z);
             float sign = raw.z < 0.0f ? -1.0f : 1.0f;
@@ -311,7 +344,7 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
                 float jac = e * e * -vih / ((voh + e * vih) * (voh + e * vih));
                 float d = lb_visible_d(s->a, v, h) * jac;
                 float f = lb_fresnel(s->eta, voh);
-                val = s->gain * (1.0f - f) * lb_mask(s->a, v, wi.x, wi.y, ci) * d;
+                val = (1.0f - f) * lb_mask(s->a, v, wi.x, wi.y, ci) * d;
                 pdf = s->prob[LB_GLASS] * (1.0f - f) * d;
             }
         }
@@ -323,6 +356,10 @@ static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float 
         }
     }
     return pdf;
+}
+
+static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float diffuse_out[3]) {
+    return lb_eval_terms(s, wi, out, diffuse_out, 1);
 }
 
 /* wo, wi in the outward-normal frame. */
@@ -338,12 +375,13 @@ typedef struct {
     float weight[3]; /* value * |cos| / pdf */
     float pdf;
     int transmitted; /* wi is on the other side of the surface */
+    int delta;       /* light sampling cannot produce it: MIS weight one */
 } LbSample;
 
-/* r0 picks the lobe, (r1, r2) the direction, r3 reflection or refraction.
- * Returns 0 for an absorbed sample. */
+/* r0 picks the lobe, (r1, r2) the direction, r3 reflection or refraction;
+ * seed drives the walk. Returns 0 for an absorbed sample. */
 static inline int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, float r3,
-                            LbSample *out) {
+                            uint32_t seed, LbSample *out) {
     LbState s;
     if (!lb_prepare(p, wo, &s)) return 0;
     int lobe = 0;
@@ -353,6 +391,30 @@ static inline int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float
         lobe = i;
         acc += s.prob[i];
         if (r0 < acc) break;
+    }
+    out->delta = 0;
+    if (s.walk && lobe == LB_GLASS) {
+        LbWalk k;
+        if (!lb_walk(s.a, s.eta, s.v, &seed, &k)) return 0;
+        LbV l = lb_normalize(k.wi);
+        float m = lb_clamp01(p->base_metalness), tw = lb_clamp01(p->transmission_weight);
+        for (int i = 0; i < 3; ++i) {
+            float t = 1.0f;
+            if (p->transmission_depth <= 0.0f)
+                for (int c = 0; c < k.crossings; ++c) t *= lb_clamp01(p->transmission_color[i]);
+            out->weight[i] = s.w.coat_through[i] * (1.0f - m) * tw * t / s.prob[LB_GLASS];
+        }
+        out->transmitted = l.z < 0.0f;
+        out->delta = !(k.bounces == 1 && l.z > 0.0f);
+        out->pdf = s.prob[LB_GLASS];
+        if (!out->delta) {
+            float val[3];
+            out->pdf = lb_eval_local(&s, l, val, 0);
+            if (!(out->pdf > 0.0f)) return 0;
+        }
+        if (s.inside) l.z = -l.z;
+        out->wi = l;
+        return 1;
     }
     LbV wi;
     if (lobe == LB_UP || lobe == LB_DOWN) {
@@ -372,9 +434,14 @@ static inline int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float
     }
     wi = lb_normalize(wi);
     float val[3];
-    float pdf = lb_eval_local(&s, wi, val, 0);
+    float pdf = lb_eval_terms(&s, wi, val, 0, !s.walk);
     if (!(pdf > 0.0f)) return 0;
     for (int i = 0; i < 3; ++i) out->weight[i] = val[i] / pdf;
+    /* light sampling weighs against the full mixture, walk included */
+    if (s.walk) {
+        float all[3];
+        pdf = lb_eval_local(&s, wi, all, 0);
+    }
     out->pdf = pdf;
     out->transmitted = wi.z < 0.0f;
     if (s.inside) wi.z = -wi.z;

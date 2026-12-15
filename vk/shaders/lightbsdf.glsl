@@ -1,5 +1,5 @@
 // LightBSDF (lightbsdf_surface, EXT-003): GLSL port of
-// examples/mtlxrender/lightbsdf.h, without thick-glass compensation.
+// examples/mtlxrender/lightbsdf.h.
 // Directions are in the local frame of the OUTWARD normal; wo.z < 0 is inside.
 
 #define LB_PI 3.14159265358979323846
@@ -12,6 +12,7 @@ struct LbParams {
   float subsurface_weight; vec3 subsurface_color;
   float coat_weight; vec3 coat_color; float coat_roughness, coat_ior;
   bool thin_walled;
+  bool compensate; // multiple scattering in thick glass
 };
 
 float lb_clamp01(float x) { return x > 0.0 ? (x < 1.0 ? x : 1.0) : 0.0; }
@@ -92,6 +93,55 @@ float lb_visible_d(float a, vec3 v, vec3 h) {
   return c > 0.0 ? d * c * 2.0 / (v.z + lb_root(a, v.x, v.y, v.z)) : 0.0;
 }
 
+#define LB_WALK_MAX 32
+
+float lb_rng(inout uint state) {
+  state = state * 747796405u + 2891336453u;
+  uint r = ((state >> ((state >> 28) + 4u)) ^ state) * 277803737u;
+  return float(((r >> 22) ^ r) >> 8) / 16777216.0;
+}
+float lb_lambda(float a, vec3 w) {
+  float x = a * w.x / w.z, y = a * w.y / w.z;
+  float r = sqrt(1.0 + x * x + y * y);
+  return ((w.z > 0.0 ? r : -r) - 1.0) / 2.0;
+}
+// Random walk on the Smith microsurface; see lb_walk in lightbsdf.h.
+bool lb_walk(float a, float eta, vec3 v, uint seed, out vec3 wi, out int bounces, out int crossings) {
+  vec3 w = -v;
+  float u = 1.0;
+  bool flipped = false;
+  wi = vec3(0.0); bounces = 0; crossings = 0;
+  for (;;) {
+    if (w.z > 0.99999) break;
+    if (w.z < -0.99999) {
+      u *= lb_rng(seed);
+    } else if (abs(w.z) > 1e-5) {
+      float l = lb_lambda(a, w), r = lb_rng(seed);
+      if (w.z > 0.0 && r > 1.0 - pow(u, l)) break;
+      u = min(1.0, u * pow(max(1.0 - r, 1.0 / 16777216.0), -1.0 / l));
+    }
+    if (bounces == LB_WALK_MAX) return false;
+    ++bounces;
+    vec3 from = -w;
+    float r1 = lb_rng(seed), r2 = lb_rng(seed);
+    vec3 h = lb_half(a, from, r1, r2);
+    if (lb_rng(seed) < lb_fresnel(eta, dot(from, h))) {
+      w = lb_reflect(from, h);
+    } else {
+      vec3 t = lb_refract(eta, from, h);
+      w = vec3(t.x, t.y, -t.z);
+      u = 1.0 - u;
+      eta = 1.0 / eta;
+      flipped = !flipped;
+      ++crossings;
+    }
+    w = lb_normalize(w);
+  }
+  if (bounces == 0) return false;
+  wi = vec3(w.x, w.y, flipped ? -w.z : w.z);
+  return true;
+}
+
 #define LB_COAT 0
 #define LB_SPEC 1
 #define LB_GLASS 2
@@ -100,7 +150,7 @@ float lb_visible_d(float a, vec3 v, vec3 h) {
 #define LB_LOBES 5
 
 struct LbState {
-  LbParams p; LbWeights w; vec3 v; bool inside;
+  LbParams p; LbWeights w; vec3 v; bool inside, walk;
   float a, ac, f0s, f0c, eta, back;
   float prob[LB_LOBES];
 };
@@ -118,6 +168,7 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
   s.eta = s.inside && !p.thin_walled ? n : 1.0 / n;
   s.back = lb_fresnel(s.eta, s.v.z);
   s.w = lb_weights(p, s.v.z);
+  s.walk = p.compensate && !p.thin_walled;
   float cw = lb_clamp01(p.coat_weight);
   float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
   float below = dot(s.w.coat_through, vec3(1.0 / 3.0));
@@ -136,7 +187,7 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
 }
 
 // value * |cos| and the sampling density; wi in the frame of the view's side.
-float lb_eval_local(LbState s, vec3 wi, out vec3 value) {
+float lb_eval_terms(LbState s, vec3 wi, out vec3 value, bool glass_on) {
   LbParams p = s.p;
   vec3 v = s.v;
   float cw = lb_clamp01(p.coat_weight);
@@ -153,13 +204,13 @@ float lb_eval_local(LbState s, vec3 wi, out vec3 value) {
     float g = lb_mask(s.a, v, wi.x, wi.y, wi.z) * d;
     float coat = cw * lb_schlick(s.f0c, voh) * lb_mask(s.ac, v, wi.x, wi.y, wi.z) * dc;
     float f = lb_fresnel(s.eta, voh);
-    float glass = f * g + (p.thin_walled ? s.w.white_through * s.back * lam : 0.0);
+    float glass = (glass_on ? f * g : 0.0) + (p.thin_walled ? s.w.white_through * s.back * lam : 0.0);
     vec3 bc = lb_clamp013(p.base_color);
     vec3 cos_part = (s.w.diffuse + s.w.metal_comp) * lam;
     vec3 metal = vec3(lb_schlick(bc.x, voh), lb_schlick(bc.y, voh), lb_schlick(bc.z, voh));
     vec3 spec = vec3((1.0 - m) * (1.0 - tw) * lb_schlick(s.f0s, voh) * g) + m * metal * g;
     value = vec3(coat) + s.w.coat_through * (spec + vec3((1.0 - m) * tw * glass) + cos_part);
-    pdf = s.prob[LB_COAT] * dc + s.prob[LB_SPEC] * d + s.prob[LB_GLASS] * f * d + s.prob[LB_UP] * lam;
+    pdf = s.prob[LB_COAT] * dc + s.prob[LB_SPEC] * d + (glass_on ? s.prob[LB_GLASS] * f * d : 0.0) + s.prob[LB_UP] * lam;
   } else if (wi.z < 0.0) {
     float ci = -wi.z, val = 0.0, comp = 0.0, lam = ci / LB_PI;
     bool tint = p.thin_walled || p.transmission_depth <= 0.0;
@@ -174,7 +225,7 @@ float lb_eval_local(LbState s, vec3 wi, out vec3 value) {
       }
       comp = s.w.white_through * (1.0 - s.back) * lam;
       pdf += s.prob[LB_DOWN] * lam;
-    } else {
+    } else if (!s.walk) {
       float e = 1.0 / s.eta;
       vec3 raw = v + e * wi;
       float sgn = raw.z < 0.0 ? -1.0 : 1.0;
@@ -194,6 +245,8 @@ float lb_eval_local(LbState s, vec3 wi, out vec3 value) {
   return pdf;
 }
 
+float lb_eval_local(LbState s, vec3 wi, out vec3 value) { return lb_eval_terms(s, wi, value, true); }
+
 // wo, wi in the outward-normal frame.
 float lb_eval(LbParams p, vec3 wo, vec3 wi, out vec3 value) {
   LbState s;
@@ -203,10 +256,11 @@ float lb_eval(LbParams p, vec3 wo, vec3 wi, out vec3 value) {
   return lb_eval_local(s, wi, value);
 }
 
-// r.x picks the lobe, r.yz the direction, r.w reflection or refraction.
-bool lb_sample(LbParams p, vec3 wo, vec4 r, out vec3 wi, out vec3 weight, out float pdf,
-               out bool transmitted) {
-  wi = vec3(0.0); weight = vec3(0.0); pdf = 0.0; transmitted = false;
+// r.x picks the lobe, r.yz the direction, r.w reflection or refraction; seed
+// drives the walk. delta: light sampling cannot produce it (MIS weight one).
+bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 weight,
+               out float pdf, out bool transmitted, out bool delta) {
+  wi = vec3(0.0); weight = vec3(0.0); pdf = 0.0; transmitted = false; delta = false;
   LbState s;
   if (!lb_prepare(p, wo, s)) return false;
   int lobe = 0;
@@ -218,6 +272,27 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, out vec3 wi, out vec3 weight, out fl
     if (r.x < acc) break;
   }
   vec3 l;
+  if (s.walk && lobe == LB_GLASS) {
+    int bounces, crossings;
+    if (!lb_walk(s.a, s.eta, s.v, seed, l, bounces, crossings)) return false;
+    l = lb_normalize(l);
+    vec3 t = vec3(1.0);
+    if (p.transmission_depth <= 0.0)
+      for (int c = 0; c < crossings; ++c) t *= lb_clamp013(p.transmission_color);
+    weight = s.w.coat_through * (1.0 - lb_clamp01(p.metalness)) *
+             lb_clamp01(p.transmission_weight) * t / s.prob[LB_GLASS];
+    transmitted = l.z < 0.0;
+    delta = !(bounces == 1 && l.z > 0.0);
+    pdf = s.prob[LB_GLASS];
+    if (!delta) {
+      vec3 value;
+      pdf = lb_eval_local(s, l, value);
+      if (!(pdf > 0.0)) return false;
+    }
+    if (s.inside) l.z = -l.z;
+    wi = l;
+    return true;
+  }
   if (lobe == LB_UP || lobe == LB_DOWN) {
     float rr = sqrt(r.y), phi = 2.0 * LB_PI * r.z;
     float z = sqrt(max(0.0, 1.0 - r.y));
@@ -235,9 +310,10 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, out vec3 wi, out vec3 weight, out fl
   }
   l = lb_normalize(l);
   vec3 value;
-  pdf = lb_eval_local(s, l, value);
+  pdf = lb_eval_terms(s, l, value, !s.walk);
   if (!(pdf > 0.0)) return false;
   weight = value / pdf;
+  if (s.walk) { vec3 all; pdf = lb_eval_local(s, l, all); }
   transmitted = l.z < 0.0;
   if (s.inside) l.z = -l.z;
   wi = l;

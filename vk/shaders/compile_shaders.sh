@@ -74,6 +74,6 @@ else
 fi
 
 "${GLSLANG}" -V --target-env vulkan1.2 --vn lightbsdf_vk_test_spv \
-    -o "${REPO_ROOT}/tests/lightbsdf_vk_test.spv.h" "${REPO_ROOT}/tests/lightbsdf_vk_test.comp"
+    -o "${SH}/../../tests/lightbsdf_vk_test.spv.h" "${SH}/../../tests/lightbsdf_vk_test.comp"
 
 echo "done."

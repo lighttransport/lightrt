@@ -24,7 +24,7 @@ static void pack(float *d, const LbParams *p, LbV wo, const float x[4]) {
         p->transmission_depth, p->subsurface_weight, p->subsurface_color[0],
         p->subsurface_color[1], p->subsurface_color[2], p->coat_weight, p->coat_color[0],
         p->coat_color[1], p->coat_color[2], p->coat_roughness, p->coat_ior, (float)p->thin_walled,
-        wo.x, wo.y, wo.z, 0, x[0], x[1], x[2], x[3]};
+        wo.x, wo.y, wo.z, (float)p->compensate, x[0], x[1], x[2], x[3]};
     memcpy(d, v, sizeof v);
 }
 
@@ -167,6 +167,47 @@ static void check_albedo(lrt_vk_engine *e) {
     free(in); free(out);
 }
 
+/* The walk on the GPU against the C header, both estimates of the same
+ * albedo, with coloured surface tint so the value is not trivially one. */
+static void check_walk(lrt_vk_engine *e) {
+    enum { N = 512 };
+    float *in = malloc(sizeof(float) * N * STRIDE), *out = malloc(sizeof(float) * N * 4);
+    static LbParams ps[N];
+    static LbV wos[N];
+    for (int i = 0; i < N; ++i) {
+        LbParams *p = &ps[i];
+        memset(p, 0, sizeof *p);
+        p->specular_weight = p->transmission_weight = 1.0f;
+        p->transmission_color[0] = 1.0f; p->transmission_color[1] = 0.7f;
+        p->transmission_color[2] = 0.2f;
+        p->specular_ior = 1.05f + 1.95f * rnd();
+        p->specular_roughness = rnd();
+        p->compensate = 1;
+        float mu = 0.05f + 0.95f * rnd();
+        wos[i] = direction(rnd() < 0.5f ? -mu : mu);
+        const float zero[4] = {0, 0, 0, 0};
+        pack(in + (size_t)i * STRIDE, p, wos[i], zero);
+    }
+    if (!run(e, 1, in, out, N, 20000)) { ++g_fail; puts("FAIL dispatch"); return; }
+    double gpu[3] = {0}, cpu[3] = {0}, white = 1.0;
+    for (int i = 0; i < N; ++i) {
+        double sum[3] = {0};
+        for (int k = 0; k < 20000; ++k) {
+            float r0 = rnd(), r1 = rnd(), r2 = rnd(), r3 = rnd();
+            LbSample s;
+            if (lb_sample(&ps[i], wos[i], r0, r1, r2, r3, (uint32_t)(rnd() * 16777216.0f), &s))
+                for (int c = 0; c < 3; ++c) sum[c] += s.weight[c];
+        }
+        for (int c = 0; c < 3; ++c) { cpu[c] += sum[c] / 20000 / N; gpu[c] += (double)out[i * 4 + c] / N; }
+        if (out[i * 4] < white) white = out[i * 4];
+    }
+    printf("walk, mean albedo GPU %.4f %.4f %.4f, C %.4f %.4f %.4f, least white channel %.4f\n",
+           gpu[0], gpu[1], gpu[2], cpu[0], cpu[1], cpu[2], white);
+    for (int c = 0; c < 3; ++c)
+        if (!(fabs(gpu[c] - cpu[c]) <= 2e-3) || !(gpu[c] <= 1.0 + 1e-4)) { ++g_fail; puts("FAIL walk"); }
+    free(in); free(out);
+}
+
 /* ---- furnace through the path tracer ------------------------------------ */
 static float tonemap(float x) {
     float y = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
@@ -199,21 +240,22 @@ static void check_furnace(lrt_vk_engine *e) {
     static const struct { const char *name; float metal, rough, trans, coat, thin, sss; } m[] = {
         {"diffuse", 0, 0.4f, 0, 0, 0, 0}, {"metal", 1, 0.6f, 0, 0, 0, 0},
         {"glass", 0, 0.3f, 1, 0, 0, 0},   {"thin", 0, 0.5f, 1, 0, 1, 0},
-        {"coated", 0, 0.5f, 0, 1, 0, 0},  {"subsurface", 0, 0.5f, 0, 0, 0, 1}};
+        {"coated", 0, 0.5f, 0, 1, 0, 0},  {"subsurface", 0, 0.5f, 0, 0, 0, 1},
+        {"rough", 0, 0.8f, 1, 0, 0, 0},   {"rough walk", 0, 0.8f, 1, 0, 0, 0}};
     static float graphs[50 + 64 * 21];
-    float plain[6] = {0};
+    float plain[8] = {0};
     /* a white dome light, so next-event estimation and MIS run too */
     float dome[LRT_VK_MATERIAL_PATH_LIGHT_FLOATS] = {0};
     dome[3] = 6.0f; dome[8] = dome[9] = dome[10] = 0.5f; dome[15] = -1.0f;
-    for (int k2 = 0; k2 < 12; ++k2) {
-        const int c = k2 % 6, lit = k2 >= 6;
+    for (int k2 = 0; k2 < 16; ++k2) {
+        const int c = k2 % 8, lit = k2 >= 8;
         float mat[80] = {0};
         mat[0] = mat[1] = mat[2] = mat[3] = 1; mat[7] = 1;
         mat[8] = mat[9] = mat[10] = 1; mat[11] = m[c].trans;
         mat[16] = mat[17] = mat[18] = 1; mat[19] = m[c].sss;
         mat[24] = mat[25] = mat[26] = 1; mat[27] = m[c].coat;
         mat[39] = 1; mat[40] = m[c].metal; mat[42] = m[c].rough; mat[43] = 1.5f;
-        mat[44] = 0.1f; mat[45] = 1.6f; mat[51] = m[c].thin; mat[71] = 1;
+        mat[44] = 0.1f; mat[45] = 1.6f; mat[51] = m[c].thin; mat[71] = c == 7 ? 2 : 1;
         lrt_vk_material_path_desc d;
         memset(&d, 0, sizeof d);
         d.vertices = verts; d.nverts = NV; d.indices = idx; d.ntris = NT * NP * 2;
@@ -265,6 +307,7 @@ int main(void) {
     printf("device: %s\n", lrt_vk_engine_device_name(e));
     check_eval(e);
     check_albedo(e);
+    check_walk(e);
     check_furnace(e);
     lrt_vk_engine_destroy(e);
     printf("%d failures\n", g_fail);

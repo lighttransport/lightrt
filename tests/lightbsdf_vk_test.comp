@@ -13,7 +13,7 @@ void main() {
   uint b = i * 32u;
   LbParams p = LbParams(in_[b], vec3(in_[b+1u], in_[b+2u], in_[b+3u]), in_[b+4u], in_[b+5u], in_[b+6u], in_[b+7u],
       in_[b+8u], vec3(in_[b+9u], in_[b+10u], in_[b+11u]), in_[b+12u], in_[b+13u], vec3(in_[b+14u], in_[b+15u], in_[b+16u]),
-      in_[b+17u], vec3(in_[b+18u], in_[b+19u], in_[b+20u]), in_[b+21u], in_[b+22u], in_[b+23u] != 0.0);
+      in_[b+17u], vec3(in_[b+18u], in_[b+19u], in_[b+20u]), in_[b+21u], in_[b+22u], in_[b+23u] != 0.0, in_[b+27u] != 0.0);
   vec3 wo = vec3(in_[b+24u], in_[b+25u], in_[b+26u]);
   vec3 value = vec3(0.0); float extra = 0.0;
   if (pc.mode == 0u) {
@@ -22,9 +22,10 @@ void main() {
     state = i * 2654435761u + pc.seed;
     vec3 sum = vec3(0.0), sq = vec3(0.0);
     for (uint s = 0u; s < pc.samples; ++s) {
-      vec3 wi, w; float pdf; bool tr;
+      vec3 wi, w; float pdf; bool tr, delta;
       float r0 = rnd(), r1 = rnd(), r2 = rnd(), r3 = rnd();
-      if (lb_sample(p, wo, vec4(r0, r1, r2, r3), wi, w, pdf, tr)) { sum += w; sq += w * w; }
+      uint walk_seed = state ^ (s * 2246822519u);
+      if (lb_sample(p, wo, vec4(r0, r1, r2, r3), walk_seed, wi, w, pdf, tr, delta)) { sum += w; sq += w * w; }
     }
     value = sum / float(pc.samples);
     vec3 var = max(vec3(0.0), sq / float(pc.samples) - value * value) / float(pc.samples);

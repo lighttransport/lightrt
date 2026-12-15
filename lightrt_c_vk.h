@@ -264,8 +264,9 @@ typedef struct lrt_vk_material_path_desc {
     uint32_t samples, max_depth, rr_depth, seed;
 } lrt_vk_material_path_desc;
 
-/* Material slot 71 == 1 shades that material with LightBSDF (slot 51 != 0:
- * thin-walled); zero keeps the OpenPBR-like model. */
+/* Material slot 71 == 1 shades that material with LightBSDF, 2 adds multiple
+ * scattering in thick glass (slot 51 != 0: thin-walled); zero keeps the
+ * OpenPBR-like model. */
 
 /* Packed light ABI consumed by trace_materialx_path.comp. */
 #define LRT_VK_MATERIAL_PATH_LIGHT_FLOATS 16u

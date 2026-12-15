@@ -1435,13 +1435,15 @@ static int lb_sample_world(const OpenPBRParams *p, v3 Ns, v3 wo, pcg32 *rng, Bsd
     onb(N, &t, &b);
     LbParams q = lb_from_params(p);
     float r0 = pcg32_f(rng), r1 = pcg32_f(rng), r2 = pcg32_f(rng), r3 = pcg32_f(rng);
+    uint32_t seed = q.compensate ? (uint32_t)(pcg32_f(rng) * 16777216.0f) : 0u;
     LbSample s;
-    if (!lb_sample(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, &s))
+    if (!lb_sample(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, &s))
         return 0;
     memset(out, 0, sizeof(*out));
     out->wi = v3_normalize(to_world(v3_make(s.wi.x, s.wi.y, s.wi.z), t, b, N));
     out->throughput = v3_make(s.weight[0], s.weight[1], s.weight[2]);
     out->pdf = s.pdf;
+    out->specular = s.delta;
     out->transmission = s.transmitted;
     out->crossed = s.transmitted && !p->thin_walled;
     return 1;
