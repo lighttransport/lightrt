@@ -105,6 +105,38 @@ float lb_lambda(float a, vec3 w) {
   float r = sqrt(1.0 + x * x + y * y);
   return ((w.z > 0.0 ? r : -r) - 1.0) / 2.0;
 }
+// Own pow, bit for bit lb_pow of lightbsdf.h (LightBsdfPow*.lean prove its error bound).
+float lb_log2(float x) {
+  uint b = floatBitsToUint(x);
+  int e = int(b - 0x3f3504f3u) >> 23;
+  float m = uintBitsToFloat(b - (uint(e) << 23));
+  precise float s = (m - 1.0) / (m + 1.0);
+  precise float z = s * s;
+  precise float p = uintBitsToFloat(0x3ea4258au);
+  p = uintBitsToFloat(0x3ed30bb1u) + z * p;
+  p = uintBitsToFloat(0x3f13bb63u) + z * p;
+  p = uintBitsToFloat(0x3f76384fu) + z * p;
+  p = uintBitsToFloat(0x4038aa3bu) + z * p;
+  precise float r = float(e) + s * p;
+  return r;
+}
+float lb_exp2(float t) {
+  precise float kf = roundEven(t);
+  int k = int(kf);
+  precise float f = t - kf;
+  precise float p = uintBitsToFloat(0x39218489u);
+  p = uintBitsToFloat(0x3aaec3ffu) + f * p;
+  p = uintBitsToFloat(0x3c1d955bu) + f * p;
+  p = uintBitsToFloat(0x3d635847u) + f * p;
+  p = uintBitsToFloat(0x3e75fdf0u) + f * p;
+  p = uintBitsToFloat(0x3f317218u) + f * p;
+  p = 1.0 + f * p;
+  return p * uintBitsToFloat(uint(k + 127) << 23);
+}
+float lb_pow(float x, float y) {
+  precise float t = y * lb_log2(max(x, 1.17549435e-38));
+  return lb_exp2(max(-100.0, min(100.0, t)));
+}
 // Random walk on the Smith microsurface; see lb_walk in lightbsdf.h.
 bool lb_walk(float a, float eta, vec3 v, uint seed, out vec3 wi, out int bounces, out int crossings) {
   vec3 w = -v;
@@ -117,8 +149,8 @@ bool lb_walk(float a, float eta, vec3 v, uint seed, out vec3 wi, out int bounces
       u *= lb_rng(seed);
     } else if (abs(w.z) > 1e-5) {
       float l = lb_lambda(a, w), r = lb_rng(seed);
-      if (w.z > 0.0 && r > 1.0 - pow(u, l)) break;
-      u = min(1.0, u * pow(max(1.0 - r, 1.0 / 16777216.0), -1.0 / l));
+      if (w.z > 0.0 && r > 1.0 - lb_pow(u, l)) break;
+      u = min(1.0, u * lb_pow(max(1.0 - r, 1.0 / 16777216.0), -1.0 / l));
     }
     if (bounces == LB_WALK_MAX) return false;
     ++bounces;

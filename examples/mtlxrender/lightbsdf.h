@@ -210,6 +210,50 @@ LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
     return lb_half(a, v, r1, r2);
 }
 
+/* Own powf, replacing libm: pow(x, y) = exp2(y log2 x) with the two polynomials of
+ * LightBsdfPowLog.lean and LightBsdfPowExp.lean. Every operation is one binary32 multiply, add or
+ * divide (build with -ffp-contract=off); the coefficients are the binary32 roundings of
+ * 2/ln2A/(2k+1) and ln2A^k/k! with ln2A = 287209/414355. powf_error (LightBsdfPow.lean) bounds the
+ * relative error by 36 u + 13 u |y| + 3 u |tau|, u = 2^-24, tau = y log2 x, for x a normal float,
+ * |y| <= 1000 and |tau| <= 100; tests/lightbsdf_pow_test.c checks the same operations bit for bit
+ * against the Lean model. Outside |tau| <= 100 the exponent is clamped (2^-100 or 2^100). */
+LB_FN uint32_t lb_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
+LB_FN float lb_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+
+/* log2 of a positive normal x: x = M 2^E with M in [0.7071, 1.4142), s = (M-1)/(M+1). */
+LB_FN float lb_log2(float x) {
+    uint32_t b = lb_f2u(x);
+    int32_t e = (int32_t)(b - 0x3f3504f3u) >> 23;
+    float m = lb_u2f(b - ((uint32_t)e << 23));
+    float s = (m - 1.0f) / (m + 1.0f), z = s * s;
+    float p = lb_u2f(0x3ea4258au);
+    p = lb_u2f(0x3ed30bb1u) + z * p;
+    p = lb_u2f(0x3f13bb63u) + z * p;
+    p = lb_u2f(0x3f76384fu) + z * p;
+    p = lb_u2f(0x4038aa3bu) + z * p;
+    return (float)e + s * p;
+}
+
+/* 2^t for |t| <= 100: k = nearest integer, f = t - k, P(f) the degree-6 polynomial, times 2^k. */
+LB_FN float lb_exp2(float t) {
+    float kf = rintf(t);
+    int32_t k = (int32_t)kf;
+    float f = t - kf;
+    float p = lb_u2f(0x39218489u);
+    p = lb_u2f(0x3aaec3ffu) + f * p;
+    p = lb_u2f(0x3c1d955bu) + f * p;
+    p = lb_u2f(0x3d635847u) + f * p;
+    p = lb_u2f(0x3e75fdf0u) + f * p;
+    p = lb_u2f(0x3f317218u) + f * p;
+    p = 1.0f + f * p;
+    return p * lb_u2f((uint32_t)(k + 127) << 23);
+}
+
+LB_FN float lb_pow(float x, float y) {
+    float t = y * lb_log2(fmaxf(x, 0x1p-126f));
+    return lb_exp2(fmaxf(-100.0f, fminf(100.0f, t)));
+}
+
 /* Height after a collision draw r in [0, 1). l is the signed Smith lambda of the ray (lb_lambda):
  * positive up, minus (1 + Lambda(-w)) down. Upward this is upHeight and downward downHeight of
  * LightBsdfWalkStep.lean, which prove that it samples the Smith free path and that, in exact
@@ -217,7 +261,7 @@ LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
  * escape threshold 1 - u^l is rounded, so the cap absorbs an overshoot of at most about
  * 1.2e-7 / (l u^l) (tests/lightbsdf_walk_dir.c). */
 LB_FN float lb_collide(float l, float u, float r) {
-    return fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
+    return fminf(1.0f, u * lb_pow(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
 }
 
 typedef struct {
@@ -240,7 +284,7 @@ LB_FN int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
             u *= lb_rng(seed);
         } else if (fabsf(w.z) > 1e-5f) {
             float l = LB_WALK_LAMBDA(a, w), r = lb_rng(seed);
-            if (w.z > 0.0f && r > 1.0f - powf(u, l)) break; /* escapes */
+            if (w.z > 0.0f && r > 1.0f - lb_pow(u, l)) break; /* escapes */
             u = lb_collide(l, u, r);
         }
         if (out->bounces == LB_WALK_MAX) return 0;
