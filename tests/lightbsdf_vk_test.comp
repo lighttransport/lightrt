@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../vk/shaders/lightbsdf.glsl"
 // mode 0: eval of one (wo, wi). mode 1: mean sampled weight over `samples`.
+// mode 2: lb_pow(in_[b], in_[b+1]). mode 3: lb_sincos_turn(in_[b]). Both write the result bits.
 layout(local_size_x = 64) in;
 layout(binding=0, std430) readonly buffer In { float in_[]; };
 layout(binding=1, std430) writeonly buffer Out { float out_[]; };
@@ -11,6 +12,8 @@ float rnd() { state = state * 747796405u + 2891336453u; uint r = ((state >> ((st
 void main() {
   uint i = gl_GlobalInvocationID.x; if (i >= pc.count) return;
   uint b = i * 32u;
+  if (pc.mode == 2u) { out_[i*4u] = uintBitsToFloat(floatBitsToUint(lb_pow(in_[b], in_[b+1u]))); return; }
+  if (pc.mode == 3u) { float sn, cs; lb_sincos_turn(in_[b], sn, cs); out_[i*4u] = sn; out_[i*4u+1u] = cs; return; }
   LbParams p = LbParams(in_[b], vec3(in_[b+1u], in_[b+2u], in_[b+3u]), in_[b+4u], in_[b+5u], in_[b+6u], in_[b+7u],
       in_[b+8u], vec3(in_[b+9u], in_[b+10u], in_[b+11u]), in_[b+12u], in_[b+13u], vec3(in_[b+14u], in_[b+15u], in_[b+16u]),
       in_[b+17u], vec3(in_[b+18u], in_[b+19u], in_[b+20u]), in_[b+21u], in_[b+22u], in_[b+23u] != 0.0, in_[b+27u] != 0.0);

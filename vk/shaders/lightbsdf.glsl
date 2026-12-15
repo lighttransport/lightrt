@@ -140,7 +140,13 @@ float lb_log2(float x) {
   uint b = floatBitsToUint(x);
   int e = int(b - 0x3f3504f3u) >> 23;
   float m = uintBitsToFloat(b - (uint(e) << 23));
-  precise float s = (m - 1.0) / (m + 1.0);
+  // Vulkan allows 2.5 ulp for `/`; the Lean model needs the correctly rounded quotient, so the
+  // reciprocal estimate is corrected with an exact residual.
+  precise float n = m - 1.0, d = m + 1.0;
+  precise float rc = 1.0 / d;
+  precise float q0 = n * rc;
+  precise float rem = fma(-q0, d, n);
+  precise float s = fma(rem, rc, q0);
   precise float z = s * s;
   precise float p = uintBitsToFloat(0x3ea4258au);
   p = uintBitsToFloat(0x3ed30bb1u) + z * p;

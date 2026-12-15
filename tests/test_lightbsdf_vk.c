@@ -13,6 +13,13 @@
 #include "lightbsdf.h"
 #include "lightbsdf_vk_test.spv.h"
 
+static const uint32_t pow_vec[] = {
+#include "lightbsdf_pow_vectors.inc"
+};
+static const uint32_t sincos_vec[] = {
+#include "lightbsdf_sincos_vectors.inc"
+};
+
 #define STRIDE 32
 static int g_fail = 0;
 
@@ -167,6 +174,35 @@ static void check_albedo(lrt_vk_engine *e) {
     free(in); free(out);
 }
 
+/* lb_pow and lb_sincos_turn in GLSL against the Lean model vectors, bit for bit. */
+static void check_math(lrt_vk_engine *e) {
+    const uint32_t np = sizeof pow_vec / sizeof pow_vec[0] / 3, ns = sizeof sincos_vec / sizeof sincos_vec[0] / 3;
+    uint32_t n = np > ns ? np : ns;
+    float *in = calloc((size_t)n * STRIDE, 4), *out = calloc((size_t)n * 4, 4);
+    int badp = 0, bads = 0;
+    for (uint32_t i = 0; i < np; ++i) {
+        memcpy(&in[(size_t)i * STRIDE], &pow_vec[3 * i], 4);
+        memcpy(&in[(size_t)i * STRIDE + 1], &pow_vec[3 * i + 1], 4);
+    }
+    if (!run(e, 2, in, out, np, 0)) { ++g_fail; puts("FAIL dispatch"); free(in); free(out); return; }
+    for (uint32_t i = 0; i < np; ++i) {
+        uint32_t g; memcpy(&g, &out[(size_t)i * 4], 4);
+        if (g != pow_vec[3 * i + 2] && badp < 6)
+            printf("  lb_pow differs: x=%08x y=%08x GPU %08x model %08x\n", pow_vec[3 * i], pow_vec[3 * i + 1], g, pow_vec[3 * i + 2]);
+        badp += g != pow_vec[3 * i + 2];
+    }
+    for (uint32_t i = 0; i < ns; ++i) memcpy(&in[(size_t)i * STRIDE], &sincos_vec[3 * i], 4);
+    if (!run(e, 3, in, out, ns, 0)) { ++g_fail; puts("FAIL dispatch"); free(in); free(out); return; }
+    for (uint32_t i = 0; i < ns; ++i) {
+        uint32_t s, c; memcpy(&s, &out[(size_t)i * 4], 4); memcpy(&c, &out[(size_t)i * 4 + 1], 4);
+        bads += s != sincos_vec[3 * i + 1] || c != sincos_vec[3 * i + 2];
+    }
+    printf("GLSL against the Lean model: lb_pow %u vectors, %d differ; lb_sincos_turn %u vectors, %d differ\n",
+           np, badp, ns, bads);
+    if (badp || bads) { ++g_fail; puts("FAIL math"); }
+    free(in); free(out);
+}
+
 /* The walk on the GPU against the C header, both estimates of the same
  * albedo, with coloured surface tint so the value is not trivially one. */
 static void check_walk(lrt_vk_engine *e) {
@@ -307,6 +343,7 @@ int main(void) {
     printf("device: %s\n", lrt_vk_engine_device_name(e));
     check_eval(e);
     check_albedo(e);
+    check_math(e);
     check_walk(e);
     check_furnace(e);
     lrt_vk_engine_destroy(e);
