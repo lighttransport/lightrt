@@ -23,6 +23,21 @@
 #include <math.h>
 #include <stdint.h>
 
+/* The direction test compiles this header for CUDA/HIP and replaces the
+ * walk's normal distribution through these hooks. */
+#ifndef LB_FN
+#define LB_FN static inline
+#endif
+#ifndef LB_WALK_LAMBDA
+#define LB_WALK_LAMBDA(a, w) lb_lambda(a, w)
+#endif
+#ifndef LB_WALK_HALF
+#define LB_WALK_HALF(a, v, seed) lb_walk_half(a, v, seed)
+#endif
+#ifndef LB_WALK_CROSS
+#define LB_WALK_CROSS(u) (1.0f - (u)) /* height seen from the other side */
+#endif
+
 #define LB_PI 3.14159265358979323846f
 #define LB_MU_MIN 1e-4f
 
@@ -38,10 +53,10 @@ typedef struct {
 
 typedef struct { float x, y, z; } LbV;
 
-static inline float lb_clamp01(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
-static inline float lb_alpha(float r) { r = lb_clamp01(r); return fmaxf(r * r, 1.0f / 64.0f); }
-static inline float lb_ior(float n) { return fmaxf(1.05f, fminf(3.0f, n)); }
-static inline float lb_f0(float n) {
+LB_FN float lb_clamp01(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
+LB_FN float lb_alpha(float r) { r = lb_clamp01(r); return fmaxf(r * r, 1.0f / 64.0f); }
+LB_FN float lb_ior(float n) { return fmaxf(1.05f, fminf(3.0f, n)); }
+LB_FN float lb_f0(float n) {
     n = lb_ior(n);
     float r = (n - 1.0f) / (n + 1.0f);
     return r * r;
@@ -49,16 +64,16 @@ static inline float lb_f0(float n) {
 
 /* ---- albedo bounds ------------------------------------------------------ */
 
-static inline float lb_ramp(float mu) { return fmaxf(0.0f, fminf(1.0f, 2.0f - 64.0f * mu)); }
+LB_FN float lb_ramp(float mu) { return fmaxf(0.0f, fminf(1.0f, 2.0f - 64.0f * mu)); }
 
-static inline float lb_a_raw(float a, float mu) {
+LB_FN float lb_a_raw(float a, float mu) {
     float t = fmaxf(0.0f, a - .28f);
     float view = mu / (mu + .62f);
     float rough = (t * t) / (t + .075f);
     return 1.0f - 1.13f * view * rough;
 }
 
-static inline float lb_b_raw(float a, float mu) {
+LB_FN float lb_b_raw(float a, float mu) {
     float o = 1.0f - mu;
     float o2 = o * o;
     float poly = .017f + .044f * o + .122f * o2;
@@ -67,11 +82,11 @@ static inline float lb_b_raw(float a, float mu) {
 }
 
 /* Albedo at f0 = 1, alpha in [1/64, 1]. */
-static inline float lb_white_upper(float a, float mu) {
+LB_FN float lb_white_upper(float a, float mu) {
     return fminf(1.0f, fmaxf(lb_ramp(mu), lb_a_raw(a, mu)));
 }
 
-static inline float lb_albedo_upper(float a, float f0, float mu) {
+LB_FN float lb_albedo_upper(float a, float f0, float mu) {
     return fminf(1.0f, fmaxf(lb_ramp(mu), f0 * lb_a_raw(a, mu) + (1.0f - f0) * lb_b_raw(a, mu)));
 }
 
@@ -85,7 +100,7 @@ typedef struct {
     float metal_comp[3];   /* metal compensation coefficient below the coat */
 } LbWeights;
 
-static inline LbWeights lb_weights(const LbParams *p, float mu) {
+LB_FN LbWeights lb_weights(const LbParams *p, float mu) {
     LbWeights w;
     float a = lb_alpha(p->specular_roughness);
     float cw = lb_clamp01(p->coat_weight);
@@ -109,15 +124,15 @@ static inline LbWeights lb_weights(const LbParams *p, float mu) {
 
 /* ---- microfacets --------------------------------------------------------- */
 
-static inline float lb_dot(LbV a, LbV b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline LbV lb_v(float x, float y, float z) { LbV v = {x, y, z}; return v; }
-static inline LbV lb_normalize(LbV a) {
+LB_FN float lb_dot(LbV a, LbV b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+LB_FN LbV lb_v(float x, float y, float z) { LbV v = {x, y, z}; return v; }
+LB_FN LbV lb_normalize(LbV a) {
     float l = sqrtf(lb_dot(a, a));
     return l > 0.0f ? lb_v(a.x / l, a.y / l, a.z / l) : lb_v(0.0f, 0.0f, 1.0f);
 }
 
 /* Visible normal from the stretched spherical cap; v.z > 0. */
-static inline LbV lb_half(float a, LbV v, float u, float w) {
+LB_FN LbV lb_half(float a, LbV v, float u, float w) {
     LbV s = lb_normalize(lb_v(a * v.x, a * v.y, v.z));
     float z = (1.0f - w) * (1.0f + s.z) - s.z;
     float r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
@@ -126,21 +141,21 @@ static inline LbV lb_half(float a, LbV v, float u, float w) {
     return lb_normalize(lb_v(a * h.x, a * h.y, fmaxf(h.z, 0.0f)));
 }
 
-static inline LbV lb_reflect(LbV v, LbV h) {
+LB_FN LbV lb_reflect(LbV v, LbV h) {
     float c = 2.0f * lb_dot(v, h);
     return lb_v(c * h.x - v.x, c * h.y - v.y, c * h.z - v.z);
 }
 
 /* eta = n_incident / n_transmitted; k = 1 - eta^2 (1 - c^2). */
-static inline float lb_snell_k(float eta, float c) { return 1.0f - eta * eta * (1.0f - c * c); }
+LB_FN float lb_snell_k(float eta, float c) { return 1.0f - eta * eta * (1.0f - c * c); }
 
-static inline LbV lb_refract(float eta, LbV v, LbV h) {
+LB_FN LbV lb_refract(float eta, LbV v, LbV h) {
     float c = lb_dot(v, h);
     float s = eta * c - sqrtf(fmaxf(0.0f, lb_snell_k(eta, c)));
     return lb_v(s * h.x - eta * v.x, s * h.y - eta * v.y, s * h.z - eta * v.z);
 }
 
-static inline float lb_fresnel(float eta, float c) {
+LB_FN float lb_fresnel(float eta, float c) {
     float k = lb_snell_k(eta, c);
     if (k <= 0.0f) return 1.0f;
     float t = sqrtf(k);
@@ -148,17 +163,17 @@ static inline float lb_fresnel(float eta, float c) {
     return (a * a + b * b) / 2.0f;
 }
 
-static inline float lb_schlick(float f0, float c) {
+LB_FN float lb_schlick(float f0, float c) {
     float o = fmaxf(0.0f, 1.0f - c), o2 = o * o;
     return f0 + (1.0f - f0) * (o2 * o2 * o);
 }
 
-static inline float lb_root(float a, float x, float y, float z) {
+LB_FN float lb_root(float a, float x, float y, float z) {
     return sqrtf((a * x) * (a * x) + (a * y) * (a * y) + z * z);
 }
 
 /* Smith weight G2/G1 of a direction with |cos| = cl. */
-static inline float lb_mask(float a, LbV v, float lx, float ly, float cl) {
+LB_FN float lb_mask(float a, LbV v, float lx, float ly, float cl) {
     if (cl <= 0.0f) return 0.0f;
     float rv = lb_root(a, v.x, v.y, v.z);
     return cl * (v.z + rv) / (v.z * lb_root(a, lx, ly, cl) + cl * rv);
@@ -166,7 +181,7 @@ static inline float lb_mask(float a, LbV v, float lx, float ly, float cl) {
 
 /* Density of the visible normal h per solid angle. The GGX denominator uses
  * 1 - hz^2 = hx^2 + hy^2 to avoid cancellation near the normal. */
-static inline float lb_visible_d(float a, LbV v, LbV h) {
+LB_FN float lb_visible_d(float a, LbV v, LbV h) {
     float t = h.x * h.x + h.y * h.y + a * a * h.z * h.z;
     float d = a * a / (LB_PI * t * t);
     float c = lb_dot(v, h);
@@ -177,17 +192,22 @@ static inline float lb_visible_d(float a, LbV v, LbV h) {
 
 #define LB_WALK_MAX 32
 
-static inline float lb_rng(uint32_t *state) {
+LB_FN float lb_rng(uint32_t *state) {
     *state = *state * 747796405u + 2891336453u;
     uint32_t r = ((*state >> ((*state >> 28) + 4u)) ^ *state) * 277803737u;
     return (float)(((r >> 22) ^ r) >> 8) * 0x1p-24f;
 }
 
 /* Smith Lambda of GGX; negative (-1 - Lambda) for a downward direction. */
-static inline float lb_lambda(float a, LbV w) {
+LB_FN float lb_lambda(float a, LbV w) {
     float x = a * w.x / w.z, y = a * w.y / w.z;
     float r = sqrtf(1.0f + x * x + y * y);
     return ((w.z > 0.0f ? r : -r) - 1.0f) / 2.0f;
+}
+
+LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
+    float r1 = lb_rng(seed), r2 = lb_rng(seed);
+    return lb_half(a, v, r1, r2);
 }
 
 typedef struct {
@@ -199,7 +219,7 @@ typedef struct {
 /* v is the view (v.z > 0), eta the incident over transmitted index on its side.
  * u is the height as the fraction of the surface below the ray. Returns 0 if
  * the walk does not leave within LB_WALK_MAX interactions. */
-static inline int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
+LB_FN int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
     LbV w = lb_v(-v.x, -v.y, -v.z); /* propagation, in the current side's frame */
     float u = 1.0f;
     int flipped = 0;
@@ -209,21 +229,20 @@ static inline int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out
         if (w.z < -0.99999f) {
             u *= lb_rng(seed);
         } else if (fabsf(w.z) > 1e-5f) {
-            float l = lb_lambda(a, w), r = lb_rng(seed);
+            float l = LB_WALK_LAMBDA(a, w), r = lb_rng(seed);
             if (w.z > 0.0f && r > 1.0f - powf(u, l)) break; /* escapes */
             u = fminf(1.0f, u * powf(fmaxf(1.0f - r, 0x1p-24f), -1.0f / l));
         }
         if (out->bounces == LB_WALK_MAX) return 0;
         ++out->bounces;
         LbV from = lb_v(-w.x, -w.y, -w.z);
-        float r1 = lb_rng(seed), r2 = lb_rng(seed);
-        LbV h = lb_half(a, from, r1, r2);
+        LbV h = LB_WALK_HALF(a, from, seed);
         if (lb_rng(seed) < lb_fresnel(eta, lb_dot(from, h))) {
             w = lb_reflect(from, h);
         } else {
             LbV t = lb_refract(eta, from, h);
             w = lb_v(t.x, t.y, -t.z); /* mirror into the other side's frame */
-            u = 1.0f - u;
+            u = LB_WALK_CROSS(u);
             eta = 1.0f / eta;
             flipped ^= 1;
             ++out->crossings;
@@ -250,7 +269,7 @@ typedef struct {
 } LbState;
 
 /* Returns 0 if the surface scatters nothing. */
-static inline int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
+LB_FN int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
     s->p = *p;
     s->inside = wo.z < 0.0f;
     s->v = lb_normalize(lb_v(wo.x, wo.y, fabsf(wo.z)));
@@ -289,7 +308,7 @@ static inline int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
  * of out[] that comes from the cosine lobes. glass_on = 0 leaves out the rough
  * glass that the walk samples. Thick glass under the walk has no evaluated
  * transmission. */
-static inline float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_out[3],
+LB_FN float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_out[3],
                                   int glass_on) {
     const LbParams *p = &s->p;
     LbV v = s->v;
@@ -358,12 +377,12 @@ static inline float lb_eval_terms(const LbState *s, LbV wi, float out[3], float 
     return pdf;
 }
 
-static inline float lb_eval_local(const LbState *s, LbV wi, float out[3], float diffuse_out[3]) {
+LB_FN float lb_eval_local(const LbState *s, LbV wi, float out[3], float diffuse_out[3]) {
     return lb_eval_terms(s, wi, out, diffuse_out, 1);
 }
 
 /* wo, wi in the outward-normal frame. */
-static inline float lb_eval(const LbParams *p, LbV wo, LbV wi, float out[3]) {
+LB_FN float lb_eval(const LbParams *p, LbV wo, LbV wi, float out[3]) {
     LbState s;
     if (!lb_prepare(p, wo, &s)) { out[0] = out[1] = out[2] = 0.0f; return 0.0f; }
     if (s.inside) wi.z = -wi.z;
@@ -380,7 +399,7 @@ typedef struct {
 
 /* r0 picks the lobe, (r1, r2) the direction, r3 reflection or refraction;
  * seed drives the walk. Returns 0 for an absorbed sample. */
-static inline int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, float r3,
+LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, float r3,
                             uint32_t seed, LbSample *out) {
     LbState s;
     if (!lb_prepare(p, wo, &s)) return 0;
