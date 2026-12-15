@@ -57,12 +57,42 @@ LbWeights lb_weights(LbParams p, float mu) {
 
 vec3 lb_normalize(vec3 a) { float l = sqrt(dot(a, a)); return l > 0.0 ? a / l : vec3(0.0, 0.0, 1.0); }
 
+// sin(2 pi u), cos(2 pi u) for u in [0, 1]: bit for bit lb_sincos_turn of lightbsdf.h
+// (LightBsdfTurnSinCos.lean proves both within 2^-20).
+void lb_sincos_turn(float u, out float sn, out float cs) {
+  precise float u4 = 4.0 * u;
+  precise float kf = roundEven(u4);
+  int q = int(kf) & 3;
+  precise float r = (u4 - kf) * uintBitsToFloat(0x3fc90fdbu);
+  precise float z = r * r;
+  precise float p = uintBitsToFloat(0x2f309231u);
+  p = uintBitsToFloat(0xb2d7322bu) + z * p;
+  p = uintBitsToFloat(0x3638ef1du) + z * p;
+  p = uintBitsToFloat(0xb9500d01u) + z * p;
+  p = uintBitsToFloat(0x3c088889u) + z * p;
+  p = uintBitsToFloat(0xbe2aaaabu) + z * p;
+  p = uintBitsToFloat(0x3f800000u) + z * p;
+  precise float s = r * p;
+  precise float c = uintBitsToFloat(0xad49cba5u);
+  c = uintBitsToFloat(0x310f76c7u) + z * c;
+  c = uintBitsToFloat(0xb493f27eu) + z * c;
+  c = uintBitsToFloat(0x37d00d01u) + z * c;
+  c = uintBitsToFloat(0xbab60b61u) + z * c;
+  c = uintBitsToFloat(0x3d2aaaabu) + z * c;
+  c = uintBitsToFloat(0xbf000000u) + z * c;
+  c = uintBitsToFloat(0x3f800000u) + z * c;
+  if (q == 0) { sn = s; cs = c; }
+  else if (q == 1) { sn = c; cs = -s; }
+  else if (q == 2) { sn = -s; cs = -c; }
+  else { sn = -c; cs = s; }
+}
 vec3 lb_half(float a, vec3 v, float u, float w) {
   vec3 s = lb_normalize(vec3(a * v.x, a * v.y, v.z));
   float z = (1.0 - w) * (1.0 + s.z) - s.z;
   float r = sqrt(max(0.0, 1.0 - z * z));
-  float phi = 2.0 * LB_PI * u;
-  vec3 h = vec3(r * cos(phi) + s.x, r * sin(phi) + s.y, z + s.z);
+  float sp, cp;
+  lb_sincos_turn(u, sp, cp);
+  vec3 h = vec3(r * cp + s.x, r * sp + s.y, z + s.z);
   return lb_normalize(vec3(a * h.x, a * h.y, max(h.z, 0.0)));
 }
 vec3 lb_reflect(vec3 v, vec3 h) { return 2.0 * dot(v, h) * h - v; }
@@ -326,9 +356,10 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 wei
     return true;
   }
   if (lobe == LB_UP || lobe == LB_DOWN) {
-    float rr = sqrt(r.y), phi = 2.0 * LB_PI * r.z;
+    float rr = sqrt(r.y), sp, cp;
+    lb_sincos_turn(r.z, sp, cp);
     float z = sqrt(max(0.0, 1.0 - r.y));
-    l = vec3(rr * cos(phi), rr * sin(phi), lobe == LB_UP ? z : -z);
+    l = vec3(rr * cp, rr * sp, lobe == LB_UP ? z : -z);
   } else {
     vec3 h = lb_half(lobe == LB_COAT ? s.ac : s.a, s.v, r.y, r.z);
     l = lb_reflect(s.v, h);

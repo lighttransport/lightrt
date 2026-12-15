@@ -131,13 +131,50 @@ LB_FN LbV lb_normalize(LbV a) {
     return l > 0.0f ? lb_v(a.x / l, a.y / l, a.z / l) : lb_v(0.0f, 0.0f, 1.0f);
 }
 
+LB_FN uint32_t lb_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
+LB_FN float lb_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+
+/* sin(2 pi u) and cos(2 pi u) for u in [0, 1]. q is the nearest integer to 4u, x = 4u - q is exact,
+ * r = x pi/2 rounded, then the sine and cosine kernels of VerifiedTrig (the same coefficients and
+ * Horner schedule as mtlx_verified_sincos) and the quadrant q. LightBsdfTurnSinCos.lean proves
+ * both results within 2^-20 of the real values (turnSincos_error); the exhaustive check over
+ * all 2^24 inputs is tests/lightbsdf_sincos_test.c. */
+LB_FN void lb_sincos_turn(float u, float *sn, float *cs) {
+    float u4 = 4.0f * u, kf = rintf(u4);
+    int q = (int)kf & 3;
+    float r = (u4 - kf) * lb_u2f(0x3fc90fdbu), z = r * r;
+    float p = lb_u2f(0x2f309231u);
+    p = lb_u2f(0xb2d7322bu) + z * p;
+    p = lb_u2f(0x3638ef1du) + z * p;
+    p = lb_u2f(0xb9500d01u) + z * p;
+    p = lb_u2f(0x3c088889u) + z * p;
+    p = lb_u2f(0xbe2aaaabu) + z * p;
+    p = lb_u2f(0x3f800000u) + z * p;
+    float s = r * p;
+    float c = lb_u2f(0xad49cba5u);
+    c = lb_u2f(0x310f76c7u) + z * c;
+    c = lb_u2f(0xb493f27eu) + z * c;
+    c = lb_u2f(0x37d00d01u) + z * c;
+    c = lb_u2f(0xbab60b61u) + z * c;
+    c = lb_u2f(0x3d2aaaabu) + z * c;
+    c = lb_u2f(0xbf000000u) + z * c;
+    c = lb_u2f(0x3f800000u) + z * c;
+    switch (q) {
+    case 0: *sn = s; *cs = c; break;
+    case 1: *sn = c; *cs = -s; break;
+    case 2: *sn = -s; *cs = -c; break;
+    default: *sn = -c; *cs = s; break;
+    }
+}
+
 /* Visible normal from the stretched spherical cap; v.z > 0. */
 LB_FN LbV lb_half(float a, LbV v, float u, float w) {
     LbV s = lb_normalize(lb_v(a * v.x, a * v.y, v.z));
     float z = (1.0f - w) * (1.0f + s.z) - s.z;
     float r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
-    float phi = 2.0f * LB_PI * u;
-    LbV h = lb_v(r * cosf(phi) + s.x, r * sinf(phi) + s.y, z + s.z);
+    float sp, cp;
+    lb_sincos_turn(u, &sp, &cp);
+    LbV h = lb_v(r * cp + s.x, r * sp + s.y, z + s.z);
     return lb_normalize(lb_v(a * h.x, a * h.y, fmaxf(h.z, 0.0f)));
 }
 
@@ -217,8 +254,6 @@ LB_FN LbV lb_walk_half(float a, LbV v, uint32_t *seed) {
  * relative error by 36 u + 13 u |y| + 3 u |tau|, u = 2^-24, tau = y log2 x, for x a normal float,
  * |y| <= 1000 and |tau| <= 100; tests/lightbsdf_pow_test.c checks the same operations bit for bit
  * against the Lean model. Outside |tau| <= 100 the exponent is clamped (2^-100 or 2^100). */
-LB_FN uint32_t lb_f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
-LB_FN float lb_u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
 
 /* log2 of a positive normal x: x = M 2^E with M in [0.7071, 1.4142), s = (M-1)/(M+1). */
 LB_FN float lb_log2(float x) {
@@ -491,9 +526,10 @@ LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, flo
     }
     LbV wi;
     if (lobe == LB_UP || lobe == LB_DOWN) {
-        float r = sqrtf(r1), phi = 2.0f * LB_PI * r2;
+        float r = sqrtf(r1), sp, cp;
+        lb_sincos_turn(r2, &sp, &cp);
         float z = sqrtf(fmaxf(0.0f, 1.0f - r1));
-        wi = lb_v(r * cosf(phi), r * sinf(phi), lobe == LB_UP ? z : -z);
+        wi = lb_v(r * cp, r * sp, lobe == LB_UP ? z : -z);
     } else {
         LbV h = lb_half(lobe == LB_COAT ? s.ac : s.a, s.v, r1, r2);
         wi = lb_reflect(s.v, h);
