@@ -1,7 +1,8 @@
 /*
  * lb_pow of lightbsdf.h against (1) the Lean model of LightBsdfPow.lean, bit for bit, on the
  * vectors of lightbsdf_pow_vectors.inc, and (2) long double pow, against the proved relative
- * error bound 36 u + 13 u |y| + 3 u |tau| (u = 2^-24, |tau| <= 100, |y| <= 1000).
+ * error bounds 36 u + 13 u |y| + 3 u |tau| (|y| <= 1000) and 36 u + 36 u |tau| (any y, with x on
+ * the binary32 grid), both for |tau| <= 100 (u = 2^-24).
  * Build: cc -O2 -ffp-contract=off -std=c11 lightbsdf_pow_test.c -lm. Exit status 1 on any failure.
  */
 #include <math.h>
@@ -59,5 +60,31 @@ int main(int argc, char **argv) {
     printf("random: %ld cases, worst relative error %.3g (= %.2f u), worst fraction of the bound %.3f, "
            "libm powf worst %.3g\n", tested, worst, worst / (double)u, worst_ratio, libm_worst);
     printf("bound violations %ld\n", viol);
-    return (fail || viol) ? 1 : 0;
+
+    /* large |y| with x near one: the relative-accuracy bound 36 u + 36 u |tau|, any y */
+    long viol2 = 0, tested2 = 0;
+    double worst2 = 0;
+    for (long i = 0; i < n / 4; ++i) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        double a = (double)(s >> 11) * 0x1p-53;
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        double b = (double)(s >> 11) * 0x1p-53;
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        double c = (double)(s >> 11) * 0x1p-53;
+        double steps = exp2(1.0 + 20.0 * a);  /* 2 .. 2^21 ulps from one */
+        float x = c < 0.5 ? (float)(1.0 + floor(steps) * 0x1p-23) : (float)(1.0 - floor(steps) * 0x1p-24);
+        float y = (float)copysign(pow(10.0, 2.0 + 5.0 * b), c - 0.25);
+        long double tau = (long double)y * log2l((long double)x);
+        if (fabsl(tau) > 100.0L || fabsl(tau) < 1e-30L) continue;
+        ++tested2;
+        long double ref = powl((long double)x, (long double)y);
+        long double got = lb_pow(x, y);
+        double rel = (double)(fabsl(got - ref) / ref);
+        double bound = (double)(u * (36.0L + 36.0L * fabsl(tau)));
+        if (rel > bound) { if (viol2 < 5) printf("VIOLATION2 x=%a y=%a rel %.3g bound %.3g\n", x, y, rel, bound); ++viol2; }
+        if (rel > worst2) worst2 = rel;
+    }
+    printf("near one, large y: %ld cases, worst relative error %.3g (= %.2f u), violations of 36u+36u|tau|: %ld\n",
+           tested2, worst2, worst2 / (double)u, viol2);
+    return (fail || viol || viol2) ? 1 : 0;
 }
