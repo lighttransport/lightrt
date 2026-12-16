@@ -4,7 +4,10 @@
  * and random (u, w) it reports the largest distance between the two unit vectors, binned by
  * m = |(a h.x, a h.y, h.z)| (the length of the vector that the last lb_normalize divides by), and
  * the largest distance times m, which is what an absolute error of the input contributes.
- * Build: cc -O2 -ffp-contract=off -std=c11 lightbsdf_half_err.c -lm. Exit status 1 if a bound fails.
+ * It also checks the bound proved in LightBsdfHalfRel.lean (lb_half_error), with u = 2^-24:
+ *   dist(lb_half, qstar / |qstar|) <= 5.1 u + 2 sqrt(3) (1/500 + 2.1 u) / m, m = |qstar|,
+ * and reports the largest fraction of the bound reached.
+ * Build: cc -O2 -ffp-contract=off -std=c11 lightbsdf_half_err.c -lm. Exit status 1 if the bound fails.
  */
 #include <math.h>
 #include <stdint.h>
@@ -15,7 +18,8 @@
 typedef long double ld;
 
 static void ref_half(ld a, ld vx, ld vy, ld vz, ld u, ld w, ld out[3], ld *m) {
-    ld px = a * vx, py = a * vy, pz = vz, n = sqrtl(px * px + py * py + pz * pz);
+    /* the proved bound (LightBsdfHalfRel.lean) is relative to the binary32-rounded stretched view */
+    ld px = (float)(a * vx), py = (float)(a * vy), pz = vz, n = sqrtl(px * px + py * py + pz * pz);
     ld sx = px / n, sy = py / n, sz = pz / n;
     ld z = (1 - w) * (1 + sz) - sz;
     ld r = sqrtl(fmaxl(0, 1 - z * z));
@@ -34,6 +38,7 @@ int main(int argc, char **argv) {
     const int nb = 6;
     const double alphas[] = {0.05, 0.2, 0.5, 1.0};
     int fail = 0;
+    double worst_frac = 0;
     uint64_t s = 88172645463325252ull;
 #define RND(x) do { s ^= s << 13; s ^= s >> 7; s ^= s << 17; x = (double)(s >> 11) * 0x1p-53; } while (0)
     for (int ai = 0; ai < 4; ++ai) {
@@ -48,9 +53,12 @@ int main(int argc, char **argv) {
             float uf = (float)uu, wf = (float)ww;
             LbV h = lb_half((float)alphas[ai], lb_v(vx, vy, vz), uf, wf);
             ld ref[3], m;
-            ref_half(alphas[ai] == (float)alphas[ai] ? (ld)alphas[ai] : (ld)(float)alphas[ai], vx, vy, vz, uf, wf, ref, &m);
+            ref_half((ld)(float)alphas[ai], vx, vy, vz, uf, wf, ref, &m);
             ld dx = h.x - ref[0], dy = h.y - ref[1], dz = h.z - ref[2];
             double e = (double)sqrtl(dx * dx + dy * dy + dz * dz);
+            double bound = (double)(5.1L * u24 + 2.0L * sqrtl(3.0L) * (1.0L / 500 + 2.1L * u24) / m);
+            if (m > 0 && e > bound) { if (fail < 5) printf("VIOLATION a=%g e=%.3g bound=%.3g m=%.3g\n", alphas[ai], e, bound, (double)m); fail = 1; }
+            if (m > 0 && e / bound > worst_frac) worst_frac = e / bound;
             int bi = 0; while (bi < nb - 1 && m >= mb[bi + 1]) ++bi;
             ++cnt[bi];
             if (e > worst[bi]) worst[bi] = e;
@@ -61,5 +69,6 @@ int main(int argc, char **argv) {
             if (cnt[b]) printf(" m[%g,%g) n=%ld err %.1fu err*m %.1fu |", mb[b], mb[b + 1], cnt[b], worst[b] / u24, worst_m[b] / u24);
         printf("\n");
     }
+    printf("largest fraction of the proved bound: %.3g\n", worst_frac);
     return fail;
 }
