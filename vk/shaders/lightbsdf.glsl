@@ -111,8 +111,9 @@ float lb_fresnel(float eta, float c) {
 }
 float lb_schlick(float f0, float c) { float o = max(0.0, 1.0 - c), o2 = o * o; return f0 + (1.0 - f0) * (o2 * o2 * o); }
 float lb_root(float a, float x, float y, float z) { return sqrt((a * x) * (a * x) + (a * y) * (a * y) + z * z); }
+/* Below 1e-18 the weight is zero, as in lightbsdf.h (LB_CL_MIN). */
 float lb_mask(float a, vec3 v, float lx, float ly, float cl) {
-  if (cl <= 0.0) return 0.0;
+  if (cl < 1e-18) return 0.0;
   float rv = lb_root(a, v.x, v.y, v.z);
   return cl * (v.z + rv) / (v.z * lb_root(a, lx, ly, cl) + cl * rv);
 }

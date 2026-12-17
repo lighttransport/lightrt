@@ -209,9 +209,13 @@ LB_FN float lb_root(float a, float x, float y, float z) {
     return sqrtf((a * x) * (a * x) + (a * y) * (a * y) + z * z);
 }
 
-/* Smith weight G2/G1 of a direction with |cos| = cl. */
+/* Smith weight G2/G1 of a direction with |cos| = cl. Below LB_CL_MIN the weight
+ * is taken as zero: cl * (v.z + rv) would underflow further down, outside the
+ * range of the error bound (LightBsdfMaskRel.lean), and the weight there is
+ * below 1e-11 for v.z >= LB_MU_MIN. */
+#define LB_CL_MIN 1e-18f
 LB_FN float lb_mask(float a, LbV v, float lx, float ly, float cl) {
-    if (cl <= 0.0f) return 0.0f;
+    if (cl < LB_CL_MIN) return 0.0f;
     float rv = lb_root(a, v.x, v.y, v.z);
     return cl * (v.z + rv) / (v.z * lb_root(a, lx, ly, cl) + cl * rv);
 }
