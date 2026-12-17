@@ -19,6 +19,9 @@ static const uint32_t pow_vec[] = {
 static const uint32_t kernel_vec[] = {
 #include "lightbsdf_kernel_vectors.inc"
 };
+static const uint32_t walk_vec[] = {
+#include "lightbsdf_walk_vectors.inc"
+};
 static const uint32_t sincos_vec[] = {
 #include "lightbsdf_sincos_vectors.inc"
 };
@@ -234,6 +237,32 @@ static void check_kernels(lrt_vk_engine *e) {
     free(in); free(out);
 }
 
+/* lb_walk in GLSL against the Lean model: rows are a v eta seed | ok wi bounces crossings seed. */
+static void check_walk_kernel(lrt_vk_engine *e) {
+    enum { ROW = 13 };
+    const uint32_t n = sizeof walk_vec / sizeof walk_vec[0] / ROW;
+    float *in = calloc((size_t)n * STRIDE, 4), *out = calloc((size_t)n * 4, 4), *cnt = calloc((size_t)n * 4, 4);
+    for (uint32_t i = 0; i < n; ++i) memcpy(&in[(size_t)i * STRIDE], &walk_vec[(size_t)ROW * i], 6 * 4);
+    if (!run(e, 7, in, out, n, 0) || !run(e, 8, in, cnt, n, 0)) { ++g_fail; puts("FAIL dispatch"); }
+    else {
+        int rows = 0, paths = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t *w = &walk_vec[(size_t)ROW * i];
+            int path = (out[i * 4] != 0.0f) != (w[6] != 0) || (uint32_t)cnt[i * 4] != w[10] ||
+                       (uint32_t)cnt[i * 4 + 1] != w[11];
+            int word = 0;
+            for (int k = 0; k < 3; ++k) {
+                uint32_t g; memcpy(&g, &out[(size_t)i * 4 + 1 + (size_t)k], 4);
+                word |= w[6] && g != w[7 + k];
+            }
+            paths += path;
+            rows += path || word;
+        }
+        printf("GLSL lb_walk against the Lean model, %u rows: %d differ, %d take another path\n", n, rows, paths);
+    }
+    free(in); free(out); free(cnt);
+}
+
 /* The walk on the GPU against the C header, both estimates of the same
  * albedo, with coloured surface tint so the value is not trivially one. */
 static void check_walk(lrt_vk_engine *e) {
@@ -376,6 +405,7 @@ int main(void) {
     check_albedo(e);
     check_math(e);
     check_kernels(e);
+    check_walk_kernel(e);
     check_walk(e);
     check_furnace(e);
     lrt_vk_engine_destroy(e);

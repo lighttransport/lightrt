@@ -3,6 +3,7 @@
 #include "../vk/shaders/lightbsdf.glsl"
 // mode 0: eval of one (wo, wi). mode 1: mean sampled weight over `samples`.
 // modes 4-6: the walk kernels on in_[b..b+10] = a v.xyz u w eta c l.xyz, one vec4 of results per mode.
+// modes 7, 8: lb_walk on in_[b..b+5] = a v.xyz eta seed(bits): (ok, wi) and (bounces, crossings).
 // mode 2: lb_pow(in_[b], in_[b+1]). mode 3: lb_sincos_turn(in_[b]). Both write the result bits.
 layout(local_size_x = 64) in;
 layout(binding=0, std430) readonly buffer In { float in_[]; };
@@ -15,6 +16,15 @@ void main() {
   uint b = i * 32u;
   if (pc.mode == 2u) { out_[i*4u] = uintBitsToFloat(floatBitsToUint(lb_pow(in_[b], in_[b+1u]))); return; }
   if (pc.mode == 3u) { float sn, cs; lb_sincos_turn(in_[b], sn, cs); out_[i*4u] = sn; out_[i*4u+1u] = cs; return; }
+  if (pc.mode >= 7u) {
+    vec3 wi = vec3(0.0); int bounces = 0, crossings = 0;
+    bool ok = lb_walk(in_[b], in_[b+4u], vec3(in_[b+1u], in_[b+2u], in_[b+3u]), floatBitsToUint(in_[b+5u]), wi,
+        bounces, crossings);
+    if (!ok) wi = vec3(0.0);
+    vec4 o = pc.mode == 7u ? vec4(ok ? 1.0 : 0.0, wi) : vec4(float(bounces), float(crossings), 0.0, 0.0);
+    out_[i*4u] = o.x; out_[i*4u+1u] = o.y; out_[i*4u+2u] = o.z; out_[i*4u+3u] = o.w;
+    return;
+  }
   if (pc.mode >= 4u) {
     float a = in_[b], eta = in_[b+6u];
     vec3 v = vec3(in_[b+1u], in_[b+2u], in_[b+3u]);
