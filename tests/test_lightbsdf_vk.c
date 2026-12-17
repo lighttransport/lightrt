@@ -16,6 +16,9 @@
 static const uint32_t pow_vec[] = {
 #include "lightbsdf_pow_vectors.inc"
 };
+static const uint32_t kernel_vec[] = {
+#include "lightbsdf_kernel_vectors.inc"
+};
 static const uint32_t sincos_vec[] = {
 #include "lightbsdf_sincos_vectors.inc"
 };
@@ -203,6 +206,34 @@ static void check_math(lrt_vk_engine *e) {
     free(in); free(out);
 }
 
+/* The walk kernels in GLSL against the Lean binary32 model vectors. Vulkan does not
+ * require correctly rounded division or square root, so differences are reported,
+ * not counted as failures. */
+static void check_kernels(lrt_vk_engine *e) {
+    enum { ROW = 22 };
+    const uint32_t n = sizeof kernel_vec / sizeof kernel_vec[0] / ROW;
+    /* for each mode, the column of the row that each of the four results matches */
+    static const int col[3][4] = {{11, 12, 13, 20}, {14, 15, 16, 21}, {17, 18, 19, -1}};
+    static const char *name[5] = {"half", "reflect", "refract", "fresnel", "mask"};
+    float *in = calloc((size_t)n * STRIDE, 4), *out = calloc((size_t)n * 4, 4);
+    int bad[5] = {0};
+    for (uint32_t i = 0; i < n; ++i) memcpy(&in[(size_t)i * STRIDE], &kernel_vec[(size_t)ROW * i], 11 * 4);
+    for (int m = 0; m < 3; ++m) {
+        if (!run(e, 4u + (uint32_t)m, in, out, n, 0)) { ++g_fail; puts("FAIL dispatch"); break; }
+        for (uint32_t i = 0; i < n; ++i)
+            for (int k = 0; k < 4; ++k) {
+                if (col[m][k] < 0) continue;
+                uint32_t g; memcpy(&g, &out[(size_t)i * 4 + (size_t)k], 4);
+                int which = k == 3 ? (m == 0 ? 3 : 4) : m == 0 ? 0 : m == 1 ? 1 : 2;
+                bad[which] += g != kernel_vec[(size_t)ROW * i + (size_t)col[m][k]];
+            }
+    }
+    printf("GLSL against the Lean model, %u rows, words that differ:", n);
+    for (int k = 0; k < 5; ++k) printf(" %s %d", name[k], bad[k]);
+    putchar('\n');
+    free(in); free(out);
+}
+
 /* The walk on the GPU against the C header, both estimates of the same
  * albedo, with coloured surface tint so the value is not trivially one. */
 static void check_walk(lrt_vk_engine *e) {
@@ -344,6 +375,7 @@ int main(void) {
     check_eval(e);
     check_albedo(e);
     check_math(e);
+    check_kernels(e);
     check_walk(e);
     check_furnace(e);
     lrt_vk_engine_destroy(e);

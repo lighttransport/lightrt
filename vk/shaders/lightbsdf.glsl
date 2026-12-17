@@ -55,7 +55,14 @@ LbWeights lb_weights(LbParams p, float mu) {
   return w;
 }
 
-vec3 lb_normalize(vec3 a) { float l = sqrt(dot(a, a)); return l > 0.0 ? a / l : vec3(0.0, 0.0, 1.0); }
+/* The walk kernels evaluate one operation at a time, in the order of lightbsdf.h:
+ * built-in dot() and vector / scalar may round differently from the C code. */
+float lb_dot(vec3 a, vec3 b) { precise float d = a.x * b.x + a.y * b.y + a.z * b.z; return d; }
+vec3 lb_normalize(vec3 a) {
+  precise float l = sqrt(lb_dot(a, a));
+  precise vec3 n = vec3(a.x / l, a.y / l, a.z / l);
+  return l > 0.0 ? n : vec3(0.0, 0.0, 1.0);
+}
 
 // sin(2 pi u), cos(2 pi u) for u in [0, 1]: bit for bit lb_sincos_turn of lightbsdf.h
 // (LightBsdfTurnSinCos.lean proves both within 2^-20).
@@ -87,20 +94,27 @@ void lb_sincos_turn(float u, out float sn, out float cs) {
   else { sn = -c; cs = s; }
 }
 vec3 lb_half(float a, vec3 v, float u, float w) {
-  vec3 s = lb_normalize(vec3(a * v.x, a * v.y, v.z));
-  float z = (1.0 - w) * (1.0 + s.z) - s.z;
-  float r = sqrt(max(0.0, 1.0 - z * z));
+  precise vec3 av = vec3(a * v.x, a * v.y, v.z);
+  vec3 s = lb_normalize(av);
+  precise float z = (1.0 - w) * (1.0 + s.z) - s.z;
+  precise float r = sqrt(max(0.0, 1.0 - z * z));
   float sp, cp;
   lb_sincos_turn(u, sp, cp);
-  vec3 h = vec3(r * cp + s.x, r * sp + s.y, z + s.z);
-  return lb_normalize(vec3(a * h.x, a * h.y, max(h.z, 0.0)));
+  precise vec3 h = vec3(r * cp + s.x, r * sp + s.y, z + s.z);
+  precise vec3 g = vec3(a * h.x, a * h.y, max(h.z, 0.0));
+  return lb_normalize(g);
 }
-vec3 lb_reflect(vec3 v, vec3 h) { return 2.0 * dot(v, h) * h - v; }
+vec3 lb_reflect(vec3 v, vec3 h) {
+  precise float c = 2.0 * lb_dot(v, h);
+  precise vec3 r = vec3(c * h.x - v.x, c * h.y - v.y, c * h.z - v.z);
+  return r;
+}
 float lb_snell_k(float eta, float c) { return 1.0 - eta * eta * (1.0 - c * c); }
 vec3 lb_refract(float eta, vec3 v, vec3 h) {
-  float c = dot(v, h);
-  float s = eta * c - sqrt(max(0.0, lb_snell_k(eta, c)));
-  return s * h - eta * v;
+  precise float c = lb_dot(v, h);
+  precise float s = eta * c - sqrt(max(0.0, lb_snell_k(eta, c)));
+  precise vec3 t = vec3(s * h.x - eta * v.x, s * h.y - eta * v.y, s * h.z - eta * v.z);
+  return t;
 }
 float lb_fresnel(float eta, float c) {
   float k = lb_snell_k(eta, c);

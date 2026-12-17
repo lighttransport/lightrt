@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../vk/shaders/lightbsdf.glsl"
 // mode 0: eval of one (wo, wi). mode 1: mean sampled weight over `samples`.
+// modes 4-6: the walk kernels on in_[b..b+10] = a v.xyz u w eta c l.xyz, one vec4 of results per mode.
 // mode 2: lb_pow(in_[b], in_[b+1]). mode 3: lb_sincos_turn(in_[b]). Both write the result bits.
 layout(local_size_x = 64) in;
 layout(binding=0, std430) readonly buffer In { float in_[]; };
@@ -14,6 +15,17 @@ void main() {
   uint b = i * 32u;
   if (pc.mode == 2u) { out_[i*4u] = uintBitsToFloat(floatBitsToUint(lb_pow(in_[b], in_[b+1u]))); return; }
   if (pc.mode == 3u) { float sn, cs; lb_sincos_turn(in_[b], sn, cs); out_[i*4u] = sn; out_[i*4u+1u] = cs; return; }
+  if (pc.mode >= 4u) {
+    float a = in_[b], eta = in_[b+6u];
+    vec3 v = vec3(in_[b+1u], in_[b+2u], in_[b+3u]);
+    vec3 h = lb_half(a, v, in_[b+4u], in_[b+5u]);
+    vec4 o;
+    if (pc.mode == 4u) o = vec4(h, lb_fresnel(eta, in_[b+7u]));
+    else if (pc.mode == 5u) o = vec4(lb_reflect(v, h), lb_mask(a, v, in_[b+8u], in_[b+9u], in_[b+10u]));
+    else o = vec4(lb_refract(eta, v, h), 0.0);
+    out_[i*4u] = o.x; out_[i*4u+1u] = o.y; out_[i*4u+2u] = o.z; out_[i*4u+3u] = o.w;
+    return;
+  }
   LbParams p = LbParams(in_[b], vec3(in_[b+1u], in_[b+2u], in_[b+3u]), in_[b+4u], in_[b+5u], in_[b+6u], in_[b+7u],
       in_[b+8u], vec3(in_[b+9u], in_[b+10u], in_[b+11u]), in_[b+12u], in_[b+13u], vec3(in_[b+14u], in_[b+15u], in_[b+16u]),
       in_[b+17u], vec3(in_[b+18u], in_[b+19u], in_[b+20u]), in_[b+21u], in_[b+22u], in_[b+23u] != 0.0, in_[b+27u] != 0.0);
