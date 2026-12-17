@@ -391,7 +391,40 @@ static void check_furnace(lrt_vk_engine *e) {
     lrt_vk_rtx_scene_free(e, s);
 }
 
-int main(void) {
+
+/* walkdump in.bin out.bin: lb_walk on the GPU for rows of (a, v.xyz, eta, seed) written by
+ * lightbsdf_walk_precision gen; writes (ok, wi.xyz, bounces, crossings) per row. */
+static int walk_dump(lrt_vk_engine *e, const char *inp, const char *outp) {
+    FILE *fi = fopen(inp, "rb"), *fo = fopen(outp, "wb");
+    if (!fi || !fo) return 2;
+    enum { CH = 1 << 18 };
+    float *in = calloc((size_t)CH * STRIDE, 4), *o7 = calloc((size_t)CH * 4, 4), *o8 = calloc((size_t)CH * 4, 4);
+    uint32_t row[6];
+    uint32_t n = 0;
+    long total = 0;
+    for (;;) {
+        int got = fread(row, 24, 1, fi) == 1;
+        if (got) { memcpy(&in[(size_t)n * STRIDE], row, 24); ++n; }
+        if (n == CH || (!got && n)) {
+            if (!run(e, 7, in, o7, n, 0) || !run(e, 8, in, o8, n, 0)) return 2;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t w[6] = {o7[i * 4] != 0.0f};
+                memcpy(w + 1, &o7[i * 4 + 1], 12);
+                w[4] = (uint32_t)o8[i * 4];
+                w[5] = (uint32_t)o8[i * 4 + 1];
+                fwrite(w, 24, 1, fo);
+            }
+            total += n;
+            n = 0;
+        }
+        if (!got) break;
+    }
+    fclose(fi); fclose(fo);
+    printf("walked %ld rows\n", total);
+    return 0;
+}
+
+int main(int argc, char **argv) {
     lrt_vk_engine_options opt;
     memset(&opt, 0, sizeof opt);
     opt.device_index = -1;
@@ -401,6 +434,7 @@ int main(void) {
     lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
     if (!e) { puts("no Vulkan device, skipped"); return 0; }
     printf("device: %s\n", lrt_vk_engine_device_name(e));
+    if (argc == 4 && !strcmp(argv[1], "walkdump")) { int rc = walk_dump(e, argv[2], argv[3]); lrt_vk_engine_destroy(e); return rc; }
     check_eval(e);
     check_albedo(e);
     check_math(e);
