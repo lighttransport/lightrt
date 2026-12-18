@@ -10,6 +10,7 @@ float lbs_skin_blood(float nm, float sat) {
   float hb = LBS_SKIN_HB[i] * (1.0 - f) + LBS_SKIN_HB[i + 1] * f;
   return sat * o2 + (1.0 - sat) * hb;
 }
+float lbs_skin_pack(float x) { return x < 0.01 ? 1.0 - 0.5 * x + x * x * (1.0 / 6.0) : (1.0 - exp(-x)) / x; }
 float lbs_skin_albedo_tv(float tau, float v) {
   float te = 1.0 / (1.0 + tau + 0.5 * tau * tau + tau * tau * tau * (1.0 / 6.0));
   float rd = LBS_SKIN_COEF[1] * (1.0 - v) / (1.0 + LBS_SKIN_COEF[2] * v + LBS_SKIN_COEF[3] * v * v);
@@ -24,7 +25,9 @@ float lbs_skin_albedo(LbsSkin s, float nm) {
   float eum = 6.6e11 * pow(nm, -3.33);
   float pheo = (1.0 / 3.0) * 6.6e11 * pow(500.0, -3.33) * pow(nm / 500.0, -2.5);
   float mua_e = fm * (eu * eum + (1.0 - eu) * pheo) + (1.0 - fm) * base;
-  float mua_d = fb * lbs_skin_blood(nm, sat) + (1.0 - fb) * LBS_SKIN_COEF[5] * base;
+  float bl = lbs_skin_blood(nm, sat);
+  bl *= lbs_skin_pack(bl * LBS_SKIN_COEF[7]);
+  float mua_d = fb * bl + (1.0 - fb) * LBS_SKIN_COEF[5] * base;
   float musp_d = LBS_SKIN_COEF[6] * pow(nm / 500.0, -1.3);
   return lbs_skin_albedo_tv(LBS_SKIN_COEF[0] * de * mua_e, sqrt(mua_d / (mua_d + musp_d)));
 }

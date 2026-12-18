@@ -5,7 +5,8 @@
  *
  *   tau = P de mu_ae,  Te = 1 / (1 + tau + tau^2/2 + tau^3/6),  v = sqrt(mu_ad / (mu_ad + mu_sd))
  *   Rd = R0 (1 - v) / (1 + K1 v + K2 v^2),  rho = Te^2 Rd + B (1 - Te^2) (1 - v)^2
- * The dermal optics are calibrated on the NIST skin reflectance set (KB, AD in the table). The
+ * The dermal optics are calibrated on the NIST skin reflectance set (KB, AD, VD in the table); blood
+ * sits in vessels of diameter VD and absorbs mu (1 - exp(-mu VD)) / (mu VD) (packaging). The
  * absorption and scattering use pow and v one sqrt; the closed form in v is rational, and rho is in
  * [0, 1] for R0, B in [0, 1] and K1, K2 >= 0.
  */
@@ -41,6 +42,11 @@ SP_FN float lbs_skin_blood(float nm, float sat) {
     return sat * o2 + (1.0f - sat) * hb;
 }
 
+/* packaging factor (1 - exp(-x)) / x of blood in vessels, x = mu VD; series below 0.01 (same in skin.glsl) */
+SP_FN float lbs_skin_pack(float x) {
+    return x < 0.01f ? 1.0f - 0.5f * x + x * x * (1.0f / 6.0f) : (1.0f - expf(-x)) / x;
+}
+
 /* epidermal optical depth tau and dermal diffusion variable v at wavelength nm; parameters clamped */
 SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
     float fm = fmaxf(0.002f, fminf(0.40f, s->melanin)), eu = lbs_skin_c01(s->eumelanin);
@@ -51,7 +57,9 @@ SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
     float eum = 6.6e11f * powf(nm, -3.33f);
     float pheo = (1.0f / 3.0f) * 6.6e11f * powf(500.0f, -3.33f) * powf(nm / 500.0f, -2.5f);
     float mua_e = fm * (eu * eum + (1.0f - eu) * pheo) + (1.0f - fm) * base;
-    float mua_d = fb * lbs_skin_blood(nm, sat) + (1.0f - fb) * c[5] * base;
+    float bl = lbs_skin_blood(nm, sat);
+    bl *= lbs_skin_pack(bl * c[7]);
+    float mua_d = fb * bl + (1.0f - fb) * c[5] * base;
     float musp_d = c[6] * powf(nm / 500.0f, -1.3f);
     *tau = c[0] * de * mua_e;
     *v = sqrtf(mua_d / (mua_d + musp_d));
