@@ -129,6 +129,8 @@ add_executable(lightbsdf_response tests/lightbsdf_response.c)
 add_executable(lightbsdf_furnace tests/lightbsdf_furnace.c)
 add_executable(lightbsdf_kernel_test tests/lightbsdf_kernel_test.c)
 add_executable(lightbsdf_spectral_test tests/lightbsdf_spectral_test.c)
+add_executable(lightbsdf_skin_test tests/lightbsdf_skin_test.c)
+add_test(NAME lightbsdf_skin_test COMMAND lightbsdf_skin_test)
 # Spectral ColorChecker: coefficient texture -> lbs_eval -> XYZ under CIE illuminants.
 add_executable(spectral_checker spectral_checker.c ${TINYEXR_SRC})
 target_include_directories(spectral_checker PRIVATE ${TINYEXR}/include ${TINYEXR}/src)
@@ -166,7 +168,7 @@ add_test(NAME spectral_checker_tydra_light COMMAND spectral_checker --spdtex
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr --light blackbody:2700)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
-foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_bind)
+foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_skin_test lightbsdf_bind)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(${t} PRIVATE _POSIX_C_SOURCE=200809L)
     target_link_libraries(${t} PRIVATE m)

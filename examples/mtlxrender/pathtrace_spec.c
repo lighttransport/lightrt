@@ -159,6 +159,13 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
         l->transmission_weight = in_float(n, "transmission_weight", 0.0f);
         l->transmission_depth = in_float(n, "transmission_depth", 0.0f);
         l->subsurface_weight = in_float(n, "subsurface_weight", 0.0f);
+        lbs_skin_defaults(&l->skin);
+        l->skin.weight = in_float(n, "skin_weight", 0.0f);
+        l->skin.melanin = in_float(n, "skin_melanin", l->skin.melanin);
+        l->skin.eumelanin = in_float(n, "skin_eumelanin_share", l->skin.eumelanin);
+        l->skin.epidermis = in_float(n, "skin_epidermis_thickness", l->skin.epidermis);
+        l->skin.blood = in_float(n, "skin_blood_fraction", l->skin.blood);
+        l->skin.oxygen = in_float(n, "skin_oxygenation", l->skin.oxygen);
         l->coat_weight = in_float(n, "coat_weight", 0.0f);
         l->coat_roughness = in_float(n, "coat_roughness", 0.0f);
         l->coat_ior = in_float(n, "coat_ior", 1.6f);

@@ -19,6 +19,7 @@
 
 #include "lightbsdf.h"
 #include "spectral.h"
+#include "skin.h"
 
 typedef struct {
     float base_weight, base_color[8], base_metalness;
@@ -33,6 +34,7 @@ typedef struct {
     float fluor_yield;                  /* 0 = off */
     float fluor_excitation[8];          /* absorbed fraction a(l), decoded to [0,1] */
     float fluor_emission[8];            /* shape E(l), decoded to >= 0 */
+    LbsSkin skin;                       /* skin.weight = 0: off */
     float fluor_norm;                   /* 1 / sum of E over the 400 one-nm cells; lbs_prepare */
 } LbsParams;
 
@@ -82,6 +84,10 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
                    T[i], 0.0f, 1.0f, v);
         q->base_color[i] = v[0]; q->transmission_color[i] = v[1];
         q->subsurface_color[i] = v[2]; q->coat_color[i] = v[3];
+        if (p->skin.weight > 0.0f) {
+            float w = lbs_skin_c01(p->skin.weight);
+            q->subsurface_color[i] = (1.0f - w) * v[2] + w * lbs_skin_albedo(&p->skin, disp ? nm[0] : nm[i]);
+        }
     }
 }
 
