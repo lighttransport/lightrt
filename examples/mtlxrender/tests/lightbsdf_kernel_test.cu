@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #define LB_FN static inline __host__ __device__
+#define LB_HALF_LEAN /* these check the formula the Lean model replays and bounds */
 #include "../lightbsdf.h"
 
 #define ROW 22

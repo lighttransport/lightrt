@@ -263,6 +263,36 @@ static void check_walk_kernel(lrt_vk_engine *e) {
     free(in); free(out); free(cnt);
 }
 
+/* The shipped lb_half in the GLSL walk against the C header's lb_walk on the same rows. Not a Lean replay. */
+static void check_walk_shipped(lrt_vk_engine *e) {
+    enum { ROW = 13 };
+    const uint32_t n = sizeof walk_vec / sizeof walk_vec[0] / ROW;
+    float *in = calloc((size_t)n * STRIDE, 4), *out = calloc((size_t)n * 4, 4), *cnt = calloc((size_t)n * 4, 4);
+    for (uint32_t i = 0; i < n; ++i) memcpy(&in[(size_t)i * STRIDE], &walk_vec[(size_t)ROW * i], 6 * 4);
+    if (!run(e, 9, in, out, n, 0) || !run(e, 10, in, cnt, n, 0)) { ++g_fail; puts("FAIL dispatch"); }
+    else {
+        int rows = 0, paths = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t *w = &walk_vec[(size_t)ROW * i];
+            float f[6];
+            memcpy(f, w, 24);
+            uint32_t seed = w[5];
+            LbWalk c;
+            memset(&c, 0, sizeof c);
+            int ok = lb_walk(f[0], f[4], lb_v(f[1], f[2], f[3]), &seed, &c);
+            int path = (out[i * 4] != 0.0f) != (ok != 0) || (ok && ((uint32_t)cnt[i * 4] != (uint32_t)c.bounces ||
+                                                                      (uint32_t)cnt[i * 4 + 1] != (uint32_t)c.crossings));
+            int word = 0;
+            const float *cw = &c.wi.x;
+            for (int k = 0; k < 3; ++k) word |= ok && memcmp(&out[(size_t)i * 4 + 1 + (size_t)k], &cw[k], 4) != 0;
+            paths += path;
+            rows += path || word;
+        }
+        printf("GLSL lb_walk with the shipped lb_half against the C header, %u rows: %d differ, %d take another path\n", n, rows, paths);
+    }
+    free(in); free(out); free(cnt);
+}
+
 /* The walk on the GPU against the C header, both estimates of the same
  * albedo, with coloured surface tint so the value is not trivially one. */
 static void check_walk(lrt_vk_engine *e) {
@@ -406,7 +436,7 @@ static int walk_dump(lrt_vk_engine *e, const char *inp, const char *outp) {
         int got = fread(row, 24, 1, fi) == 1;
         if (got) { memcpy(&in[(size_t)n * STRIDE], row, 24); ++n; }
         if (n == CH || (!got && n)) {
-            if (!run(e, 7, in, o7, n, 0) || !run(e, 8, in, o8, n, 0)) return 2;
+            if (!run(e, 9, in, o7, n, 0) || !run(e, 10, in, o8, n, 0)) return 2;
             for (uint32_t i = 0; i < n; ++i) {
                 uint32_t w[6] = {o7[i * 4] != 0.0f};
                 memcpy(w + 1, &o7[i * 4 + 1], 12);
@@ -440,6 +470,7 @@ int main(int argc, char **argv) {
     check_math(e);
     check_kernels(e);
     check_walk_kernel(e);
+    check_walk_shipped(e);
     check_walk(e);
     check_furnace(e);
     lrt_vk_engine_destroy(e);
