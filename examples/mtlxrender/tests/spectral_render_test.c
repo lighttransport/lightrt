@@ -6,8 +6,10 @@
  *  3. illuminant A: grey card colour = the illuminant's own colour (sc_xyz) x the D65 result
  *  4. band-cut: a sphere whose base colour is a notch filter (curve) against cosine-8 of the same
  *     spectrum; the curve render matches the 1 nm ground truth, cosine-8 shows the ringing error
+ *  4b. the same notch authored in the document (knots, fit samples, cosine-8 text)
  *  5. importance vs uniform wavelength sampling variance under F11 and D65
  *  6. determinism
+ *  7. dispersion: BK7 Sellmeier glass collapses the lanes and keeps the energy
  * usage: spectral_render_test <scratch dir>
  */
 #include <math.h>
@@ -54,6 +56,15 @@ static void write_sphere(const char *path) {
     fclose(f);
 }
 
+static void write_mtlx_spectral(const char *path, const char *inputs) {
+    FILE *f = fopen(path, "w");
+    fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
+               "<lightbsdf_spectral_surface name=\"s\" type=\"surfaceshader\">%s</lightbsdf_spectral_surface>"
+               "<surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"
+               "</materialx>", inputs);
+    fclose(f);
+}
+
 static void write_mtlx(const char *path, const char *base_color) {
     FILE *f = fopen(path, "w");
     fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
@@ -73,13 +84,13 @@ typedef struct {
     char dir[512];
 } World;
 
-static int world_open(World *w, const char *dir, const char *color) {
+static int world_open_doc(World *w, const char *dir, const char *color, const char *spectral_inputs) {
     char obj[600], mtlx[600];
     snprintf(w->dir, sizeof w->dir, "%s", dir);
     snprintf(obj, sizeof obj, "%s/ball.obj", dir);
     snprintf(mtlx, sizeof mtlx, "%s/ball.mtlx", dir);
     write_sphere(obj);
-    write_mtlx(mtlx, color);
+    if (spectral_inputs) write_mtlx_spectral(mtlx, spectral_inputs); else write_mtlx(mtlx, color);
     if (scene_load_obj(obj, &w->scene, 0)) return 1;
     w->doc = mtlx_load(mtlx);
     if (!w->doc) return 1;
@@ -90,6 +101,7 @@ static int world_open(World *w, const char *dir, const char *color) {
     w->env = env_constant(v3_splat(1.0f));
     return 0;
 }
+static int world_open(World *w, const char *dir, const char *color) { return world_open_doc(w, dir, color, NULL); }
 static void world_close(World *w) {
     env_free(w->env); texcache_free(w->tex); material_binding_free(&w->bind); mtlx_free(w->doc);
     scene_free(&w->scene);
@@ -254,6 +266,79 @@ int main(int argc, char **argv) {
         fb_free(&a); fb_free(&b);
     }
     world_close(&w);
+
+    /* 7. band-cut filter authored in the MaterialX document (spectrum_curve text, 'fit' samples) */
+    {
+        float t[400];
+        notch_target(t);
+        static const char *const forms[3] = {
+            /* knots: held steps are exact filter edges */
+            "<input name=\"base_color\" type=\"spectrum_curve\" value=\"380:0.92:l 570:0.92:h 570.01:0.05:h 590:0.05:h 590.01:0.92:l 780:0.92\"/>",
+            /* dense samples: the encoder picks the form */
+            NULL,
+            /* cosine-8 of the same spectrum */
+            NULL};
+        char fitbuf[8192], c8buf[1024];
+        int o = snprintf(fitbuf, sizeof fitbuf, "<input name=\"base_color\" type=\"spectrum_curve\" value=\"fit");
+        for (int i = 0; i < 400; i += 5) o += snprintf(fitbuf + o, sizeof fitbuf - (size_t)o, " %g:%g", SP_LAMBDA_MIN + (float)i + 0.5f, t[i]);
+        snprintf(fitbuf + o, sizeof fitbuf - (size_t)o, "\"/>");
+        float c8[8];
+        spv_cosine_fit(t, 8, c8);
+        o = snprintf(c8buf, sizeof c8buf, "<input name=\"base_color\" type=\"spectrum8\" value=\"");
+        for (int k = 0; k < 8; ++k) o += snprintf(c8buf + o, sizeof c8buf - (size_t)o, "%s%g", k ? ", " : "", c8[k]);
+        snprintf(c8buf + o, sizeof c8buf - (size_t)o, "\"/>");
+        const char *docs[3] = {forms[0], fitbuf, c8buf};
+        const char *label[3] = {"knots in mtlx", "fit samples", "cosine-8 coefficients"};
+        v3 white;
+        { World ww; if (world_open_doc(&ww, dir, NULL, "<input name=\"base_color\" type=\"spectrum_curve\" value=\"1\"/><input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>")) return 1;
+          white = render_mean(&ww, 1, 2, SC_F11, 0, 96, 3, NULL, NULL, NULL); world_close(&ww); }
+        v3 truth = rgb_of_refl(SC_F11, 0, t), wref = rgb_of_refl(SC_F11, 0, NULL);
+        v3 want = v3_make(truth.x * white.x / wref.x, truth.y * white.y / wref.y, truth.z * white.z / wref.z);
+        for (int k = 0; k < 3; ++k) {
+            char in[16000];
+            snprintf(in, sizeof in, "%s<input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>", docs[k]);
+            World ww;
+            if (world_open_doc(&ww, dir, NULL, in)) return 1;
+            v3 c = render_mean(&ww, 1, 2, SC_F11, 0, 96, 3, NULL, NULL, NULL);
+            printf("  mtlx %-22s under F11: (%.4f %.4f %.4f) err %.4f\n", label[k], c.x, c.y, c.z, rel(c, want));
+            if (k < 2) CHECK(rel(c, want) < 0.025, "%s error %.4f", label[k], rel(c, want));
+            else CHECK(rel(c, want) > 0.03, "cosine-8 should show the ringing error (%.4f)", rel(c, want));
+            world_close(&ww);
+        }
+    }
+
+    /* 8. dispersion: BK7 glass sphere (Sellmeier) vs the same glass at a constant index */
+    {
+        static const char *const glass =
+            "<input name=\"base_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_roughness\" type=\"float\" value=\"0\"/>"
+            "<input name=\"transmission_weight\" type=\"float\" value=\"1\"/>";
+        char fixed[2048], disp[2048];
+        snprintf(fixed, sizeof fixed, "%s<input name=\"specular_ior\" type=\"float\" value=\"1.5168\"/>", glass);
+        snprintf(disp, sizeof disp, "%s<input name=\"specular_ior\" type=\"float\" value=\"1.5168\"/>"
+                 "<input name=\"specular_ior_sellmeier_b\" type=\"vector3\" value=\"1.03961212, 0.231792344, 1.01046945\"/>"
+                 "<input name=\"specular_ior_sellmeier_c\" type=\"vector3\" value=\"0.00600069867, 0.0200179144, 103.560653\"/>", glass);
+        World wf, wd;
+        if (world_open_doc(&wf, dir, NULL, fixed) || world_open_doc(&wd, dir, NULL, disp)) return 1;
+        RenderConfig c = base_cfg(32, 11);
+        c.spectral.mode = 2; c.spectral.light = SC_D65;
+        Framebuffer a, b;
+        fb_init(&a, RES, RES); fb_init(&b, RES, RES);
+        render_spectral(&wf.scene, wf.doc, &wf.bind, wf.tex, wf.env, &wf.cam, &c, &a);
+        long cf = c.spectral.collapsed_paths;
+        render_spectral(&wd.scene, wd.doc, &wd.bind, wd.tex, wd.env, &wd.cam, &c, &b);
+        long cd = c.spectral.collapsed_paths;
+        v3 mf = centre_mean(&a, 32), md = centre_mean(&b, 32);
+        printf("glass sphere, constant n 1.5168: (%.4f %.4f %.4f) collapsed paths %ld;  BK7 Sellmeier: (%.4f %.4f %.4f) collapsed paths %ld\n",
+               mf.x, mf.y, mf.z, cf, md.x, md.y, md.z, cd);
+        CHECK(cf == 0, "constant index must not collapse the lanes");
+        CHECK(cd > 0, "dispersive glass must collapse the lanes");
+        double lf = luminance(mf), ld = luminance(md);
+        CHECK(fabs(lf - ld) / lf < 0.04, "dispersion changed the mean luminance %.4f -> %.4f", lf, ld);
+        CHECK(v3_is_finite(md) && md.x > 0.0f, "dispersive render must be finite");
+        fb_free(&a); fb_free(&b);
+        world_close(&wf); world_close(&wd);
+    }
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

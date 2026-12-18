@@ -25,12 +25,22 @@
 #include "bsdf_spec.h"
 #include "mtlx_eval.h"
 #include "spectral_color.h"
+#include "spectrum_parse.h"
 #include "wavelength_sampler.h"
 
 #define TILE 16
 
+/* A lightbsdf_spectral_surface node resolved at render start. */
+typedef struct {
+    int is_spec;
+    SpecSurface surf;
+    float emis_lum;
+    float emis_tab[400];  /* emission shape, luminance 1 */
+} SpecNode;
+
 typedef struct {
     WlSampler wl;
+    SpecNode *nodes;     /* per document node */
     float env_tab[400];  /* illuminant of env and sun, white Y = 1 */
     float d65_tab[400];  /* D65, for emissive materials (their RGB is sRGB) */
 } SpecShared;
@@ -78,6 +88,119 @@ static v3 sample_rgb(const float nm[3], const float pdf[3], const float L[3]) {
     return v3_make(rgb[0], rgb[1], rgb[2]);
 }
 
+
+/* ---- lightbsdf_spectral_surface nodes ------------------------------------------------- */
+static const MtlxInput *find_input(const MtlxNode *n, const char *name) {
+    for (int i = 0; i < n->ninput; ++i) if (!strcmp(n->inputs[i].name, name)) return &n->inputs[i];
+    return NULL;
+}
+static float in_float(const MtlxNode *n, const char *name, float def) {
+    const MtlxInput *in = find_input(n, name);
+    return in && in->has_value ? in->value.v[0] : def;
+}
+static void in_vec3(const MtlxNode *n, const char *name, float out[3]) {
+    const MtlxInput *in = find_input(n, name);
+    for (int i = 0; i < 3; ++i) out[i] = in && in->has_value ? in->value.v[i] : 0.0f;
+}
+/* Spectrum input: a literal, a connected spectrum_curve / spectrum8_constant node, or the default. */
+static int in_spectrum(const MtlxDoc *doc, const MtlxNode *n, const char *name, float def_flat, int refl,
+                       SpvBudget budget, SpVar *out, SpvReport *rep, const char **form_text) {
+    char err[160];
+    const MtlxInput *in = find_input(n, name);
+    const char *text = NULL;
+    char flat[48];
+    if (in && in->has_value && in->type == MV_SPECTRUM && in->value.s) text = in->value.s;
+    else if (in && in->src_node >= 0 && in->src_node < doc->nnode) {
+        const MtlxNode *up = &doc->nodes[in->src_node];
+        if (!strcmp(up->category, "spectrum_curve")) {
+            const MtlxInput *k = find_input(up, "knots");
+            if (k && k->has_value && k->value.s) text = k->value.s;
+        } else if (!strcmp(up->category, "spectrum8_constant")) {
+            snprintf(flat, sizeof flat, "%g", in_float(up, "value", 0.0f));
+            text = flat;
+        }
+    }
+    if (!text) { snprintf(flat, sizeof flat, "%g", def_flat); text = flat; }
+    *form_text = in ? name : name;
+    if (spv_parse(text, refl, budget, out, rep, err, sizeof err)) {
+        fprintf(stderr, "spectral: %s.%s: %s\n", n->name, name, err);
+        snprintf(flat, sizeof flat, "%g", def_flat);
+        spv_parse(flat, refl, budget, out, rep, err, sizeof err);
+        return 1;
+    }
+    return 0;
+}
+
+static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralConfig *sc) {
+    sh->nodes = (SpecNode *)calloc((size_t)(doc->nnode > 0 ? doc->nnode : 1), sizeof(SpecNode));
+    SpvBudget budget = spv_default_budget();
+    if (sc->budget_abs > 0.0f) budget.max_abs = sc->budget_abs;
+    if (sc->budget_de > 0.0f) budget.max_de = sc->budget_de;
+    static const struct { const char *name; int slot; float def; } colours[4] = {
+        {"base_color", SPEC_BASE, 0.8f}, {"transmission_color", SPEC_TRANSMISSION, 1.0f},
+        {"subsurface_color", SPEC_SUBSURFACE, 0.8f}, {"coat_color", SPEC_COAT, 1.0f}};
+    for (int id = 0; id < doc->nnode; ++id) {
+        const MtlxNode *n = &doc->nodes[id];
+        if (strcmp(n->category, "lightbsdf_spectral_surface")) continue;
+        SpecNode *sn = &sh->nodes[id];
+        SpecSurface *s = &sn->surf;
+        memset(s, 0, sizeof *s);
+        LbsParams *l = &s->lp;
+        l->base_weight = in_float(n, "base_weight", 1.0f);
+        l->base_metalness = in_float(n, "base_metalness", 0.0f);
+        l->specular_weight = in_float(n, "specular_weight", 1.0f);
+        l->specular_roughness = in_float(n, "specular_roughness", 0.3f);
+        l->specular_ior = in_float(n, "specular_ior", 1.5f);
+        in_vec3(n, "specular_ior_sellmeier_b", l->specular_b);
+        in_vec3(n, "specular_ior_sellmeier_c", l->specular_c);
+        l->transmission_weight = in_float(n, "transmission_weight", 0.0f);
+        l->transmission_depth = in_float(n, "transmission_depth", 0.0f);
+        l->subsurface_weight = in_float(n, "subsurface_weight", 0.0f);
+        l->coat_weight = in_float(n, "coat_weight", 0.0f);
+        l->coat_roughness = in_float(n, "coat_roughness", 0.0f);
+        l->coat_ior = in_float(n, "coat_ior", 1.6f);
+        in_vec3(n, "coat_ior_sellmeier_b", l->coat_b);
+        in_vec3(n, "coat_ior_sellmeier_c", l->coat_c);
+        l->thin_walled = in_float(n, "geometry_thin_walled", 0.0f) != 0.0f;
+        l->compensate = bsdf_energy_mode() >= 1;
+        s->medium_thin = l->thin_walled;
+        if (in_float(n, "fluorescence_yield", 0.0f) > 0.0f)
+            fprintf(stderr, "spectral: %s: fluorescence is not rendered by --spectral yet (ignored)\n", n->name);
+        for (int k = 0; k < 4; ++k) {
+            SpVar v;
+            SpvReport rep;
+            const char *nm;
+            in_spectrum(doc, n, colours[k].name, colours[k].def, 1, budget, &v, &rep, &nm);
+            spec_surface_set(s, colours[k].slot, &v);
+            if (sc->stats)
+                fprintf(stderr, "spectral: %-24s %-18s %s", n->name, colours[k].name, v.kind == SPV_S8 ? "cosine-8" : "curve");
+            if (sc->stats) {
+                if (v.kind == SPV_CURVE) fprintf(stderr, ", %d knots", v.curve.n);
+                if (rep.max_abs > 0.0f || rep.max_de > 0.0f) fprintf(stderr, ", abs %.4f dE %.3f", rep.max_abs, rep.max_de);
+                fprintf(stderr, "\n");
+            }
+        }
+        lbs_prepare(l);
+        sn->emis_lum = in_float(n, "emission_luminance", 0.0f);
+        if (sn->emis_lum > 0.0f) {
+            SpVar e;
+            SpvReport rep;
+            const char *nm;
+            in_spectrum(doc, n, "emission_color", 1.0f, 0, budget, &e, &rep, &nm);
+            double y = 0.0;
+            for (int i = 0; i < 400; ++i) {
+                float w = SP_LAMBDA_MIN + (float)i + 0.5f, c[3];
+                sn->emis_tab[i] = spv_eval(&e, w, 0.0f, 1e30f);
+                sp_cmf(w, c);
+                y += (double)c[1] * sn->emis_tab[i];
+            }
+            float k = y > 0.0 ? (float)(SP_YBAR_INTEGRAL / y) : 0.0f;
+            for (int i = 0; i < 400; ++i) sn->emis_tab[i] *= k;
+        }
+        sn->is_spec = 1;
+    }
+}
+
 typedef struct {
     const Scene *s; const MtlxDoc *doc; const MaterialBinding *bind;
     TextureCache *tex; const Env *env; const Camera *cam;
@@ -123,20 +246,32 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         ctx.P = hi.P;
         ctx.Ns = hi.Ns; ctx.Ng = hi.Ng; ctx.dpdu = hi.dpdu; ctx.dpdv = v3_cross(hi.Ns, hi.dpdu);
         OpenPBRParams params;
-        if (mtlx_eval_surface(&ctx, hi.surface_node, &params) != 0 && hi.surface_node >= 0) break;
+        SpecSurface rgb_surf;
+        const SpecNode *sn = (hi.surface_node >= 0 && sh->nodes[hi.surface_node].is_spec) ? &sh->nodes[hi.surface_node] : NULL;
+        const SpecSurface *sp_ptr;
+        if (sn) { /* lightbsdf_spectral_surface: spectra authored in the document */
+            memset(&params, 0, sizeof params);
+            params.normal = hi.Ns;
+            params.transmission_depth = sn->surf.lp.transmission_depth;
+            sp_ptr = &sn->surf;
+        } else {
+            if (mtlx_eval_surface(&ctx, hi.surface_node, &params) != 0 && hi.surface_node >= 0) break;
+            spec_surface_from_rgb(&rgb_surf, &params);
+            if (cfg->spectral.surface_hook)
+                cfg->spectral.surface_hook(cfg->spectral.hook_user, hi.surface_node, &params, &rgb_surf);
+            sp_ptr = &rgb_surf;
+        }
+        const SpecSurface *sf = sp_ptr;
 
-        SpecSurface surf;
-        spec_surface_from_rgb(&surf, &params);
-        if (cfg->spectral.surface_hook)
-            cfg->spectral.surface_hook(cfg->spectral.hook_user, hi.surface_node, &params, &surf);
-
-        if (!collapsed && lbs_dispersive(&surf.lp)) { /* hero lane only, x3 */
+        if (!collapsed && lbs_dispersive(&sf->lp)) { /* hero lane only, x3 */
             collapsed = 1;
             thr[0] *= 3.0f; thr[1] = thr[2] = 0.0f;
-            radiance[1] = radiance[2] = 0.0f; radiance[0] *= 1.0f; /* earlier radiance stays per lane */
+            radiance[1] = radiance[2] = 0.0f;
         }
 
-        if (params.emission > 0.0f) {
+        if (sn && sn->emis_lum > 0.0f) {
+            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * sn->emis_lum * tab_at(sn->emis_tab, nm[i]);
+        } else if (params.emission > 0.0f) {
             float E[3];
             lift(sh->d65_tab, v3_scale(params.emission_color, params.emission), nm, E);
             for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * E[i];
@@ -149,7 +284,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             v3 Lrgb = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_l, &pdf_l);
             if (pdf_l > 0.0f && luminance(Lrgb) > 0.0f) {
                 float f[3];
-                float pdf_b = spec_eval(&surf, Nsh, wo, wi_l, nm, f);
+                float pdf_b = spec_eval(sf, Nsh, wo, wi_l, nm, f);
                 float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_l));
                 if (pdf_b > 0.0f && (f[0] + f[1] + f[2]) > 0.0f) {
                     lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
@@ -165,7 +300,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         if (cfg->sun.enabled) {
             v3 wi_s = cfg->sun.dir;
             float f[3];
-            spec_eval(&surf, Nsh, wo, wi_s, nm, f);
+            spec_eval(sf, Nsh, wo, wi_s, nm, f);
             float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_s));
             if ((f[0] + f[1] + f[2]) > 0.0f && ndl > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
@@ -179,7 +314,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
 
         /* ---- BSDF sampling ---- */
         SpecSample bs;
-        if (!spec_sample(&surf, Nsh, wo, rng, nm, &bs) || !(bs.pdf > 0.0f)) break;
+        if (!spec_sample(sf, Nsh, wo, rng, nm, &bs) || !(bs.pdf > 0.0f)) break;
         for (int i = 0; i < 3; ++i) thr[i] *= bs.weight[i];
         specular_bounce = bs.delta;
         prev_pdf = bs.pdf;
@@ -196,15 +331,15 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 in_medium = 1;
                 float depth_t = params.transmission_depth;
                 for (int i = 0; i < 3; ++i) {
-                    float T = collapsed || lbs_dispersive(&surf.lp) ? spec_colour(&surf, SPEC_TRANSMISSION, nm[0])
-                                                                    : spec_colour(&surf, SPEC_TRANSMISSION, nm[i]);
+                    float T = collapsed || lbs_dispersive(&sf->lp) ? spec_colour(sf, SPEC_TRANSMISSION, nm[0])
+                                                                    : spec_colour(sf, SPEC_TRANSMISSION, nm[i]);
                     med_sigma[i] = depth_t > 0.0f ? -logf(clampf(T, 1e-3f, 1.0f)) / depth_t : 0.0f;
                     /* reduced extinction: scattering (grey, from the RGB parameter) redistributes light */
                     float ss = (params.transmission_scatter.x + params.transmission_scatter.y +
                                 params.transmission_scatter.z) * (1.0f / 3.0f) / (depth_t > 0.0f ? depth_t : 1.0f);
                     med_sigma[i] = fmaxf(med_sigma[i] - fminf(ss, med_sigma[i]), 0.0f);
                 }
-                if (surf.medium_thin) in_medium = 0;
+                if (sf->medium_thin) in_medium = 0;
             } else in_medium = 0;
         }
         ray = pt_make_ray(hi.P, bs.wi, hi.Ng, 1e30f);
@@ -262,6 +397,7 @@ void render_spectral(const Scene *scene, const MtlxDoc *doc, const MaterialBindi
     build_table(sh->env_tab, id, cfg->spectral.kelvin);
     build_table(sh->d65_tab, SC_D65, 0.0f);
     wl_build(&sh->wl, sh->env_tab, cfg->spectral.mode >= 2);
+    build_spec_nodes(sh, doc, &cfg->spectral);
     Job j;
     memset(&j, 0, sizeof j);
     j.s = scene; j.doc = doc; j.bind = bind; j.tex = tex; j.env = env; j.cam = cam;
@@ -277,5 +413,6 @@ void render_spectral(const Scene *scene, const MtlxDoc *doc, const MaterialBindi
     free(threads);
     fprintf(stderr, "\n");
     cfg->spectral.collapsed_paths = atomic_load(&j.collapsed);
+    free(sh->nodes);
     free(sh);
 }

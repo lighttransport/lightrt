@@ -17,7 +17,7 @@ file(GLOB TINYEXR_SRC ${TINYEXR}/src/*.c)
 
 # First-party sources (full warnings).
 set(APP_SRC
-    main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c bsdf.c env.c framebuffer.c color.c
+    main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c bsdf.c env.c framebuffer.c color.c
     gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c
     material_bind.c texture.c)
 # Third-party sources (compiled quietly).
@@ -138,7 +138,7 @@ target_link_libraries(spectral_checker PRIVATE m)
 # Spectral path tracer end to end (links the renderer minus main.c).
 set(APP_LIB_SRC ${APP_SRC} ${APP_VK_SRC})
 list(REMOVE_ITEM APP_LIB_SRC main.c)
-add_executable(spectral_render_test tests/spectral_render_test.c spectrum_fit.c ${APP_LIB_SRC} ${TP_SRC} ${VERIFIED_SRC})
+add_executable(spectral_render_test tests/spectral_render_test.c ${APP_LIB_SRC} ${TP_SRC} ${VERIFIED_SRC})
 target_include_directories(spectral_render_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${TINYEXR}/include ${TINYEXR}/src)
 target_compile_definitions(spectral_render_test PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS)
 target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse4.1> $<$<BOOL:${HAS_AVX2}>:-mavx2> $<$<BOOL:${HAS_AVX2}>:-mfma>)
@@ -146,7 +146,7 @@ target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
 add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR})
 
 # Adaptive spectra: knot curves vs the cosine series on peaky and measured spectra.
-add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c ${TINYEXR_SRC})
+add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c spectrum_parse.c ${TINYEXR_SRC})
 target_include_directories(spectrum_var_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TINYEXR}/include ${TINYEXR}/src)
 target_compile_definitions(spectrum_var_test PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
 target_compile_options(spectrum_var_test PRIVATE -ffp-contract=off)

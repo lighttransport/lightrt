@@ -133,6 +133,8 @@ static void usage(const char *prog) {
         "  --spectral             spectral path tracer: hero wavelength sets, spectral LightBSDF\n"
         "                         for every material (EXT-004); output stays linear sRGB\n"
         "  --wavelength-sampling M  importance (default, light spectrum x CMF) | uniform\n"
+        "  --spectral-budget <dE> CIEDE2000 budget of fitted spectra (default 0.5; abs error 0.02)\n"
+        "  --spectral-stats       print the form (cosine-8 / knot curve) of every spectral input\n"
         "  --light-spectrum S     spectrum of env and sun: D65 (default), D50, A, E, F1, F2, F7, F11,\n"
         "                         blackbody:<kelvin>\n"
         "  --exposure <f>         PNG tonemap exposure (default 1)\n"
@@ -173,6 +175,8 @@ int main(int argc, char **argv) {
     int gpu_validate = 0;
     int spectral_on = 0, wl_importance = 1;
     const char *light_spectrum = "D65";
+    float spectral_budget = 0.0f;
+    int spectral_stats = 0;
     int ms_dielectric_on = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -234,6 +238,8 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "--wavelength-sampling: importance or uniform\n"); return 1; }
         }
         else if (!strcmp(a, "--light-spectrum")) light_spectrum = NEXT;
+        else if (!strcmp(a, "--spectral-budget")) spectral_budget = (float)atof(NEXT);
+        else if (!strcmp(a, "--spectral-stats")) spectral_stats = 1;
         else if (!strcmp(a, "--exposure")) exposure = (float)atof(NEXT);
         else if (!strcmp(a, "--sss-walk")) sss_walk = 1;
         else if (!strcmp(a, "--hq")) hq = 1;
@@ -332,6 +338,8 @@ int main(int argc, char **argv) {
 
     if (spectral_on) {
         cfg.spectral.mode = wl_importance ? 2 : 1;
+        cfg.spectral.budget_de = spectral_budget;
+        cfg.spectral.stats = spectral_stats;
         if (spectral_parse_light(light_spectrum, &cfg.spectral.light, &cfg.spectral.kelvin)) {
             fprintf(stderr, "--light-spectrum: unknown spectrum '%s'\n", light_spectrum);
             return 1;
