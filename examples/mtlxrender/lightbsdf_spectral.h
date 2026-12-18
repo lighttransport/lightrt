@@ -1,0 +1,164 @@
+/*
+ * LightBSDF spectral (EXT-004): the lobes and layering of lightbsdf.h evaluated per wavelength.
+ * Design: doc/design/lightbsdf-spectral.md in the conformance repository.
+ *
+ * lightbsdf.h treats its three colour channels independently: every channel value depends
+ * only on its own colour, and only the lobe-selection probabilities average the channels. So a
+ * hero set of three wavelengths is evaluated by loading one wavelength per channel, and the
+ * RGB code is reused unchanged. A dispersive index (Sellmeier) changes F0, Fresnel and the
+ * refraction direction, which are shared by the channels; then the call carries one
+ * wavelength (nm[0]) in all three channels.
+ *
+ * Fluorescence acts on the diffuse and subsurface cosine lobes only:
+ *   out(l) = rho(l) (1 - a(l)) L(l) + yield E(l) integral a rho L
+ * lbs_eval and lbs_sample return the first term; lbs_fluor_kernel and lbs_fluor_pick give the
+ * second, which changes wavelength.
+ */
+#ifndef MTLXRENDER_LIGHTBSDF_SPECTRAL_H_
+#define MTLXRENDER_LIGHTBSDF_SPECTRAL_H_
+
+#include "lightbsdf.h"
+#include "spectral.h"
+
+typedef struct {
+    float base_weight, base_color[8], base_metalness;
+    float specular_weight, specular_roughness, specular_ior;
+    float specular_b[3], specular_c[3]; /* Sellmeier; all B zero = use specular_ior */
+    float transmission_weight, transmission_color[8], transmission_depth;
+    float subsurface_weight, subsurface_color[8];
+    float coat_weight, coat_color[8], coat_roughness, coat_ior;
+    float coat_b[3], coat_c[3];
+    int thin_walled;
+    int compensate;
+    float fluor_yield;                  /* 0 = off */
+    float fluor_excitation[8];          /* absorbed fraction a(l), decoded to [0,1] */
+    float fluor_emission[8];            /* shape E(l), decoded to >= 0 */
+    float fluor_norm;                   /* 1 / sum of E over the 400 one-nm cells; lbs_prepare */
+} LbsParams;
+
+/* Call after filling the parameters and before any other lbs_ function. */
+SP_FN void lbs_prepare(LbsParams *p) {
+    float sum = 0.0f;
+    for (int i = 0; i < 400; ++i) sum += sp_s8_eval(p->fluor_emission, SP_LAMBDA_MIN + (float)i + 0.5f, 0.0f, 1e30f);
+    p->fluor_norm = sum > 0.0f ? 1.0f / sum : 0.0f;
+}
+
+SP_FN int lbs_dispersive(const LbsParams *p) {
+    return sp_sellmeier_on(p->specular_b) || sp_sellmeier_on(p->coat_b);
+}
+/* Wavelengths carried by one call: 3 for a non-dispersive material, else 1 (nm[0]). */
+SP_FN int lbs_lanes(const LbsParams *p) { return lbs_dispersive(p) ? 1 : SP_NWL; }
+
+SP_FN float lbs_index(float scalar, const float b[3], const float c[3], float nm) {
+    return sp_sellmeier_on(b) ? sp_sellmeier(b, c, nm) : scalar;
+}
+
+/* The RGB parameter block for the wavelengths nm[]: channel i holds nm[i], or nm[0] when
+ * dispersive. */
+SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams *q) {
+    int disp = lbs_dispersive(p);
+    q->base_weight = p->base_weight; q->base_metalness = p->base_metalness;
+    q->specular_weight = p->specular_weight; q->specular_roughness = p->specular_roughness;
+    q->specular_ior = lbs_index(p->specular_ior, p->specular_b, p->specular_c, nm[0]);
+    q->transmission_weight = p->transmission_weight; q->transmission_depth = p->transmission_depth;
+    q->subsurface_weight = p->subsurface_weight;
+    q->coat_weight = p->coat_weight; q->coat_roughness = p->coat_roughness;
+    q->coat_ior = lbs_index(p->coat_ior, p->coat_b, p->coat_c, nm[0]);
+    q->thin_walled = p->thin_walled; q->compensate = p->compensate;
+    for (int i = 0; i < 3; ++i) {
+        float l = disp ? nm[0] : nm[i];
+        if (!(l >= SP_LAMBDA_MIN && l <= SP_LAMBDA_MAX)) { /* outside the interval: no light */
+            q->base_color[i] = q->transmission_color[i] = q->subsurface_color[i] = q->coat_color[i] = 0.0f;
+            continue;
+        }
+        float T[8]; /* one cosine and one recurrence for the four colours */
+        sp_s8_basis(sp_s8_x(l), T);
+        q->base_color[i] = sp_s8_dot(p->base_color, T, 0.0f, 1.0f);
+        q->transmission_color[i] = sp_s8_dot(p->transmission_color, T, 0.0f, 1.0f);
+        q->subsurface_color[i] = sp_s8_dot(p->subsurface_color, T, 0.0f, 1.0f);
+        q->coat_color[i] = sp_s8_dot(p->coat_color, T, 0.0f, 1.0f);
+    }
+}
+
+SP_FN float lbs_absorb(const LbsParams *p, float nm) {
+    return p->fluor_yield > 0.0f ? sp_s8_eval(p->fluor_excitation, nm, 0.0f, 1.0f) : 0.0f;
+}
+/* Diffuse and subsurface cosine lobe, value * cos, channel i; wi in the view's side frame. */
+SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
+    return wi.z > 0.0f ? s->w.coat_through[i] * s->w.diffuse[i] * (wi.z / LB_PI) : 0.0f;
+}
+
+/* value * |cos| per wavelength into out[3] (first term of the fluorescence formula) and the
+ * sampling density. wo, wi in the outward-normal frame. */
+SP_FN float lbs_eval(const LbsParams *p, LbV wo, LbV wi, const float nm[SP_NWL], float out[3]) {
+    LbParams q;
+    LbState s;
+    lbs_lane_params(p, nm, &q);
+    if (!lb_prepare(&q, wo, &s)) { out[0] = out[1] = out[2] = 0.0f; return 0.0f; }
+    if (s.inside) wi.z = -wi.z;
+    float pdf = lb_eval_local(&s, wi, out, 0);
+    if (p->fluor_yield > 0.0f)
+        for (int i = 0; i < 3; ++i)
+            out[i] -= lbs_absorb(p, nm[lbs_dispersive(p) ? 0 : i]) * lbs_diffuse_cos(&s, wi, i);
+    return pdf;
+}
+
+/* As lb_sample; weight[i] belongs to nm[i] (all equal to nm[0]'s when dispersive). The
+ * returned direction and density do not depend on fluorescence. */
+SP_FN int lbs_sample(const LbsParams *p, LbV wo, float r0, float r1, float r2, float r3,
+                     uint32_t seed, const float nm[SP_NWL], LbSample *out) {
+    LbParams q;
+    lbs_lane_params(p, nm, &q);
+    if (!lb_sample(&q, wo, r0, r1, r2, r3, seed, out)) return 0;
+    if (p->fluor_yield > 0.0f && !out->delta && !out->transmitted && out->pdf > 0.0f) {
+        LbState s;
+        lb_prepare(&q, wo, &s);
+        LbV wl = out->wi;
+        if (s.inside) wl.z = -wl.z;
+        for (int i = 0; i < 3; ++i)
+            out->weight[i] -= lbs_absorb(p, nm[lbs_dispersive(p) ? 0 : i]) *
+                              lbs_diffuse_cos(&s, wl, i) / out->pdf;
+    }
+    return 1;
+}
+
+/* ---- wavelength-changing term ------------------------------------------- */
+
+/* Emission density on the 1 nm cell containing nm; integrates to 1 over 380-780. */
+SP_FN float lbs_fluor_emission(const LbsParams *p, float nm) {
+    if (!(nm >= SP_LAMBDA_MIN && nm < SP_LAMBDA_MAX)) return 0.0f;
+    float c = SP_LAMBDA_MIN + floorf(nm - SP_LAMBDA_MIN) + 0.5f;
+    return sp_s8_eval(p->fluor_emission, c, 0.0f, 1e30f) * p->fluor_norm;
+}
+
+/* Kernel K(l_out, l_in) per unit incident radiance at l_in: yield E(l_out) a(l_in) times the
+ * diffuse lobe value * cos at l_in. Integrates over l_out to yield * a(l_in) * diffuse. */
+SP_FN float lbs_fluor_kernel(const LbsParams *p, LbV wo, LbV wi, float nm_in, float nm_out) {
+    if (!(p->fluor_yield > 0.0f)) return 0.0f;
+    const float n3[SP_NWL] = {nm_in, nm_in, nm_in};
+    LbParams q;
+    LbState s;
+    lbs_lane_params(p, n3, &q);
+    if (!lb_prepare(&q, wo, &s)) return 0.0f;
+    if (s.inside) wi.z = -wi.z;
+    return p->fluor_yield * lbs_fluor_emission(p, nm_out) * lbs_absorb(p, nm_in) *
+           lbs_diffuse_cos(&s, wi, 0);
+}
+
+/* Emission wavelength with density E: inverse CDF over the 1 nm cells, uniform inside a cell.
+ * Returns the density (0 if there is no emission). */
+SP_FN float lbs_fluor_pick(const LbsParams *p, float u, float *nm_out) {
+    float acc = 0.0f;
+    for (int j = 0; j < 400; ++j) {
+        float e = lbs_fluor_emission(p, SP_LAMBDA_MIN + (float)j + 0.5f);
+        if (u < acc + e || j == 399) {
+            if (!(e > 0.0f)) return 0.0f;
+            *nm_out = SP_LAMBDA_MIN + (float)j + fminf(0.999999f, (u - acc) / e);
+            return e;
+        }
+        acc += e;
+    }
+    return 0.0f;
+}
+
+#endif /* MTLXRENDER_LIGHTBSDF_SPECTRAL_H_ */
