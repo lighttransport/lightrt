@@ -41,24 +41,36 @@ SP_FN float lbs_skin_blood(float nm, float sat) {
     return sat * o2 + (1.0f - sat) * hb;
 }
 
-/* albedo in [0, 1] at wavelength nm; the parameters are clamped to their ranges */
-SP_FN float lbs_skin_albedo(const LbsSkin *s, float nm) {
+/* epidermal optical depth tau and dermal diffusion variable v at wavelength nm; parameters clamped */
+SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
     float fm = fmaxf(0.002f, fminf(0.40f, s->melanin)), eu = lbs_skin_c01(s->eumelanin);
     float de = fmaxf(10.0f, fminf(150.0f, s->epidermis)) * 1e-4f; /* cm */
     float fb = fmaxf(0.002f, fminf(0.08f, s->blood)), sat = fmaxf(0.5f, fminf(1.0f, s->oxygen));
+    const float *c = LBS_SKIN_COEF;
     float base = 7.84e8f * powf(nm, -3.255f);
     float eum = 6.6e11f * powf(nm, -3.33f);
     float pheo = (1.0f / 3.0f) * 6.6e11f * powf(500.0f, -3.33f) * powf(nm / 500.0f, -2.5f);
     float mua_e = fm * (eu * eum + (1.0f - eu) * pheo) + (1.0f - fm) * base;
-    const float *c = LBS_SKIN_COEF;
     float mua_d = fb * lbs_skin_blood(nm, sat) + (1.0f - fb) * c[5] * base;
     float musp_d = c[6] * powf(nm / 500.0f, -1.3f);
-    float tau = c[0] * de * mua_e;
+    *tau = c[0] * de * mua_e;
+    *v = sqrtf(mua_d / (mua_d + musp_d));
+}
+
+/* the rational closed form in (tau, v): Lean MtlxSpec.LightBsdfSkin.albedo with fittedCoef */
+SP_FN float lbs_skin_albedo_tv(float tau, float v) {
+    const float *c = LBS_SKIN_COEF;
     float te = 1.0f / (1.0f + tau + 0.5f * tau * tau + tau * tau * tau * (1.0f / 6.0f));
-    float v = sqrtf(mua_d / (mua_d + musp_d));
     float rd = c[1] * (1.0f - v) / (1.0f + c[2] * v + c[3] * v * v);
     float t2 = te * te, w = (1.0f - v) * (1.0f - v);
     return lbs_skin_c01(t2 * rd + c[4] * (1.0f - t2) * w);
+}
+
+/* albedo in [0, 1] at wavelength nm */
+SP_FN float lbs_skin_albedo(const LbsSkin *s, float nm) {
+    float tau, v;
+    lbs_skin_tv(s, nm, &tau, &v);
+    return lbs_skin_albedo_tv(tau, v);
 }
 
 #endif
