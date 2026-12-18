@@ -135,6 +135,13 @@ target_include_directories(spectral_checker PRIVATE ${TINYEXR}/include ${TINYEXR
 target_compile_definitions(spectral_checker PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
 target_compile_options(spectral_checker PRIVATE -ffp-contract=off)
 target_link_libraries(spectral_checker PRIVATE m)
+# Adaptive spectra: knot curves vs the cosine series on peaky and measured spectra.
+add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c ${TINYEXR_SRC})
+target_include_directories(spectrum_var_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectrum_var_test PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
+target_compile_options(spectrum_var_test PRIVATE -ffp-contract=off)
+target_link_libraries(spectrum_var_test PRIVATE m)
+add_test(NAME spectrum_var_test COMMAND spectrum_var_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 add_test(NAME spectral_checker COMMAND spectral_checker ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 # The texture LightUSD's Tydra builds from a stage that references 1.DS.exr (tests/data/
 # patch1_1DS.spdtex, written by lusd-spectral-export) must equal this tool's own fit and render
