@@ -65,18 +65,23 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
     q->coat_weight = p->coat_weight; q->coat_roughness = p->coat_roughness;
     q->coat_ior = lbs_index(p->coat_ior, p->coat_b, p->coat_c, nm[0]);
     q->thin_walled = p->thin_walled; q->compensate = p->compensate;
+    float x[3], T[3][8], v[4];
+    int inband[3];
     for (int i = 0; i < 3; ++i) {
         float l = disp ? nm[0] : nm[i];
-        if (!(l >= SP_LAMBDA_MIN && l <= SP_LAMBDA_MAX)) { /* outside the interval: no light */
+        inband[i] = l >= SP_LAMBDA_MIN && l <= SP_LAMBDA_MAX;
+        x[i] = inband[i] ? sp_s8_x(l) : 1.0f;
+    }
+    sp_s8_basis3(x, T); /* one cosine and one recurrence per lane, shared by the four colours */
+    for (int i = 0; i < 3; ++i) {
+        if (!inband[i]) { /* outside the interval: no light */
             q->base_color[i] = q->transmission_color[i] = q->subsurface_color[i] = q->coat_color[i] = 0.0f;
             continue;
         }
-        float T[8]; /* one cosine and one recurrence for the four colours */
-        sp_s8_basis(sp_s8_x(l), T);
-        q->base_color[i] = sp_s8_dot(p->base_color, T, 0.0f, 1.0f);
-        q->transmission_color[i] = sp_s8_dot(p->transmission_color, T, 0.0f, 1.0f);
-        q->subsurface_color[i] = sp_s8_dot(p->subsurface_color, T, 0.0f, 1.0f);
-        q->coat_color[i] = sp_s8_dot(p->coat_color, T, 0.0f, 1.0f);
+        sp_s8_dot4(p->base_color, p->transmission_color, p->subsurface_color, p->coat_color,
+                   T[i], 0.0f, 1.0f, v);
+        q->base_color[i] = v[0]; q->transmission_color[i] = v[1];
+        q->subsurface_color[i] = v[2]; q->coat_color[i] = v[3];
     }
 }
 

@@ -12,6 +12,7 @@
 
 #include <math.h>
 
+/* Device builds define SP_FN (and LB_FN for lightbsdf.h) as static inline __host__ __device__. */
 #ifndef SP_FN
 #define SP_FN static inline
 #endif
@@ -20,7 +21,11 @@
 #define SP_LAMBDA_MAX 780.0f
 #define SP_NWL 3 /* wavelengths per hero set = colour channels of lightbsdf.h */
 
+/* Tables (host only): SP_NO_TABLES drops them and the functions that read them, for device
+ * code that needs only the BSDF path (sp_s8_*, sp_sellmeier, sp_hero). */
+#ifndef SP_NO_TABLES
 #include "spectral_tables.inc"
+#endif
 
 /* ---- spectrum8 ----------------------------------------------------------- */
 
@@ -39,6 +44,44 @@ SP_FN float sp_s8_dot(const float c[8], const float T[8], float lo, float hi) {
     for (int k = 2; k < 8; ++k) s += c[k] * T[k];
     return fmaxf(lo, fminf(hi, s));
 }
+/* Basis of the three lanes of a hero set at once: the three recurrences are independent, so
+ * the k-outer order lets them overlap. T[i] belongs to x[i]. */
+SP_FN void sp_s8_basis3(const float x[3], float T[3][8]) {
+    for (int i = 0; i < 3; ++i) { T[i][0] = 1.0f; T[i][1] = x[i]; }
+    for (int k = 2; k < 8; ++k)
+        for (int i = 0; i < 3; ++i) T[i][k] = 2.0f * x[i] * T[i][k - 1] - T[i][k - 2];
+}
+
+/* Four spectra at one wavelength: out[j] = clamp(sum_k c[j][k] T[k], lo, hi). SSE2 where
+ * available (the coefficients are two float4 each); the sum order differs from sp_s8_dot, so
+ * results agree to rounding. */
+#if defined(__SSE2__) && !defined(__CUDACC__) && !defined(__HIPCC__)
+#include <emmintrin.h>
+SP_FN void sp_s8_dot4(const float *c0, const float *c1, const float *c2, const float *c3,
+                      const float T[8], float lo, float hi, float out[4]) {
+    __m128 tl = _mm_loadu_ps(T), th = _mm_loadu_ps(T + 4);
+    __m128 a = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(c0), tl), _mm_mul_ps(_mm_loadu_ps(c0 + 4), th));
+    __m128 b = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(c1), tl), _mm_mul_ps(_mm_loadu_ps(c1 + 4), th));
+    __m128 c = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(c2), tl), _mm_mul_ps(_mm_loadu_ps(c2 + 4), th));
+    __m128 d = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(c3), tl), _mm_mul_ps(_mm_loadu_ps(c3 + 4), th));
+    _MM_TRANSPOSE4_PS(a, b, c, d); /* rows now hold the four partial sums of one spectrum each */
+    __m128 s = _mm_add_ps(_mm_add_ps(a, b), _mm_add_ps(c, d));
+    s = _mm_min_ps(_mm_max_ps(s, _mm_set1_ps(lo)), _mm_set1_ps(hi));
+    _mm_storeu_ps(out, s);
+}
+#else
+SP_FN void sp_s8_dot4(const float *c0, const float *c1, const float *c2, const float *c3,
+                      const float T[8], float lo, float hi, float out[4]) {
+    const float *c[4] = {c0, c1, c2, c3};
+    for (int j = 0; j < 4; ++j) {
+        float s[4] = {0, 0, 0, 0};
+        for (int k = 0; k < 8; ++k) s[k & 3] += c[j][k] * T[k];
+        float v = (s[0] + s[1]) + (s[2] + s[3]);
+        out[j] = fmaxf(lo, fminf(hi, v));
+    }
+}
+#endif
+
 /* sum c_k cos(k pi t) by the Chebyshev recurrence from x = sp_s8_x(nm), clamped to [lo, hi].
  * The caller has checked that nm is in range. */
 SP_FN float sp_s8_eval_x(const float c[8], float x, float lo, float hi) {
@@ -57,6 +100,7 @@ SP_FN float sp_s8_eval(const float c[8], float nm, float lo, float hi) {
 }
 SP_FN float sp_refl(const float c[8], float nm) { return sp_s8_eval(c, nm, 0.0f, 1.0f); }
 
+#ifndef SP_NO_TABLES
 /* Linear Rec.709 colour -> coefficients (least rough spectrum with that colour under D65;
  * white -> flat 1). Exact when the decoded series stays within [0, 1]. */
 SP_FN void sp_s8_from_rgb(const float rgb[3], float c[8]) {
@@ -71,6 +115,7 @@ SP_FN void sp_s8_to_rgb(const float c[8], float rgb[3]) {
         rgb[i] = s;
     }
 }
+#endif
 SP_FN void sp_s8_mix(const float a[8], const float b[8], float t, float out[8]) {
     for (int k = 0; k < 8; ++k) out[k] = a[k] + t * (b[k] - a[k]);
 }
@@ -104,6 +149,7 @@ SP_FN void sp_hero(float u, float nm[SP_NWL]) {
         nm[i] = SP_LAMBDA_MIN + 400.0f * f;
     }
 }
+#ifndef SP_NO_TABLES
 SP_FN void sp_cmf(float nm, float xyz[3]) {
     float u = (nm - SP_LAMBDA_MIN) * 0.2f;
     if (!(u >= 0.0f && u <= 80.0f)) { xyz[0] = xyz[1] = xyz[2] = 0.0f; return; }
@@ -127,6 +173,7 @@ SP_FN void sp_xyz_add(float nm, float L, float xyz[3]) {
     float k = L * 400.0f / SP_YBAR_INTEGRAL;
     for (int i = 0; i < 3; ++i) xyz[i] += c[i] * k;
 }
+#endif
 SP_FN void sp_xyz_to_rgb(const float xyz[3], float rgb[3]) {
     rgb[0] =  3.2404542f * xyz[0] - 1.5371385f * xyz[1] - 0.4985314f * xyz[2];
     rgb[1] = -0.9692660f * xyz[0] + 1.8760108f * xyz[1] + 0.0415560f * xyz[2];

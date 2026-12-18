@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../vk/shaders/lightbsdf.glsl"
+#include "../vk/shaders/lightbsdf_spectral.glsl"
+// Row (96 floats): LbsParams (75 words, the layout of the C struct), wo.xyz, wi.xyz, nm.xyz, r.xyzw, seed.
+// Result (16 floats): eval value.xyz, pdf, ok, sample weight.xyz, sample pdf, wi.xyz, transmitted, delta.
+layout(local_size_x = 64) in;
+layout(binding=0, std430) readonly buffer In { float in_[]; };
+layout(binding=1, std430) writeonly buffer Out { float out_[]; };
+layout(push_constant) uniform Push { uint mode, count, samples, seed; } pc;
+float f(uint k) { return in_[k]; }
+vec4 v4(uint k) { return vec4(in_[k], in_[k+1u], in_[k+2u], in_[k+3u]); }
+vec3 v3(uint k) { return vec3(in_[k], in_[k+1u], in_[k+2u]); }
+bool b(uint k) { return floatBitsToInt(in_[k]) != 0; }
+void main() {
+  uint i = gl_GlobalInvocationID.x; if (i >= pc.count) return;
+  uint o = i * 96u;
+  LbsParams p;
+  p.base_weight = f(o); p.base_lo = v4(o+1u); p.base_hi = v4(o+5u); p.base_metalness = f(o+9u);
+  p.specular_weight = f(o+10u); p.specular_roughness = f(o+11u); p.specular_ior = f(o+12u);
+  p.specular_b = v3(o+13u); p.specular_c = v3(o+16u);
+  p.transmission_weight = f(o+19u); p.trans_lo = v4(o+20u); p.trans_hi = v4(o+24u); p.transmission_depth = f(o+28u);
+  p.subsurface_weight = f(o+29u); p.sss_lo = v4(o+30u); p.sss_hi = v4(o+34u);
+  p.coat_weight = f(o+38u); p.coat_lo = v4(o+39u); p.coat_hi = v4(o+43u); p.coat_roughness = f(o+47u); p.coat_ior = f(o+48u);
+  p.coat_b = v3(o+49u); p.coat_c = v3(o+52u);
+  p.thin_walled = b(o+55u); p.compensate = b(o+56u);
+  p.fluor_yield = f(o+57u); p.ex_lo = v4(o+58u); p.ex_hi = v4(o+62u); p.em_lo = v4(o+66u); p.em_hi = v4(o+70u); p.fluor_norm = f(o+74u);
+  vec3 wo = v3(o+75u), wi = v3(o+78u), nm = v3(o+81u);
+  vec4 r = v4(o+84u);
+  uint seed = floatBitsToUint(in_[o+88u]);
+  vec3 value; float pdf = lbs_eval(p, wo, wi, nm, value);
+  vec3 sw, swi; float spdf; bool tr, dl;
+  bool ok = lbs_sample(p, wo, r, seed, nm, swi, sw, spdf, tr, dl);
+  uint q = i * 16u;
+  out_[q] = value.x; out_[q+1u] = value.y; out_[q+2u] = value.z; out_[q+3u] = pdf; out_[q+4u] = ok ? 1.0 : 0.0;
+  out_[q+5u] = sw.x; out_[q+6u] = sw.y; out_[q+7u] = sw.z; out_[q+8u] = spdf;
+  out_[q+9u] = swi.x; out_[q+10u] = swi.y; out_[q+11u] = swi.z; out_[q+12u] = tr ? 1.0 : 0.0; out_[q+13u] = dl ? 1.0 : 0.0;
+}
