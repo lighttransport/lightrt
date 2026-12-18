@@ -130,6 +130,11 @@ static void usage(const char *prog) {
         "  --sun-az <deg>         sun azimuth (default 130)\n"
         "  --sun-el <deg>         sun elevation (default 45)\n"
         "  --sun-intensity <f>    sun radiance scale (default 3)\n"
+        "  --spectral             spectral path tracer: hero wavelength sets, spectral LightBSDF\n"
+        "                         for every material (EXT-004); output stays linear sRGB\n"
+        "  --wavelength-sampling M  importance (default, light spectrum x CMF) | uniform\n"
+        "  --light-spectrum S     spectrum of env and sun: D65 (default), D50, A, E, F1, F2, F7, F11,\n"
+        "                         blackbody:<kelvin>\n"
         "  --exposure <f>         PNG tonemap exposure (default 1)\n"
         "  --sss-walk             enable random-walk subsurface scattering\n"
         "  --hq                   high-quality SBVH build\n"
@@ -166,6 +171,8 @@ int main(int argc, char **argv) {
     v3 sun_color = {1.0f, 0.95f, 0.85f};
     const char *backend = "cpu"; /* cpu (tiled) | vk (GPU-traced wavefront) */
     int gpu_validate = 0;
+    int spectral_on = 0, wl_importance = 1;
+    const char *light_spectrum = "D65";
     int ms_dielectric_on = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -219,6 +226,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--sun-az")) sun_az = (float)atof(NEXT);
         else if (!strcmp(a, "--sun-el")) sun_el = (float)atof(NEXT);
         else if (!strcmp(a, "--sun-intensity")) sun_intensity = (float)atof(NEXT);
+        else if (!strcmp(a, "--spectral")) spectral_on = 1;
+        else if (!strcmp(a, "--wavelength-sampling")) {
+            const char *m = NEXT;
+            if (!strcmp(m, "importance")) wl_importance = 1;
+            else if (!strcmp(m, "uniform")) wl_importance = 0;
+            else { fprintf(stderr, "--wavelength-sampling: importance or uniform\n"); return 1; }
+        }
+        else if (!strcmp(a, "--light-spectrum")) light_spectrum = NEXT;
         else if (!strcmp(a, "--exposure")) exposure = (float)atof(NEXT);
         else if (!strcmp(a, "--sss-walk")) sss_walk = 1;
         else if (!strcmp(a, "--hq")) hq = 1;
@@ -315,6 +330,17 @@ int main(int argc, char **argv) {
         cfg.sun.radiance = v3_scale(sun_color, sun_intensity);
     }
 
+    if (spectral_on) {
+        cfg.spectral.mode = wl_importance ? 2 : 1;
+        if (spectral_parse_light(light_spectrum, &cfg.spectral.light, &cfg.spectral.kelvin)) {
+            fprintf(stderr, "--light-spectrum: unknown spectrum '%s'\n", light_spectrum);
+            return 1;
+        }
+        if (strcmp(backend, "cpu") || gpu_validate) {
+            fprintf(stderr, "--spectral runs on the tiled CPU backend only\n");
+            return 1;
+        }
+    }
     fprintf(stderr, "render %dx%d spp=%d bounces=%d threads=%d backend=%s\n",
             W, H, spp, bounces, cfg.nthreads, gpu_validate ? "gpu-validate" : backend);
 
@@ -372,6 +398,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "backend vk: built without Vulkan (use VK=1); using CPU\n");
         render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
 #endif
+    } else if (spectral_on) {
+        render_spectral(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+        if (cfg.spectral.collapsed_paths)
+            fprintf(stderr, "spectral: %ld paths collapsed to one wavelength (dispersion)\n",
+                    cfg.spectral.collapsed_paths);
     } else {
         render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
     }

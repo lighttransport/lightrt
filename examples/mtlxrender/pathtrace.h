@@ -9,6 +9,7 @@
 
 #include "gltf_load.h"
 #include "mtlx_doc.h"
+#include "mtlx_eval.h"
 #include "material_bind.h"
 #include "texture.h"
 #include "env.h"
@@ -21,6 +22,23 @@ typedef struct {
     v3    radiance; /* color * intensity */
 } SunLight;
 
+struct SpecSurface;
+
+/* Spectral rendering (render_spectral): hero wavelength sets, the surface evaluated by the
+ * spectral LightBSDF, lights given a spectrum. mode 0 = off (RGB path), 1 = uniform wavelength
+ * sampling, 2 = importance sampling by light spectrum x colour matching functions. */
+typedef struct {
+    int   mode;
+    int   light;        /* SC_* illuminant id of spectral_color.h used for env and sun (default D65) */
+    float kelvin;       /* blackbody temperature when light == SC_BB */
+    /* Optional: replace the RGB-lifted spectral surface of the shade point (adaptive curves,
+     * spectral textures). Called per hit with the evaluated RGB parameters. */
+    void (*surface_hook)(void *user, int surface_node, const OpenPBRParams *p, struct SpecSurface *out);
+    void *hook_user;
+    /* Counters (filled by render_spectral): paths whose lanes collapsed for dispersion. */
+    long  collapsed_paths;
+} SpectralConfig;
+
 typedef struct {
     int   width, height;
     int   spp;
@@ -30,6 +48,7 @@ typedef struct {
     int   pixel_filter_tent; /* use a tent reconstruction filter for camera rays */
     int   hide_env_bg;  /* primary-ray miss returns black, not the env (env still lights) */
     SunLight sun;       /* optional directional delta light */
+    SpectralConfig spectral;
     unsigned seed;
 } RenderConfig;
 
@@ -44,5 +63,15 @@ static inline float mtlx_pixel_offset(float u, int tent) {
 void render(const Scene *scene, const MtlxDoc *doc, const MaterialBinding *bind,
             TextureCache *tex, const Env *env, const Camera *cam,
             const RenderConfig *cfg, Framebuffer *fb);
+
+/* Light spectrum name -> SC_* id ("A", "D50", "D65", "E", "F1", "F2", "F7", "F11",
+ * "blackbody:<kelvin>"). Returns 0 on success. */
+int spectral_parse_light(const char *name, int *id, float *kelvin);
+
+/* Spectral path tracer: same scene, camera and framebuffer as render(); the surface is the
+ * spectral LightBSDF (lightbsdf_spectral.h) for every material. */
+void render_spectral(const Scene *scene, const MtlxDoc *doc, const MaterialBinding *bind,
+                     TextureCache *tex, const Env *env, const Camera *cam,
+                     RenderConfig *cfg, Framebuffer *fb);
 
 #endif /* MTLXRENDER_PATHTRACE_H_ */
