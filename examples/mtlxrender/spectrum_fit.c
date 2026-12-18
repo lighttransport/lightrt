@@ -140,6 +140,17 @@ static void fit_curve(const float target[400], int refl, SpvBudget budget, int m
         float worst = -1.0f;
         for (int i = 0; i < 400; ++i) {
             float w = SP_LAMBDA_MIN + (float)i + 0.5f, e = fabsf(fmaxf(0.0f, fminf(hi, spv_curve_eval(c, w))) - target[i]);
+            /* A held (or Hermite) segment can mismatch next to a knot that no insertion there fixes
+             * (a plateau after a held run: the largest residual then walks 1 nm at a time). Score a
+             * cell by the better of the current form and the straight line between its knots, so a
+             * knot goes where neither explains the data. */
+            {
+                int s = 0;
+                while (s + 2 < c->n && c->lam[s + 1] <= w) ++s;
+                float t = (w - c->lam[s]) / (c->lam[s + 1] - c->lam[s]);
+                float el = fabsf(fmaxf(0.0f, fminf(hi, c->val[s] + t * (c->val[s + 1] - c->val[s]))) - target[i]);
+                if (el < e) e = el;
+            }
             int near_knot = 0;
             for (int k = 0; k < c->n; ++k) if (fabsf(c->lam[k] - w) < 0.25f) near_knot = 1;
             if (!near_knot && e > worst) { worst = e; at = i; }
