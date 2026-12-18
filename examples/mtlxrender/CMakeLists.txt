@@ -129,6 +129,13 @@ add_executable(lightbsdf_response tests/lightbsdf_response.c)
 add_executable(lightbsdf_furnace tests/lightbsdf_furnace.c)
 add_executable(lightbsdf_kernel_test tests/lightbsdf_kernel_test.c)
 add_executable(lightbsdf_spectral_test tests/lightbsdf_spectral_test.c)
+# Spectral ColorChecker: coefficient texture -> lbs_eval -> XYZ under CIE illuminants.
+add_executable(spectral_checker spectral_checker.c ${TINYEXR_SRC})
+target_include_directories(spectral_checker PRIVATE ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectral_checker PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
+target_compile_options(spectral_checker PRIVATE -ffp-contract=off)
+target_link_libraries(spectral_checker PRIVATE m)
+add_test(NAME spectral_checker COMMAND spectral_checker ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
 foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_bind)
