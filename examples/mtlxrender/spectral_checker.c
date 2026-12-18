@@ -6,7 +6,7 @@
  * integrated from the full measured bands, and to an RGB per-channel render of the same patches.
  *
  * usage: spectral_checker <dir with 1.DS.exr .. 24.BK.exr> [out dir for PPMs]
- *        spectral_checker --spdtex <texture from lusd-spectral-export> <the patch EXR it came from>
+ *        spectral_checker --spdtex <texture from lusd-spectral-export> <the patch EXR it came from> [--light A|D50|D65|E|F1|F2|F7|F11|blackbody:<K>]
  * exit status: 0 on success, 1 when an accuracy bound fails, 2 on a missing input
  */
 #include <math.h>
@@ -33,9 +33,19 @@ enum { I_A, I_D50, I_D65, I_E, I_F1, I_F2, I_F7, I_F11, N_ILL };
 static const float k_ill[N_ILL][81] = {
 #include "spectral_illuminants.inc"
 };
-static const char *k_ill_name[N_ILL] = {"A", "D50", "D65", "E", "F1", "F2", "F7", "F11"};
+#define I_BB N_ILL /* blackbody at g_bb_kelvin (not in the table) */
+static const char *k_ill_name[N_ILL + 1] = {"A", "D50", "D65", "E", "F1", "F2", "F7", "F11", "blackbody"};
+static float g_bb_kelvin = 3200.0f;
+
+/* Planck spectral radiance shape, scaled to 100 at 560 nm like the CIE tables. */
+static double planck(double nm, double kelvin) {
+    const double c2 = 1.438776877e-2; /* second radiation constant, m K */
+    double l = nm * 1e-9;
+    return 1.0 / (pow(l, 5) * (exp(c2 / (l * kelvin)) - 1.0));
+}
 
 static float illum(int id, float nm) {
+    if (id == I_BB) return (float)(100.0 * planck(nm, g_bb_kelvin) / planck(560.0, g_bb_kelvin));
     float u = (nm - SP_LAMBDA_MIN) * 0.2f;
     if (!(u >= 0.0f && u <= 80.0f)) return 0.0f;
     int j = (int)u;
@@ -45,7 +55,7 @@ static float illum(int id, float nm) {
 /* Scale that makes the illuminant white Y = 1 (same convention as sp_d65 in the tests). */
 static float illum_scale(int id) {
     float y = 0.0f;
-    for (int j = 0; j <= 80; ++j) y += SP_CMF[j][1] * k_ill[id][j];
+    for (int j = 0; j <= 80; ++j) y += SP_CMF[j][1] * illum(id, SP_LAMBDA_MIN + 5.0f * (float)j);
     return SP_YBAR_INTEGRAL / (5.0f * y); /* the table sum is on a 5 nm grid */
 }
 
@@ -193,7 +203,7 @@ static float *read_spdtex(const char *path, int *w, int *h) {
 /* --spdtex mode: render the texture a LightUSD stage produced and check it against the EXR the
  * stage referenced (a single patch): the exported coefficients must equal this tool's own fit and
  * the render must match the colour integrated from the measured bands. */
-static int check_spdtex(const char *tex_path, const char *exr_path) {
+static int check_spdtex(const char *tex_path, const char *exr_path, const char *light) {
     int w = 0, h = 0;
     float *tex = read_spdtex(tex_path, &w, &h);
     if (!tex) { fprintf(stderr, "cannot read %s\n", tex_path); return 2; }
@@ -237,8 +247,15 @@ static int check_spdtex(const char *tex_path, const char *exr_path) {
             truth[i] = y;
         }
     }
-    const int ills[] = {I_D65, I_A, I_F11};
-    for (size_t li = 0; li < sizeof ills / sizeof *ills; ++li) {
+    int ills[3] = {I_D65, I_A, I_F11}, nills = 3;
+    if (light) { /* the light the stage authored: a preset name (A, D50, D65, E, F1, F2, F7, F11) or blackbody:<K> */
+        nills = 1;
+        ills[0] = -1;
+        if (strncmp(light, "blackbody:", 10) == 0) { ills[0] = I_BB; g_bb_kelvin = (float)atof(light + 10); }
+        for (int i = 0; i < N_ILL && ills[0] < 0; ++i) if (strcmp(light, k_ill_name[i]) == 0) ills[0] = i;
+        if (ills[0] < 0 || (ills[0] == I_BB && !(g_bb_kelvin > 0.0f))) { fprintf(stderr, "unknown light %s\n", light); return 2; }
+    }
+    for (int li = 0; li < nills; ++li) {
         int id = ills[li];
         float scale = illum_scale(id), white[3] = {0, 0, 0}, xt[3] = {0, 0, 0}, xs[3];
         for (int i = 0; i < 400; ++i) {
@@ -261,7 +278,8 @@ static int check_spdtex(const char *tex_path, const char *exr_path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && strcmp(argv[1], "--spdtex") == 0) return check_spdtex(argv[2], argv[3]);
+    if ((argc == 4 || argc == 6) && strcmp(argv[1], "--spdtex") == 0)
+        return check_spdtex(argv[2], argv[3], argc == 6 && strcmp(argv[4], "--light") == 0 ? argv[5] : NULL);
     if (argc < 2) { fprintf(stderr, "usage: %s <patch dir> [out dir]\n       %s --spdtex <file.spdtex> <patch.exr>\n", argv[0], argv[0]); return 2; }
     static float bands[NP][401], wl[NP][401];
     int nb = 0;

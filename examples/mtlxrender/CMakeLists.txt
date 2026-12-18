@@ -142,6 +142,11 @@ add_test(NAME spectral_checker COMMAND spectral_checker ${CMAKE_CURRENT_SOURCE_D
 add_test(NAME spectral_checker_tydra COMMAND spectral_checker --spdtex
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/patch1_1DS.spdtex
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr)
+# Same texture under the light that stage authored (lusd-spectral-export writes light.txt:
+# illuminantPreset = "blackbody", colorTemperature = 2700).
+add_test(NAME spectral_checker_tydra_light COMMAND spectral_checker --spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/patch1_1DS.spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr --light blackbody:2700)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
 foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_bind)
