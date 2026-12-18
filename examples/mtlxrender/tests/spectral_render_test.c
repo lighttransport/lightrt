@@ -407,6 +407,44 @@ int main(int argc, char **argv) {
             CHECK(sum[li] / 24 < 0.6, "%s mean dE00 %.3f", sc_ill_name[lights[li]], sum[li] / 24);
         }
     }
+
+    /* 10. fluorescence: under the flat illuminant E, flat excitation a and flat emission with
+     * yield y return (1 - a + y a) of the plain reflectance (the absorbed energy is re-emitted) */
+    {
+        static const char *const base = "<input name=\"base_color\" type=\"spectrum_curve\" value=\"0.8\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>";
+        char d0[2048], d1[2048], d2[2048], d3[2048];
+        snprintf(d0, sizeof d0, "%s", base);
+        snprintf(d1, sizeof d1, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"1\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum8\" value=\"0.5\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum8\" value=\"1\"/>", base);
+        snprintf(d2, sizeof d2, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"0.5\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum8\" value=\"0.5\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum8\" value=\"1\"/>", base);
+        /* blue-absorbing, red-emitting dye in D65: blue falls, red rises */
+        snprintf(d3, sizeof d3, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"0.9\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum_curve\" value=\"380:0.9:l 480:0.9:l 520:0:l 780:0\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum_curve\" value=\"380:0:l 600:0:l 620:1:l 660:1:l 700:0:l 780:0\"/>", base);
+        v3 m[4];
+        const char *ds[4] = {d0, d1, d2, d3};
+        for (int k = 0; k < 4; ++k) {
+            World ww;
+            if (world_open_doc(&ww, dir, NULL, ds[k])) return 1;
+            m[k] = render_mean(&ww, 1, 2, k < 3 ? SC_E : SC_D65, 0, 128, 31, NULL, NULL, NULL);
+            world_close(&ww);
+        }
+        printf("fluorescence under E: plain (%.4f %.4f %.4f)  y=1 a=0.5 (%.4f %.4f %.4f)  y=0.5 (%.4f %.4f %.4f)\n",
+               m[0].x, m[0].y, m[0].z, m[1].x, m[1].y, m[1].z, m[2].x, m[2].y, m[2].z);
+        CHECK(rel(m[1], m[0]) < 0.03, "energy-conserving fluorescence changed the colour by %.4f", rel(m[1], m[0]));
+        v3 want2 = v3_scale(m[0], 0.75f);
+        CHECK(rel(m[2], want2) < 0.03, "yield 0.5 expected 0.75 of plain, off by %.4f", rel(m[2], want2));
+        World ww;
+        if (world_open_doc(&ww, dir, NULL, d0)) return 1;
+        v3 plainD = render_mean(&ww, 1, 2, SC_D65, 0, 128, 31, NULL, NULL, NULL);
+        world_close(&ww);
+        printf("blue-to-red dye under D65: plain (%.4f %.4f %.4f)  dye (%.4f %.4f %.4f)\n", plainD.x, plainD.y, plainD.z, m[3].x, m[3].y, m[3].z);
+        CHECK(m[3].z < 0.9f * plainD.z && m[3].x > 1.05f * plainD.x, "the dye should lower blue and raise red");
+    }
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

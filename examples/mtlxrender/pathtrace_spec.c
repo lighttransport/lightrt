@@ -164,8 +164,24 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
         l->thin_walled = in_float(n, "geometry_thin_walled", 0.0f) != 0.0f;
         l->compensate = bsdf_energy_mode() >= 1;
         s->medium_thin = l->thin_walled;
-        if (in_float(n, "fluorescence_yield", 0.0f) > 0.0f)
-            fprintf(stderr, "spectral: %s: fluorescence is not rendered by --spectral yet (ignored)\n", n->name);
+        l->fluor_yield = in_float(n, "fluorescence_yield", 0.0f);
+        if (l->fluor_yield > 0.0f) { /* excitation and emission are cosine-8 (a curve is projected) */
+            static const struct { const char *name; float def; int refl; } fl[2] = {
+                {"fluorescence_excitation", 0.0f, 1}, {"fluorescence_emission", 1.0f, 0}};
+            for (int k = 0; k < 2; ++k) {
+                SpVar v;
+                SpvReport rep;
+                const char *nm;
+                in_spectrum(doc, n, fl[k].name, fl[k].def, fl[k].refl, budget, &v, &rep, &nm);
+                float *dst = k == 0 ? l->fluor_excitation : l->fluor_emission;
+                if (v.kind == SPV_S8) memcpy(dst, v.s8, sizeof v.s8);
+                else {
+                    float t[400];
+                    for (int i = 0; i < 400; ++i) t[i] = spv_eval(&v, SP_LAMBDA_MIN + (float)i + 0.5f, 0.0f, fl[k].refl ? 1.0f : 1e30f);
+                    spv_cosine_fit(t, 8, dst);
+                }
+            }
+        }
         for (int k = 0; k < 4; ++k) {
             SpVar v;
             SpvReport rep;
@@ -209,6 +225,40 @@ typedef struct {
     atomic_int next_tile, done_tiles;
     atomic_long collapsed;
 } Job;
+
+
+/* Wavelength-changing term at a fluorescent hit for one light direction: the absorbed incident
+ * energy Phi = sum over l_in of yield a(l_in) diffuse*cos(l_in) L(l_in) (5 nm steps), then lane i
+ * emits E(nm_i) Phi. `L` returns the incident radiance of the light at three wavelengths. */
+typedef void (*LightSpecFn)(const void *ctx, const float nm[3], float out[3]);
+static float fluor_phi(const LbsParams *p, v3 Ns, v3 wo, v3 wi, LightSpecFn light, const void *lctx) {
+    v3 N = v3_normalize(Ns), t, b;
+    onb(N, &t, &b);
+    LbV lo = lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), lw = lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N));
+    double phi = 0.0;
+    for (int j = 0; j < 80; j += 3) {
+        float nm[3], L[3];
+        for (int k = 0; k < 3; ++k) nm[k] = SP_LAMBDA_MIN + 5.0f * (float)(j + k < 80 ? j + k : 79) + 2.5f;
+        light(lctx, nm, L);
+        for (int k = 0; k < 3; ++k) {
+            if (j + k >= 80) break;
+            float n3[3] = {nm[k], nm[k], nm[k]};
+            LbParams q;
+            LbState st;
+            lbs_lane_params(p, n3, &q);
+            if (!lb_prepare(&q, lo, &st)) continue;
+            LbV l = lw;
+            if (st.inside) l.z = -l.z;
+            phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm[k]) * lbs_diffuse_cos(&st, l, 0)) * L[k];
+        }
+    }
+    return (float)phi;
+}
+typedef struct { const float *tab; v3 rgb; } RgbLight;
+static void rgb_light(const void *c, const float nm[3], float out[3]) {
+    const RgbLight *r = (const RgbLight *)c;
+    lift(r->tab, r->rgb, nm, out);
+}
 
 static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float pdfw[3], pcg32 *rng,
                      MtlxValue *memo, char *memo_done, int *collapsed_out) {
@@ -293,9 +343,32 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                         lift(sh->env_tab, Lrgb, nm, L);
                         for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * ndl * w / pdf_l;
                     }
+
                 }
             }
         }
+        /* ---- fluorescence: wavelength-changing term from the same light samples ---- */
+        if (sf->lp.fluor_yield > 0.0f) {
+            v3 wi_f; float pdf_f;
+            v3 Lf = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_f, &pdf_f);
+            if (pdf_f > 0.0f && luminance(Lf) > 0.0f) {
+                lrt_ray sr = pt_make_ray(hi.P, wi_f, hi.Ng, 1e30f);
+                if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                    RgbLight rl = {sh->env_tab, Lf};
+                    float phi = fluor_phi(&sf->lp, Nsh, wo, wi_f, rgb_light, &rl) / pdf_f;
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, nm[i]) * phi;
+                }
+            }
+            if (cfg->sun.enabled) {
+                lrt_ray sr = pt_make_ray(hi.P, cfg->sun.dir, hi.Ng, 1e30f);
+                if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                    RgbLight rl = {sh->env_tab, cfg->sun.radiance};
+                    float phi = fluor_phi(&sf->lp, Nsh, wo, cfg->sun.dir, rgb_light, &rl);
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, nm[i]) * phi;
+                }
+            }
+        }
+
         /* ---- NEE for the sun ---- */
         if (cfg->sun.enabled) {
             v3 wi_s = cfg->sun.dir;

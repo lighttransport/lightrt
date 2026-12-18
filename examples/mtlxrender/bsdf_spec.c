@@ -73,6 +73,9 @@ float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], fl
     if (st.inside) l.z = -l.z;
     float val[3] = {0, 0, 0};
     float pdf = lb_eval_local(&st, l, val, 0);
+    if (s->lp.fluor_yield > 0.0f) /* the absorbed part is re-emitted by the wavelength-changing term */
+        for (int i = 0; i < 3; ++i)
+            val[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, l, i);
     for (int i = 0; i < 3; ++i) f[i] = val[i] / cl;
     return pdf;
 }
@@ -88,6 +91,14 @@ int spec_sample(const SpecSurface *s, v3 Ns, v3 wo, pcg32 *rng, const float nm[3
     if (!lb_sample(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, &ls)) return 0;
     out->wi = v3_normalize(to_world(v3_make(ls.wi.x, ls.wi.y, ls.wi.z), t, b, N));
     for (int i = 0; i < 3; ++i) out->weight[i] = ls.weight[i];
+    if (s->lp.fluor_yield > 0.0f && !ls.delta && !ls.transmitted && ls.pdf > 0.0f) {
+        LbState st;
+        lb_prepare(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), &st);
+        LbV wl = ls.wi;
+        if (st.inside) wl.z = -wl.z;
+        for (int i = 0; i < 3; ++i)
+            out->weight[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, wl, i) / ls.pdf;
+    }
     out->pdf = ls.pdf;
     out->delta = ls.delta;
     out->transmitted = ls.transmitted;
