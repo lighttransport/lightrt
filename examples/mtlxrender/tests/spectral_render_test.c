@@ -445,6 +445,33 @@ int main(int argc, char **argv) {
         printf("blue-to-red dye under D65: plain (%.4f %.4f %.4f)  dye (%.4f %.4f %.4f)\n", plainD.x, plainD.y, plainD.z, m[3].x, m[3].y, m[3].z);
         CHECK(m[3].z < 0.9f * plainD.z && m[3].x > 1.05f * plainD.x, "the dye should lower blue and raise red");
     }
+
+    /* 11. spectral texture: an `image` node of type spectrum8 reading a patch EXR (cosine-8 texels) */
+    if (argc > 2) {
+        char doc[4096], path[1100];
+        snprintf(path, sizeof path, "%s/3.BS.exr", argv[2]);
+        snprintf(doc, sizeof doc, "<input name=\"base_color\" type=\"spectrum8\" nodename=\"tex\"/>"
+                 "<input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>"
+                 "</lightbsdf_spectral_surface><image name=\"tex\" type=\"spectrum8\"><input name=\"file\" type=\"filename\" value=\"%s\"/></image><lightbsdf_spectral_surface name=\"unused\" type=\"surfaceshader\">", path);
+        World ww;
+        if (world_open_doc(&ww, dir, NULL, doc)) return 1;
+        v3 c = render_mean(&ww, 1, 2, SC_D65, 0, 96, 3, NULL, NULL, NULL);
+        world_close(&ww);
+        exr_spectral_image img;
+        memset(&img, 0, sizeof img);
+        if (exr_spectral_load_from_file(path, NULL, &img) != EXR_SUCCESS) return 1;
+        float tg[400];
+        spv_resample(img.wavelengths, img.stokes[0], img.num_wavelengths, tg);
+        exr_spectral_image_free(&img);
+        World w1;
+        if (world_open_doc(&w1, dir, NULL, "<input name=\"base_color\" type=\"spectrum_curve\" value=\"1\"/><input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>")) return 1;
+        v3 white = render_mean(&w1, 1, 2, SC_D65, 0, 96, 3, NULL, NULL, NULL);
+        world_close(&w1);
+        v3 truth = rgb_of_refl(SC_D65, 0, tg), wref = rgb_of_refl(SC_D65, 0, NULL);
+        v3 want = v3_make(truth.x * white.x / wref.x, truth.y * white.y / wref.y, truth.z * white.z / wref.z);
+        printf("spectral texture 3.BS (image node): render (%.4f %.4f %.4f) truth (%.4f %.4f %.4f) err %.4f\n", c.x, c.y, c.z, want.x, want.y, want.z, rel(c, want));
+        CHECK(rel(c, want) < 0.03, "texture colour off by %.4f", rel(c, want));
+    }
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

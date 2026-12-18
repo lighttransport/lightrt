@@ -8,7 +8,9 @@
  *                              starting at that knot: l = linear (default), h = held (step),
  *                              c = cubic Hermite (monotone tangents)
  *   "fit 380:0.1 385:0.12 ..." dense samples (linear between, ends held): the encoder picks
- *                              cosine-8 or a knot curve to meet the budget
+ *                              cosine-8 or a knot curve to meet the budget. Options after `fit`:
+ *                              tol=<dE00> abs=<max abs error> (override the budget) and
+ *                              enc=auto|cosine8|knots (force a form)
  */
 #ifndef MTLXRENDER_SPECTRUM_PARSE_H_
 #define MTLXRENDER_SPECTRUM_PARSE_H_

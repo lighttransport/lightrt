@@ -15,6 +15,7 @@
 
 #include "exr.h"
 #include "spectrum_fit.h"
+#include "spectrum_parse.h"
 #include "spectral_color.h"
 
 static int fails;
@@ -153,8 +154,33 @@ static void t_patches(const char *dir) {
            n_curve ? (double)total_knots / n_curve : 0.0, worst_de);
 }
 
+static void t_parse_options(void) {
+    /* a notch sampled finely: auto picks a curve, enc=cosine8 forces the series, a huge tolerance accepts it */
+    char text[16000];
+    int o = snprintf(text, sizeof text, "fit");
+    float t[400];
+    for (int i = 0; i < 400; ++i) t[i] = (cell(i) >= 570.0f && cell(i) < 590.0f) ? 0.05f : 0.92f;
+    for (int i = 0; i < 400; ++i) o += snprintf(text + o, sizeof text - (size_t)o, " %g:%g", cell(i), t[i]);
+    SpVar v;
+    SpvReport r;
+    char err[100];
+    CHECK(!spv_parse(text, 1, spv_default_budget(), &v, &r, err, sizeof err), "%s", err);
+    CHECK(v.kind == SPV_CURVE, "auto should pick a curve for a notch");
+    char forced[16400];
+    snprintf(forced, sizeof forced, "fit enc=cosine8 %s", text + 4);
+    CHECK(!spv_parse(forced, 1, spv_default_budget(), &v, &r, err, sizeof err), "%s", err);
+    CHECK(v.kind == SPV_S8, "enc=cosine8 must force the series");
+    snprintf(forced, sizeof forced, "fit tol=50 abs=1 %s", text + 4);
+    CHECK(!spv_parse(forced, 1, spv_default_budget(), &v, &r, err, sizeof err), "%s", err);
+    CHECK(v.kind == SPV_S8, "a loose budget keeps cosine-8");
+    snprintf(forced, sizeof forced, "fit enc=knots %s", text + 4);
+    CHECK(!spv_parse(forced, 1, spv_default_budget(), &v, &r, err, sizeof err) && v.kind == SPV_CURVE, "enc=knots");
+    printf("fit options: auto -> curve, enc=cosine8, tol=50 abs=1, enc=knots behave\n");
+}
+
 int main(int argc, char **argv) {
     t_curve_properties();
+    t_parse_options();
     t_synthetic();
     if (argc > 1) t_patches(argv[1]);
     printf("%s\n", fails ? "FAILED" : "ok");

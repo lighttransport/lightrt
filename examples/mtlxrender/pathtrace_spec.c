@@ -25,6 +25,7 @@
 #include "bsdf_spec.h"
 #include "mtlx_eval.h"
 #include "spectral_color.h"
+#include "spectral_texture.h"
 #include "spectrum_parse.h"
 #include "wavelength_sampler.h"
 
@@ -36,6 +37,8 @@ typedef struct {
     SpecSurface surf;
     float emis_lum;
     float emis_tab[400];  /* emission shape, luminance 1 */
+    SpecTex *tex[4];      /* spectral textures of the four colours, or NULL */
+    int has_tex;
 } SpecNode;
 
 typedef struct {
@@ -186,6 +189,21 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             SpVar v;
             SpvReport rep;
             const char *nm;
+            const MtlxInput *ci = find_input(n, colours[k].name);
+            if (ci && ci->src_node >= 0 && ci->src_node < doc->nnode && !strcmp(doc->nodes[ci->src_node].category, "image")) {
+                const MtlxInput *fi = find_input(&doc->nodes[ci->src_node], "file");
+                char path[1100];
+                if (fi && fi->has_value && fi->value.s) {
+                    if (fi->value.s[0] == '/' || !sc->base_dir) snprintf(path, sizeof path, "%s", fi->value.s);
+                    else snprintf(path, sizeof path, "%s/%s", sc->base_dir, fi->value.s);
+                    sn->tex[colours[k].slot] = spectex_load(path);
+                    if (sn->tex[colours[k].slot]) {
+                        sn->has_tex = 1;
+                        if (sc->stats) fprintf(stderr, "spectral: %-24s %-18s texture %dx%d cosine-8\n", n->name, colours[k].name,
+                                               sn->tex[colours[k].slot]->w, sn->tex[colours[k].slot]->h);
+                    }
+                }
+            }
             in_spectrum(doc, n, colours[k].name, colours[k].def, 1, budget, &v, &rep, &nm);
             spec_surface_set(s, colours[k].slot, &v);
             if (sc->stats)
@@ -296,7 +314,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         ctx.P = hi.P;
         ctx.Ns = hi.Ns; ctx.Ng = hi.Ng; ctx.dpdu = hi.dpdu; ctx.dpdv = v3_cross(hi.Ns, hi.dpdu);
         OpenPBRParams params;
-        SpecSurface rgb_surf;
+        SpecSurface rgb_surf, tex_surf;
         const SpecNode *sn = (hi.surface_node >= 0 && sh->nodes[hi.surface_node].is_spec) ? &sh->nodes[hi.surface_node] : NULL;
         const SpecSurface *sp_ptr;
         if (sn) { /* lightbsdf_spectral_surface: spectra authored in the document */
@@ -304,6 +322,20 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             params.normal = hi.Ns;
             params.transmission_depth = sn->surf.lp.transmission_depth;
             sp_ptr = &sn->surf;
+            if (sn->has_tex) { /* sample the spectral textures into a per-hit copy */
+                tex_surf = sn->surf;
+                for (int sl = 0; sl < 4; ++sl) {
+                    if (!sn->tex[sl]) continue;
+                    float c[8];
+                    spectex_sample(sn->tex[sl], hi.uv[0], hi.uv[1], c);
+                    float *dst = sl == SPEC_BASE ? tex_surf.lp.base_color : sl == SPEC_TRANSMISSION ? tex_surf.lp.transmission_color
+                               : sl == SPEC_SUBSURFACE ? tex_surf.lp.subsurface_color : tex_surf.lp.coat_color;
+                    memcpy(dst, c, sizeof c);
+                    tex_surf.use_var[sl] = 0;
+                }
+                tex_surf.any_var = tex_surf.use_var[0] || tex_surf.use_var[1] || tex_surf.use_var[2] || tex_surf.use_var[3];
+                sp_ptr = &tex_surf;
+            }
         } else {
             if (mtlx_eval_surface(&ctx, hi.surface_node, &params) != 0 && hi.surface_node >= 0) break;
             spec_surface_from_rgb(&rgb_surf, &params);
@@ -486,6 +518,7 @@ void render_spectral(const Scene *scene, const MtlxDoc *doc, const MaterialBindi
     free(threads);
     fprintf(stderr, "\n");
     cfg->spectral.collapsed_paths = atomic_load(&j.collapsed);
+    for (int i = 0; i < doc->nnode; ++i) for (int k = 0; k < 4; ++k) spectex_free(sh->nodes[i].tex[k]);
     free(sh->nodes);
     free(sh);
 }

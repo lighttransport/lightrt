@@ -38,6 +38,7 @@ typedef struct {
     /* Counters (filled by render_spectral): paths whose lanes collapsed for dispersion. */
     float budget_abs;   /* adaptive-spectrum budget for 'fit' spectra; 0 = default (0.02) */
     float budget_de;    /* CIEDE2000 budget; 0 = default (0.5) */
+    const char *base_dir; /* directory of the MaterialX document: spectral texture paths are relative to it */
     int   stats;        /* print the form chosen for every spectral material input */
     long  collapsed_paths;
 } SpectralConfig;

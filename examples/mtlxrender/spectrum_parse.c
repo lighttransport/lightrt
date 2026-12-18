@@ -22,7 +22,22 @@ int spv_parse(const char *text, int refl, SpvBudget budget, SpVar *out, SpvRepor
     char mode[MAXTOK];
     const char *p = text;
     while (*p && (isspace((unsigned char)*p) || *p == ',')) ++p;
-    if (!strncmp(p, "fit", 3) && (isspace((unsigned char)p[3]) || p[3] == ',')) { fit = 1; p += 3; }
+    int enc = 0; /* 0 auto, 1 cosine8, 2 knots */
+    if (!strncmp(p, "fit", 3) && (isspace((unsigned char)p[3]) || p[3] == ',')) {
+        fit = 1; p += 3;
+        for (;;) { /* options: tol=<dE00>  abs=<max abs error>  enc=auto|cosine8|knots */
+            while (*p && (isspace((unsigned char)*p) || *p == ',')) ++p;
+            if (!strncmp(p, "tol=", 4)) { budget.max_de = strtof(p + 4, (char **)&p); }
+            else if (!strncmp(p, "abs=", 4)) { budget.max_abs = strtof(p + 4, (char **)&p); }
+            else if (!strncmp(p, "enc=", 4)) {
+                p += 4;
+                if (!strncmp(p, "auto", 4)) { enc = 0; p += 4; }
+                else if (!strncmp(p, "cosine8", 7)) { enc = 1; p += 7; }
+                else if (!strncmp(p, "knots", 5)) { enc = 2; p += 5; }
+                else return fail(err, errcap, "enc= is auto, cosine8 or knots");
+            } else break;
+        }
+    }
     float plain[MAXTOK];
     int nplain = 0;
     for (;;) {
@@ -64,7 +79,7 @@ int spv_parse(const char *text, int refl, SpvBudget budget, SpVar *out, SpvRepor
         float t[400];
         spv_resample(wl, val, ntok, t);
         SpvReport r;
-        spv_fit_auto(t, refl, budget, SPV_MAXK, 1, 1, out, report ? report : &r);
+        spv_fit_auto(t, refl, budget, SPV_MAXK, enc != 2, enc != 1, out, report ? report : &r);
         return 0;
     }
     if (ntok > SPV_MAXK) return fail(err, errcap, "too many knots (use 'fit' for dense samples)");

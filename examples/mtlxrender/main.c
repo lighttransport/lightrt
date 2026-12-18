@@ -340,6 +340,7 @@ int main(int argc, char **argv) {
         cfg.spectral.mode = wl_importance ? 2 : 1;
         cfg.spectral.budget_de = spectral_budget;
         cfg.spectral.stats = spectral_stats;
+        cfg.spectral.base_dir = base_dir;
         if (spectral_parse_light(light_spectrum, &cfg.spectral.light, &cfg.spectral.kelvin)) {
             fprintf(stderr, "--light-spectrum: unknown spectrum '%s'\n", light_spectrum);
             return 1;
