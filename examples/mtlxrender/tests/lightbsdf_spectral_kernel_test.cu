@@ -2,7 +2,7 @@
  * lbs_eval and lbs_sample of lightbsdf_spectral.h on CUDA against the same code on the host.
  * lightbsdf.h's own kernels are bit-exact on both sides; the spectrum8 decode uses cosf, which
  * the device and the host libm round differently, so the comparison allows a small relative
- * error. Uses 8 blocks (a quarter of the SMs of a 46-SM GPU).
+ * error; every fifth row has the skin subsurface albedo on (skin.h). Uses 8 blocks (a quarter of the SMs of a 46-SM GPU).
  * Build: nvcc -O2 --fmad=false -DSP_NO_TABLES lightbsdf_spectral_kernel_test.cu
  */
 #include <math.h>
@@ -75,6 +75,12 @@ int main(void) {
         if (i % 4 == 1) {
             p->fluor_yield = rnd(); colour(p->fluor_excitation); colour(p->fluor_emission);
             for (int k = 0; k < 8; ++k) { p->fluor_excitation[k] = fabsf(p->fluor_excitation[k]) * 0.5f; p->fluor_emission[k] = fabsf(p->fluor_emission[k]); }
+        }
+        if (i % 5 == 2) { /* skin subsurface: pow/sqrt and the __constant__ tables on the device */
+            p->subsurface_weight = 0.3f + 0.7f * rnd();
+            p->skin.weight = rnd() < 0.5f ? 1.0f : rnd(); p->skin.melanin = 0.002f + 0.4f * rnd() * rnd();
+            p->skin.eumelanin = rnd(); p->skin.epidermis = 10.0f + 140.0f * rnd();
+            p->skin.blood = 0.002f + 0.078f * rnd(); p->skin.oxygen = 0.5f + 0.5f * rnd();
         }
         lbs_prepare(p);
         float mu = 0.02f + 0.98f * rnd(), z = 2.0f * rnd() - 1.0f, phi = 6.2831853f * rnd(), q = sqrtf(fmaxf(0.0f, 1.0f - z * z));

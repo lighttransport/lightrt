@@ -6,6 +6,7 @@
 #define SP_LAMBDA_MAX 780.0
 
 // A spectrum8 is two vec4: lo = c0..c3, hi = c4..c7.
+#include "skin.glsl"
 struct LbsParams {
   float base_weight; vec4 base_lo, base_hi; float base_metalness;
   float specular_weight, specular_roughness, specular_ior; vec3 specular_b, specular_c;
@@ -13,7 +14,9 @@ struct LbsParams {
   float subsurface_weight; vec4 sss_lo, sss_hi;
   float coat_weight; vec4 coat_lo, coat_hi; float coat_roughness, coat_ior; vec3 coat_b, coat_c;
   bool thin_walled, compensate;
-  float fluor_yield; vec4 ex_lo, ex_hi, em_lo, em_hi; float fluor_norm;
+  float fluor_yield; vec4 ex_lo, ex_hi, em_lo, em_hi;
+  LbsSkin skin; // skin.weight = 0: off
+  float fluor_norm;
 };
 
 void sp_s8_basis(float x, out vec4 tlo, out vec4 thi) {
@@ -52,6 +55,10 @@ LbParams lbs_lane_params(LbsParams p, vec3 nm) {
     bc[i] = sp_s8_dot(p.base_lo, p.base_hi, tlo, thi, 0.0, 1.0);
     tc[i] = sp_s8_dot(p.trans_lo, p.trans_hi, tlo, thi, 0.0, 1.0);
     sc[i] = sp_s8_dot(p.sss_lo, p.sss_hi, tlo, thi, 0.0, 1.0);
+    if (p.skin.weight > 0.0) {
+      float w = lbs_skin_c01(p.skin.weight);
+      sc[i] = (1.0 - w) * sc[i] + w * lbs_skin_albedo(p.skin, l);
+    }
     cc[i] = sp_s8_dot(p.coat_lo, p.coat_hi, tlo, thi, 0.0, 1.0);
   }
   return LbParams(p.base_weight, bc, p.base_metalness, p.specular_weight, p.specular_roughness,

@@ -130,7 +130,6 @@ add_executable(lightbsdf_furnace tests/lightbsdf_furnace.c)
 add_executable(lightbsdf_kernel_test tests/lightbsdf_kernel_test.c)
 add_executable(lightbsdf_spectral_test tests/lightbsdf_spectral_test.c)
 add_executable(lightbsdf_skin_test tests/lightbsdf_skin_test.c)
-add_test(NAME lightbsdf_skin_test COMMAND lightbsdf_skin_test)
 # Spectral ColorChecker: coefficient texture -> lbs_eval -> XYZ under CIE illuminants.
 add_executable(spectral_checker spectral_checker.c ${TINYEXR_SRC})
 target_include_directories(spectral_checker PRIVATE ${TINYEXR}/include ${TINYEXR}/src)

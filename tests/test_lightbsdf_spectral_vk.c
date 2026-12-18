@@ -59,6 +59,12 @@ int main(void) {
             p.fluor_yield = rnd(); colour(p.fluor_excitation); colour(p.fluor_emission);
             for (int k = 0; k < 8; ++k) { p.fluor_excitation[k] = fabsf(p.fluor_excitation[k]) * 0.5f; p.fluor_emission[k] = fabsf(p.fluor_emission[k]); }
         }
+        if (i % 5 == 2) { /* skin subsurface albedo (skin.h / skin.glsl) */
+            p.subsurface_weight = 0.3f + 0.7f * rnd();
+            p.skin.weight = rnd() < 0.5f ? 1.0f : rnd(); p.skin.melanin = 0.002f + 0.4f * rnd() * rnd();
+            p.skin.eumelanin = rnd(); p.skin.epidermis = 10.0f + 140.0f * rnd();
+            p.skin.blood = 0.002f + 0.078f * rnd(); p.skin.oxygen = 0.5f + 0.5f * rnd();
+        }
         lbs_prepare(&p);
         LbV wo = direction((rnd() < 0.3f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
         LbV wi = direction((rnd() < 0.5f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
@@ -69,8 +75,9 @@ int main(void) {
         float *row = in + (size_t)i * ROW;
         memcpy(row, &p, sizeof p);
         const float tail[13] = {wo.x, wo.y, wo.z, wi.x, wi.y, wi.z, nm[0], nm[1], nm[2], r[0], r[1], r[2], r[3]};
-        memcpy(row + 75, tail, sizeof tail);
-        memcpy(row + 88, &seed, 4);
+        _Static_assert(sizeof(LbsParams) == 81 * 4, "row layout: LbsParams is 81 words");
+        memcpy(row + 81, tail, sizeof tail);
+        memcpy(row + 94, &seed, 4);
         float *w = want + (size_t)i * RES;
         w[3] = lbs_eval(&p, wo, wi, nm, w);
         LbSample s;

@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../vk/shaders/lightbsdf.glsl"
 #include "../vk/shaders/lightbsdf_spectral.glsl"
-// Row (96 floats): LbsParams (75 words, the layout of the C struct), wo.xyz, wi.xyz, nm.xyz, r.xyzw, seed.
+// Row (96 floats): LbsParams (81 words, the layout of the C struct), wo.xyz, wi.xyz, nm.xyz, r.xyzw, seed.
 // Result (16 floats): eval value.xyz, pdf, ok, sample weight.xyz, sample pdf, wi.xyz, transmitted, delta.
 layout(local_size_x = 64) in;
 layout(binding=0, std430) readonly buffer In { float in_[]; };
@@ -24,10 +24,11 @@ void main() {
   p.coat_weight = f(o+38u); p.coat_lo = v4(o+39u); p.coat_hi = v4(o+43u); p.coat_roughness = f(o+47u); p.coat_ior = f(o+48u);
   p.coat_b = v3(o+49u); p.coat_c = v3(o+52u);
   p.thin_walled = b(o+55u); p.compensate = b(o+56u);
-  p.fluor_yield = f(o+57u); p.ex_lo = v4(o+58u); p.ex_hi = v4(o+62u); p.em_lo = v4(o+66u); p.em_hi = v4(o+70u); p.fluor_norm = f(o+74u);
-  vec3 wo = v3(o+75u), wi = v3(o+78u), nm = v3(o+81u);
-  vec4 r = v4(o+84u);
-  uint seed = floatBitsToUint(in_[o+88u]);
+  p.fluor_yield = f(o+57u); p.ex_lo = v4(o+58u); p.ex_hi = v4(o+62u); p.em_lo = v4(o+66u); p.em_hi = v4(o+70u);
+  p.skin = LbsSkin(f(o+74u), f(o+75u), f(o+76u), f(o+77u), f(o+78u), f(o+79u)); p.fluor_norm = f(o+80u);
+  vec3 wo = v3(o+81u), wi = v3(o+84u), nm = v3(o+87u);
+  vec4 r = v4(o+90u);
+  uint seed = floatBitsToUint(in_[o+94u]);
   vec3 value; float pdf = lbs_eval(p, wo, wi, nm, value);
   vec3 sw, swi; float spdf; bool tr, dl;
   bool ok = lbs_sample(p, wo, r, seed, nm, swi, sw, spdf, tr, dl);
