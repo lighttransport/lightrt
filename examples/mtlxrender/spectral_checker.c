@@ -6,6 +6,7 @@
  * integrated from the full measured bands, and to an RGB per-channel render of the same patches.
  *
  * usage: spectral_checker <dir with 1.DS.exr .. 24.BK.exr> [out dir for PPMs]
+ *        spectral_checker --spdtex <texture from lusd-spectral-export> <the patch EXR it came from>
  * exit status: 0 on success, 1 when an accuracy bound fails, 2 on a missing input
  */
 #include <math.h>
@@ -150,8 +151,118 @@ static float srgb_gamma(float v) {
 }
 static uint32_t hash(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 
+
+/* Colour (XYZ, illuminant white Y = 1) of one texel, shaded by lbs_eval with hero wavelengths. */
+static void shade_texel(const float colour[8], int id, int spp, uint32_t seed, float k_white, float xyz[3]) {
+    LbsParams prm;
+    memset(&prm, 0, sizeof prm);
+    prm.base_weight = 1.0f; prm.specular_ior = 1.5f; prm.coat_ior = 1.5f;
+    memcpy(prm.base_color, colour, 8 * sizeof(float));
+    lbs_prepare(&prm);
+    const LbV wo = lb_v(0.0f, 0.0f, 1.0f);
+    const float scale = illum_scale(id), r = (float)(hash(seed) & 0xffffff) / 16777216.0f;
+    xyz[0] = xyz[1] = xyz[2] = 0.0f;
+    for (int k = 0; k < spp; ++k) {
+        float nm[3], val[3];
+        sp_hero((k + r) / spp, nm);
+        lbs_eval(&prm, wo, wo, nm, val);
+        for (int i = 0; i < 3; ++i) sp_xyz_add(nm[i], illum(id, nm[i]) * scale * val[i] * 3.14159265f / k_white, xyz);
+    }
+    for (int k = 0; k < 3; ++k) xyz[k] /= (float)(spp * 3);
+}
+
+/* `.spdtex` from lusd-spectral-export (LightUSD Tydra): "SPDT", int32 version 1, width, height,
+ * then width * height * 8 float32 coefficients. */
+static float *read_spdtex(const char *path, int *w, int *h) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char magic[4];
+    int32_t hdr[3];
+    float *c = NULL;
+    if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "SPDT", 4) == 0 && fread(hdr, 4, 3, f) == 3 &&
+        hdr[0] == 1 && hdr[1] > 0 && hdr[2] > 0 && (int64_t)hdr[1] * hdr[2] <= (1 << 24)) {
+        size_t n = (size_t)hdr[1] * hdr[2] * 8;
+        c = (float *)malloc(n * sizeof(float));
+        if (c && fread(c, sizeof(float), n, f) != n) { free(c); c = NULL; }
+        *w = hdr[1]; *h = hdr[2];
+    }
+    fclose(f);
+    return c;
+}
+
+/* --spdtex mode: render the texture a LightUSD stage produced and check it against the EXR the
+ * stage referenced (a single patch): the exported coefficients must equal this tool's own fit and
+ * the render must match the colour integrated from the measured bands. */
+static int check_spdtex(const char *tex_path, const char *exr_path) {
+    int w = 0, h = 0;
+    float *tex = read_spdtex(tex_path, &w, &h);
+    if (!tex) { fprintf(stderr, "cannot read %s\n", tex_path); return 2; }
+    exr_spectral_image img;
+    memset(&img, 0, sizeof img);
+    if (exr_spectral_load_from_file(exr_path, NULL, &img) != EXR_SUCCESS || !img.stokes[0] || img.num_wavelengths > 401) {
+        fprintf(stderr, "cannot load %s\n", exr_path);
+        return 2;
+    }
+    int fails = 0;
+    float own[8];
+    fit_bands(img.wavelengths, img.stokes[0], img.num_wavelengths, own);
+    double worst = 0.0;
+    for (int k = 0; k < 8; ++k) worst = fmax(worst, fabs(own[k] - tex[k]));
+    printf("texture %d x %d; exported vs own fit of %s: max coefficient difference %.2e\n", w, h, exr_path, worst);
+    if (!(worst < 1e-4)) { ++fails; printf("FAIL: exported coefficients differ from the fit\n"); }
+
+    float k_white;
+    {
+        LbsParams wp;
+        memset(&wp, 0, sizeof wp);
+        wp.base_weight = 1.0f; wp.specular_ior = 1.5f; wp.coat_ior = 1.5f;
+        sp_s8_flat(1.0f, wp.base_color);
+        lbs_prepare(&wp);
+        float nm[3] = {550.0f, 550.0f, 550.0f}, v[3];
+        lbs_eval(&wp, lb_v(0, 0, 1), lb_v(0, 0, 1), nm, v);
+        k_white = v[0] * 3.14159265f;
+    }
+    static float truth[400];
+    {
+        int seg = 0;
+        for (int i = 0; i < 400; ++i) {
+            float wv = SP_LAMBDA_MIN + (float)i + 0.5f, y;
+            if (wv <= img.wavelengths[0]) y = img.stokes[0][0];
+            else if (wv >= img.wavelengths[img.num_wavelengths - 1]) y = img.stokes[0][img.num_wavelengths - 1];
+            else {
+                while (seg + 2 < img.num_wavelengths && wv >= img.wavelengths[seg + 1]) ++seg;
+                float hh = img.wavelengths[seg + 1] - img.wavelengths[seg];
+                y = img.stokes[0][seg] + (hh > 0 ? (wv - img.wavelengths[seg]) / hh : 0.0f) * (img.stokes[0][seg + 1] - img.stokes[0][seg]);
+            }
+            truth[i] = y;
+        }
+    }
+    const int ills[] = {I_D65, I_A, I_F11};
+    for (size_t li = 0; li < sizeof ills / sizeof *ills; ++li) {
+        int id = ills[li];
+        float scale = illum_scale(id), white[3] = {0, 0, 0}, xt[3] = {0, 0, 0}, xs[3];
+        for (int i = 0; i < 400; ++i) {
+            float nm = SP_LAMBDA_MIN + (float)i + 0.5f;
+            sp_xyz_add(nm, illum(id, nm) * scale, white);
+            sp_xyz_add(nm, illum(id, nm) * scale * truth[i], xt);
+        }
+        for (int k = 0; k < 3; ++k) { white[k] /= 400.0f; xt[k] /= 400.0f; }
+        shade_texel(tex, id, 2048, 7u, k_white, xs);
+        double lt[3], ls[3];
+        xyz_to_lab(xt, white, lt); xyz_to_lab(xs, white, ls);
+        double e = de2000(lt, ls);
+        printf("  %-4s render vs measured bands: dE00 %.2f\n", k_ill_name[id], e);
+        if (!(e < 3.0)) { ++fails; printf("FAIL: render under %s\n", k_ill_name[id]); }
+    }
+    exr_spectral_image_free(&img);
+    free(tex);
+    printf("%s\n", fails ? "FAILED" : "ok");
+    return fails != 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s <patch dir> [out dir]\n", argv[0]); return 2; }
+    if (argc == 4 && strcmp(argv[1], "--spdtex") == 0) return check_spdtex(argv[2], argv[3]);
+    if (argc < 2) { fprintf(stderr, "usage: %s <patch dir> [out dir]\n       %s --spdtex <file.spdtex> <patch.exr>\n", argv[0], argv[0]); return 2; }
     static float bands[NP][401], wl[NP][401];
     int nb = 0;
     float coef[NP][8];

@@ -136,6 +136,12 @@ target_compile_definitions(spectral_checker PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
 target_compile_options(spectral_checker PRIVATE -ffp-contract=off)
 target_link_libraries(spectral_checker PRIVATE m)
 add_test(NAME spectral_checker COMMAND spectral_checker ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
+# The texture LightUSD's Tydra builds from a stage that references 1.DS.exr (tests/data/
+# patch1_1DS.spdtex, written by lusd-spectral-export) must equal this tool's own fit and render
+# to the measured colour.
+add_test(NAME spectral_checker_tydra COMMAND spectral_checker --spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/patch1_1DS.spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
 foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_bind)
