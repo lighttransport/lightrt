@@ -39,43 +39,15 @@ void spec_surface_set(SpecSurface *s, int slot, const SpVar *v) {
     s->any_var = s->use_var[0] || s->use_var[1] || s->use_var[2] || s->use_var[3];
 }
 
-float spec_colour(const SpecSurface *s, int slot, float nm) {
-    if (!(nm >= SP_LAMBDA_MIN && nm <= SP_LAMBDA_MAX)) return 0.0f;
-    if (s->use_var[slot]) return spv_eval(&s->var[slot], nm, 0.0f, 1.0f);
-    const float *c = slot == SPEC_BASE ? s->lp.base_color : slot == SPEC_TRANSMISSION ? s->lp.transmission_color
-                   : slot == SPEC_SUBSURFACE ? s->lp.subsurface_color : s->lp.coat_color;
-    return sp_s8_eval(c, nm, 0.0f, 1.0f);
-}
-
-static void lane_params(const SpecSurface *s, const float nm[3], LbParams *q) {
-    lbs_lane_params(&s->lp, nm, q);
-    if (!s->any_var) return;
-    int disp = lbs_dispersive(&s->lp);
-    for (int slot = 0; slot < 4; ++slot) {
-        if (!s->use_var[slot]) continue;
-        float *dst = slot == SPEC_BASE ? q->base_color : slot == SPEC_TRANSMISSION ? q->transmission_color
-                   : slot == SPEC_SUBSURFACE ? q->subsurface_color : q->coat_color;
-        for (int i = 0; i < 3; ++i) dst[i] = spec_colour(s, slot, disp ? nm[0] : nm[i]);
-    }
-}
-
 float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], float f[3]) {
     v3 N = v3_normalize(Ns), t, b;
     onb(N, &t, &b);
     f[0] = f[1] = f[2] = 0.0f;
     float cl = fabsf(v3_dot(wi, N));
     if (!(cl > 0.0f)) return 0.0f;
-    LbParams q;
-    LbState st;
-    lane_params(s, nm, &q);
-    if (!lb_prepare(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), &st)) return 0.0f;
-    LbV l = lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N));
-    if (st.inside) l.z = -l.z;
-    float val[3] = {0, 0, 0};
-    float pdf = lb_eval_local(&st, l, val, 0);
-    if (s->lp.fluor_yield > 0.0f) /* the absorbed part is re-emitted by the wavelength-changing term */
-        for (int i = 0; i < 3; ++i)
-            val[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, l, i);
+    float val[3];
+    float pdf = spec_eval_local(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)),
+                                lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N)), nm, val);
     for (int i = 0; i < 3; ++i) f[i] = val[i] / cl;
     return pdf;
 }
@@ -83,22 +55,12 @@ float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], fl
 int spec_sample(const SpecSurface *s, v3 Ns, v3 wo, pcg32 *rng, const float nm[3], SpecSample *out) {
     v3 N = v3_normalize(Ns), t, b;
     onb(N, &t, &b);
-    LbParams q;
-    lane_params(s, nm, &q);
     float r0 = pcg32_f(rng), r1 = pcg32_f(rng), r2 = pcg32_f(rng), r3 = pcg32_f(rng);
-    uint32_t seed = q.compensate ? (uint32_t)(pcg32_f(rng) * 16777216.0f) : 0u;
+    uint32_t seed = s->lp.compensate ? (uint32_t)(pcg32_f(rng) * 16777216.0f) : 0u;
     LbSample ls;
-    if (!lb_sample(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, &ls)) return 0;
+    if (!spec_sample_local(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, nm, &ls)) return 0;
     out->wi = v3_normalize(to_world(v3_make(ls.wi.x, ls.wi.y, ls.wi.z), t, b, N));
     for (int i = 0; i < 3; ++i) out->weight[i] = ls.weight[i];
-    if (s->lp.fluor_yield > 0.0f && !ls.delta && !ls.transmitted && ls.pdf > 0.0f) {
-        LbState st;
-        lb_prepare(&q, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), &st);
-        LbV wl = ls.wi;
-        if (st.inside) wl.z = -wl.z;
-        for (int i = 0; i < 3; ++i)
-            out->weight[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, wl, i) / ls.pdf;
-    }
     out->pdf = ls.pdf;
     out->delta = ls.delta;
     out->transmitted = ls.transmitted;

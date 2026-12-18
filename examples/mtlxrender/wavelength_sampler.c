@@ -23,29 +23,3 @@ void wl_build(WlSampler *w, const float light[400], int importance) {
     w->cdf[400] = 1.0f;
 }
 
-float wl_pdf(const WlSampler *w, float nm) {
-    int c = (int)floorf(nm - SP_LAMBDA_MIN);
-    if (c < 0 || c > 399) return 0.0f;
-    return w->pdf[c];
-}
-
-static float invert(const WlSampler *w, float f, float *pdf) {
-    int lo = 0, hi = 399;
-    while (lo < hi) {
-        int mid = (lo + hi + 1) >> 1;
-        if (w->cdf[mid] <= f) lo = mid; else hi = mid - 1;
-    }
-    float m = w->cdf[lo + 1] - w->cdf[lo], t = m > 0.0f ? (f - w->cdf[lo]) / m : 0.5f;
-    if (t < 0.0f) t = 0.0f;
-    if (t > 0.999999f) t = 0.999999f;
-    *pdf = w->pdf[lo];
-    return SP_LAMBDA_MIN + (float)lo + t;
-}
-
-void wl_hero(const WlSampler *w, float u, float nm[SP_NWL], float pdf[SP_NWL]) {
-    for (int i = 0; i < SP_NWL; ++i) {
-        float f = u + (float)i / (float)SP_NWL;
-        f -= floorf(f);
-        nm[i] = invert(w, f, &pdf[i]);
-    }
-}

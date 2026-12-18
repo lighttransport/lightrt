@@ -8,27 +8,14 @@
 #ifndef MTLXRENDER_BSDF_SPEC_H_
 #define MTLXRENDER_BSDF_SPEC_H_
 
-#include "lightbsdf_spectral.h"
+#include "lightbsdf_spectral_var.h"
 #include "mtlx_eval.h"
-#include "spectrum_var.h"
 #include "vecmath.h"
-
-enum { SPEC_BASE = 0, SPEC_TRANSMISSION = 1, SPEC_SUBSURFACE = 2, SPEC_COAT = 3 };
-
-typedef struct SpecSurface {
-    LbsParams lp;          /* scalars; the cosine-8 colours when use_var[k] == 0 */
-    SpVar var[4];          /* curve colours, used when use_var[k] != 0 */
-    int use_var[4];
-    int any_var;
-    int medium_thin;       /* thin-walled: no interior medium */
-} SpecSurface;
 
 /* Lift the RGB parameters of a surface (all four colours via the uplift table). */
 void spec_surface_from_rgb(SpecSurface *s, const OpenPBRParams *p);
 /* Replace one colour by an adaptive spectrum. */
 void spec_surface_set(SpecSurface *s, int slot, const SpVar *v);
-/* Colour `slot` at wavelength nm (reflectance clamp). */
-float spec_colour(const SpecSurface *s, int slot, float nm);
 
 /* Value of the BSDF per lane (without the cosine) and the sampling density. */
 float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], float f[3]);
