@@ -10,7 +10,9 @@
  *  5. importance vs uniform wavelength sampling variance under F11 and D65
  *  6. determinism
  *  7. dispersion: BK7 Sellmeier glass collapses the lanes and keeps the energy
- * usage: spectral_render_test <scratch dir>
+ *  8. the 24 measured ColorChecker patches, auto-encoded (cosine-8 or knot curve) and path traced under
+ *     D65 and F11: CIEDE2000 against the 1 nm spectrum (needs the data dir)
+ * usage: spectral_render_test <scratch dir> [<colorchecker_spectral dir>]
  */
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 #include <string.h>
 
 #include "bsdf.h"
+#include "exr.h"
 #include "bsdf_spec.h"
 #include "camera.h"
 #include "env.h"
@@ -338,6 +341,71 @@ int main(int argc, char **argv) {
         CHECK(v3_is_finite(md) && md.x > 0.0f, "dispersive render must be finite");
         fb_free(&a); fb_free(&b);
         world_close(&wf); world_close(&wd);
+    }
+
+    /* 9. ColorChecker patches through the whole pipeline: samples -> encoder -> document -> path tracer */
+    if (argc > 2) {
+        static const char *names[24] = {"1.DS", "2.LS", "3.BS", "4.FA", "5.BF", "6.BG", "7.OR", "8.PB",
+            "9.MR", "10.PP", "11.YG", "12.OY", "13.BL", "14.GR", "15.RD", "16.YL", "17.MG", "18.CY",
+            "19.WH", "20.N8", "21.N6", "22.N5", "23.N3", "24.BK"};
+        static const int lights[2] = {SC_D65, SC_F11};
+        double sum[2] = {0, 0}, worst[2] = {0, 0};
+        World ww;
+        char mt[600];
+        for (int li = 0; li < 2; ++li) {
+            for (int pi = 0; pi < 24; ++pi) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s/%s.exr", argv[2], names[pi]);
+                exr_spectral_image img;
+                memset(&img, 0, sizeof img);
+                if (exr_spectral_load_from_file(path, NULL, &img) != EXR_SUCCESS || !img.stokes[0]) {
+                    printf("cannot load %s\n", path); return 1;
+                }
+                float t[400];
+                spv_resample(img.wavelengths, img.stokes[0], img.num_wavelengths, t);
+                static char text[1 << 16];
+                int o = snprintf(text, sizeof text, "<input name=\"base_color\" type=\"spectrum_curve\" value=\"fit");
+                for (int k = 0; k < img.num_wavelengths; ++k)
+                    o += snprintf(text + o, sizeof text - (size_t)o, " %g:%g", img.wavelengths[k], img.stokes[0][k]);
+                exr_spectral_image_free(&img);
+                snprintf(text + o, sizeof text - (size_t)o, "\"/><input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+                         "<input name=\"specular_roughness\" type=\"float\" value=\"1\"/>");
+                snprintf(mt, sizeof mt, "%s", dir);
+                if (world_open_doc(&ww, mt, NULL, text)) return 1;
+                v3 c = render_mean(&ww, 1, 2, lights[li], 0, 64, 21, NULL, NULL, NULL);
+                world_close(&ww);
+                /* white card of the same light calibrates the BSDF scale k */
+                static v3 wk[2];
+                static int have[2];
+                if (!have[li]) {
+                    World w1;
+                    if (world_open_doc(&w1, mt, NULL, "<input name=\"base_color\" type=\"spectrum_curve\" value=\"1\"/><input name=\"specular_weight\" type=\"float\" value=\"0\"/><input name=\"specular_roughness\" type=\"float\" value=\"1\"/>")) return 1;
+                    wk[li] = render_mean(&w1, 1, 2, lights[li], 0, 96, 21, NULL, NULL, NULL);
+                    world_close(&w1);
+                    have[li] = 1;
+                }
+                /* render rgb -> XYZ (linear sRGB, D65 matrix), scale by 1 / k */
+                float xr[3] = {c.x, c.y, c.z}, xyz[3], wx[3];
+                double l1[3], l0[3];
+                float wxyz[3], pxyz[3];
+                static const float M[3][3] = {{0.4124564f, 0.3575761f, 0.1804375f}, {0.2126729f, 0.7151522f, 0.0721750f}, {0.0193339f, 0.1191920f, 0.9503041f}};
+                for (int a = 0; a < 3; ++a) xyz[a] = M[a][0] * xr[0] + M[a][1] * xr[1] + M[a][2] * xr[2];
+                float wr[3] = {wk[li].x, wk[li].y, wk[li].z};
+                for (int a = 0; a < 3; ++a) wx[a] = M[a][0] * wr[0] + M[a][1] * wr[1] + M[a][2] * wr[2];
+                float k = wx[1]; /* the white card is k times the illuminant white (Y = 1) */
+                sc_xyz(lights[li], 0, NULL, wxyz);
+                sc_xyz(lights[li], 0, t, pxyz);
+                float rx[3] = {xyz[0] / k, xyz[1] / k, xyz[2] / k};
+                sc_xyz_to_lab(rx, wxyz, l1);
+                sc_xyz_to_lab(pxyz, wxyz, l0);
+                double de = sc_de2000(l0, l1);
+                sum[li] += de;
+                if (de > worst[li]) worst[li] = de;
+            }
+            printf("  ColorChecker 24 patches, path traced %s: mean dE00 %.3f, worst %.3f\n", sc_ill_name[lights[li]], sum[li] / 24, worst[li]);
+            CHECK(worst[li] < 1.0, "%s worst dE00 %.3f", sc_ill_name[lights[li]], worst[li]);
+            CHECK(sum[li] / 24 < 0.6, "%s mean dE00 %.3f", sc_ill_name[lights[li]], sum[li] / 24);
+        }
     }
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;

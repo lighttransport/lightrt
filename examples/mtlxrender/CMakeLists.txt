@@ -143,7 +143,7 @@ target_include_directories(spectral_render_test PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_compile_definitions(spectral_render_test PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS)
 target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse4.1> $<$<BOOL:${HAS_AVX2}>:-mavx2> $<$<BOOL:${HAS_AVX2}>:-mfma>)
 target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
-add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 
 # Adaptive spectra: knot curves vs the cosine series on peaky and measured spectra.
 add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c spectrum_parse.c ${TINYEXR_SRC})
