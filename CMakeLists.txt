@@ -320,6 +320,22 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME lightbsdf_vk_test COMMAND lightbsdf_vk_test)
 
+        # GLSL skin factors at every float input (Lean LightBsdfSkinInputs tau_rel_vk / v_rel_vk). Skips without a device.
+        add_executable(skin_glsl_exhaustive_vk
+            lightrt_vkew.c lightrt_c_tri.c tests/test_skin_glsl_exhaustive_vk.c)
+        target_include_directories(skin_glsl_exhaustive_vk PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender)
+        target_link_libraries(skin_glsl_exhaustive_vk ${CMAKE_DL_LIBS})
+        if(Threads_FOUND)
+            target_link_libraries(skin_glsl_exhaustive_vk Threads::Threads)
+        endif()
+        if(NOT MSVC)
+            target_compile_options(skin_glsl_exhaustive_vk PRIVATE -ffp-contract=off)
+            target_link_libraries(skin_glsl_exhaustive_vk m)
+        endif()
+        add_test(NAME skin_glsl_exhaustive_vk COMMAND skin_glsl_exhaustive_vk)
+
         # Spectral LightBSDF (EXT-004): GLSL port against lightbsdf_spectral.h. Skips without a device.
         add_executable(lightbsdf_spectral_vk_test
             lightrt_vkew.c lightrt_c_tri.c tests/test_lightbsdf_spectral_vk.c)
