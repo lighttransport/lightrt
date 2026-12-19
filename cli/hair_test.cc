@@ -18,7 +18,18 @@
 //   --spp N                Samples per pixel
 //   --output FILE          Output image path
 //   --reference            Also output diffuse-only reference image
+//   --env-sky              Add a sky-gradient environment map (no area lights)
+//   --tint-r/--tint-tt/--tint-trt R G B  chiang_hair_bsdf per-lobe tints (default 1)
+//   --lobe-roughness vR sR vTT sTT vTRT sTRT  per-lobe roughness, replacing the
+//                          artist mapping of --hair-roughness/--hair-azimuth-rough
+//   --mtlx FILE            load the first chiang_hair_bsdf node (common/hair_mtlx.hh)
+//   --absorption-from-color  absorption = chiang_hair_absorption_from_color(hair
+//                          color, azimuthal roughness); uses values given before it
 
+#include "common/hair_chiang.hh"
+#include "common/hair_mtlx.hh"
+#include <fstream>
+#include <sstream>
 #include "common/renderer.hh"
 #include "common/scene.hh"
 #include "common/materials.hh"
@@ -150,6 +161,7 @@ int main(int argc, char* argv[]) {
   settings.height = 384;
   settings.spp = 64;
   std::string output_file = "hair_output.ppm";
+  bool env_sky = false;
   bool save_reference = false;
 
   // Parse command line
@@ -169,10 +181,51 @@ int main(int argc, char* argv[]) {
       mat.hair_color.y = (float)std::atof(argv[++i]);
       mat.hair_color.z = (float)std::atof(argv[++i]);
       mat.base_color = mat.hair_color;
+    } else if (!std::strcmp(argv[i], "--env-sky")) {
+      env_sky = true;
     } else if (!std::strcmp(argv[i], "--hair-absorption") && i + 3 < argc) {
       mat.hair_absorption.x = (float)std::atof(argv[++i]);
       mat.hair_absorption.y = (float)std::atof(argv[++i]);
       mat.hair_absorption.z = (float)std::atof(argv[++i]);
+    } else if ((!std::strcmp(argv[i], "--tint-r") || !std::strcmp(argv[i], "--tint-tt") ||
+                !std::strcmp(argv[i], "--tint-trt")) && i + 3 < argc) {
+      lightrt::Vec3 &t = !std::strcmp(argv[i], "--tint-r")    ? mat.hair_tint_R
+                         : !std::strcmp(argv[i], "--tint-tt") ? mat.hair_tint_TT
+                                                              : mat.hair_tint_TRT;
+      t.x = (float)std::atof(argv[++i]);
+      t.y = (float)std::atof(argv[++i]);
+      t.z = (float)std::atof(argv[++i]);
+    } else if (!std::strcmp(argv[i], "--lobe-roughness") && i + 6 < argc) {
+      // roughness_R, roughness_TT, roughness_TRT as chiang_hair_bsdf vector2 inputs
+      for (int k = 0; k < 6; ++k) mat.hair_lobe_roughness[k] = (float)std::atof(argv[++i]);
+      mat.hair_lobe_roughness_set = true;
+    } else if (!std::strcmp(argv[i], "--mtlx") && i + 1 < argc) {
+      std::ifstream f(argv[++i]);
+      std::stringstream ss;
+      ss << f.rdbuf();
+      lightrt_common::hair_chiang::Params hp;
+      std::string err;
+      if (!f || !lightrt_common::hair_mtlx::loadChiangHair(ss.str(), hp, err)) {
+        std::fprintf(stderr, "--mtlx %s: %s\n", argv[i], f ? err.c_str() : "cannot read");
+        return 1;
+      }
+      auto v3 = [](const double *c) { return lightrt::Vec3((float)c[0], (float)c[1], (float)c[2]); };
+      mat.hair_tint_R = v3(hp.tintR);
+      mat.hair_tint_TT = v3(hp.tintTT);
+      mat.hair_tint_TRT = v3(hp.tintTRT);
+      const double lr[6] = {hp.vR, hp.sR, hp.vTT, hp.sTT, hp.vTRT, hp.sTRT};
+      for (int k = 0; k < 6; ++k) mat.hair_lobe_roughness[k] = (float)lr[k];
+      mat.hair_lobe_roughness_set = true;
+      mat.hair_ior = (float)hp.ior;
+      mat.hair_cuticle_angle = (float)((hp.cuticle - 0.5) * 180.0);  // chiangParams inverts this
+      mat.hair_absorption = v3(hp.absorption);
+      mat.hair_weight = 1.0f;
+    } else if (!std::strcmp(argv[i], "--absorption-from-color")) {
+      // chiang_hair_absorption_from_color(hair_color, azimuthal roughness)
+      const double c[3] = {mat.hair_color.x, mat.hair_color.y, mat.hair_color.z};
+      double a[3];
+      lightrt_common::hair_chiang::absorptionFromColor(c, mat.hair_roughness_azimuthal, a);
+      mat.hair_absorption = lightrt::Vec3((float)a[0], (float)a[1], (float)a[2]);
     } else if (!std::strcmp(argv[i], "--hair-weight") && i + 1 < argc)
       mat.hair_weight = (float)std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--width") && i + 1 < argc)
@@ -214,8 +267,27 @@ int main(int argc, char* argv[]) {
   addInstance(sc, curve_mesh_id, Vec3(0, -0.6f, 0));
 
   // Lights
-  addSphereLight(sc, Vec3(-2.0f, 3.0f, 2.5f), Vec3(1.0f, 0.95f, 0.85f), 60.0f, 0.5f);
-  addSphereLight(sc, Vec3(1.5f, 1.0f, -2.5f), Vec3(0.7f, 0.8f, 1.0f), 40.0f, 0.3f);
+  if (env_sky) {
+    // Lat-long sky: bright warm band near the horizon behind the hair, blue zenith.
+    EnvmapData& env = sc.envmap;
+    env.width = 128;
+    env.height = 64;
+    env.pixels.resize(size_t(env.width) * env.height * 3);
+    for (int y = 0; y < env.height; ++y)
+      for (int x = 0; x < env.width; ++x) {
+        float v = (y + 0.5f) / env.height;  // 0 = zenith
+        float u = (x + 0.5f) / env.width;
+        float sun = std::exp(-((u - 0.75f) * (u - 0.75f) + (v - 0.35f) * (v - 0.35f)) * 400.0f);
+        float* px = &env.pixels[(size_t(y) * env.width + x) * 3];
+        px[0] = 0.25f + 0.3f * v + 40.0f * sun;
+        px[1] = 0.35f + 0.25f * v + 36.0f * sun;
+        px[2] = 0.6f + 0.1f * v + 30.0f * sun;
+      }
+    scene::shading::buildEnvmapCDF(env);
+  } else {
+    addSphereLight(sc, Vec3(-2.0f, 3.0f, 2.5f), Vec3(1.0f, 0.95f, 0.85f), 60.0f, 0.5f);
+    addSphereLight(sc, Vec3(1.5f, 1.0f, -2.5f), Vec3(0.7f, 0.8f, 1.0f), 40.0f, 0.3f);
+  }
 
   // Camera setup
   CameraView cam;
