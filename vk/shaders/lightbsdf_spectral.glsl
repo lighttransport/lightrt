@@ -81,16 +81,25 @@ vec3 lbs_diffuse_cos(LbState s, vec3 wi) {
   return min(s.w.coat_through * s.w.diffuse, iw.coat_through * iw.diffuse) * (wi.z / LB_PI);
 }
 
-/* Strip certificates bound Schlick black by 1/(1+4 alpha). White is
- * bounded by one. Fade the extra pass out over the certified overlap. */
-float lbs_skin_pass(LbState s, float mu, float pass) {
+/* Strip certificates bound Schlick black by 1/(1+4 alpha) for any alpha in [1/64, 1]. White is
+ * bounded by one. Fade the extra pass out over the certified overlap (lightbsdf_spectral.h). */
+float lbs_strip_pass(float a, float f0, float mu, float pass) {
   if (mu >= 1.0/32.0 || mu < 1.0/16384.0) return pass;
-  float x = 4.0 * s.a;
-  float strip = (1.0 - s.f0s) * (x / (1.0 + x));
+  float x = 4.0 * a;
+  float strip = (1.0 - f0) * (x / (1.0 + x));
   if (mu <= 1.0/64.0) return strip;
-  float raw = s.f0s * lb_a_raw(s.a, mu) + (1.0 - s.f0s) * lb_b_raw(s.a, mu);
+  float raw = f0 * lb_a_raw(a, mu) + (1.0 - f0) * lb_b_raw(a, mu);
   float previous = max(0.0, 1.0 - max(9.0 - 512.0 * mu, raw));
   return max(previous, min(2.0 - 64.0 * mu, strip));
+}
+float lbs_skin_pass(LbState s, float mu, float pass) { return lbs_strip_pass(s.a, s.f0s, mu, pass); }
+// What the coat passes to the skin, tint included (lightbsdf_spectral.h lbs_coat_skin_through).
+vec3 lbs_coat_skin_through(LbState s, float mu) {
+  float cw = lb_clamp01(s.p.coat_weight);
+  vec3 tint = vec3(1.0) - cw * (vec3(1.0) - lb_clamp013(s.p.coat_color));
+  float u = lb_albedo_upper(s.ac, s.f0c, mu);
+  if (mu >= 1.0/32.0 || mu < 1.0/16384.0) return tint * max(0.0, 1.0 - cw * u);   // as lb_weights
+  return tint * ((1.0 - cw) + cw * lbs_strip_pass(s.ac, s.f0c, mu, max(0.0, 1.0 - u)));
 }
 // What the skin angular factor removes from the cosine lobe (lightbsdf_spectral.h lbs_skin_ang_loss).
 vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
@@ -110,8 +119,8 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
     g[i] = lbs_skin_profile(tv.x, tv.y, rho[i], s.p.specular_roughness, wi.z, s.v.z);
   }
   vec3 old = min(k * rho * min(ti, to), min(s.w.diffuse * s.w.coat_through, in_w.diffuse * in_w.coat_through));
-  ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * in_w.coat_through;
-  to = lbs_skin_pass(s, s.v.z, s.w.spec_through) * s.w.coat_through;
+  ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * lbs_coat_skin_through(s, wi.z);
+  to = lbs_skin_pass(s, s.v.z, s.w.spec_through) * lbs_coat_skin_through(s, s.v.z);
   return (old - k * min(min(ti, to), tn * rho * g)) * (wi.z / LB_PI);
 }
 // Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).

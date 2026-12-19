@@ -2,7 +2,8 @@
  * lbs_eval and lbs_sample of lightbsdf_spectral.h on CUDA against the same code on the host.
  * lightbsdf.h's own kernels are bit-exact on both sides; the spectrum8 decode uses cosf, which
  * the device and the host libm round differently, so the comparison allows a small relative
- * error; every fifth row has the skin subsurface albedo on (skin.h). Uses 8 blocks (a quarter of the SMs of a 46-SM GPU).
+ * error; every fifth row has the skin subsurface albedo on (skin.h), half of those under a full
+ * coat seen at a grazing-strip cosine. Uses 8 blocks (a quarter of the SMs of a 46-SM GPU).
  * Build: nvcc -O2 --fmad=false -DSP_NO_TABLES lightbsdf_spectral_kernel_test.cu
  */
 #include <math.h>
@@ -82,8 +83,12 @@ int main(void) {
             p->skin.eumelanin = rnd(); p->skin.epidermis = 10.0f + 140.0f * rnd();
             p->skin.blood = 0.002f + 0.078f * rnd(); p->skin.oxygen = 0.5f + 0.5f * rnd();
         }
+        /* half of the skin rows: full coat weight with the view on the grazing strip
+         * [1/16384, 1/32], where the coat's own certified pass reaches the skin */
+        int coat_strip = i % 10 == 2;
+        if (coat_strip) p->coat_weight = 1.0f;
         lbs_prepare(p);
-        float mu = 0.02f + 0.98f * rnd(), z = 2.0f * rnd() - 1.0f, phi = 6.2831853f * rnd(), q = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+        float mu = coat_strip ? 0.03125f * exp2f(-9.0f * rnd()) : 0.02f + 0.98f * rnd(), z = 2.0f * rnd() - 1.0f, phi = 6.2831853f * rnd(), q = sqrtf(fmaxf(0.0f, 1.0f - z * z));
         r->wo = lb_v(sqrtf(1.0f - mu * mu), 0.0f, rnd() < 0.3f ? -mu : mu);
         r->wi = lb_v(q * cosf(phi), q * sinf(phi), z);
         for (int k = 0; k < 3; ++k) r->nm[k] = 380.0f + 400.0f * rnd();

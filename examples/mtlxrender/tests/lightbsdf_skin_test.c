@@ -140,7 +140,24 @@ static void t_angular(void) {
             CHECK(fabsf(pi - expected) < 2e-6f, "skin guard %d", k);
             CHECK(lbs_skin_pass(&s, 1.f/32768, 0) == 0, "outside certificate");
             CHECK(lbs_skin_pass(&s, 1.f/16384, 0) > 0, "strip lower endpoint");
-            float cap = fminf(pi * in_w.coat_through[i], po * s.w.coat_through[i]);
+            /* The coat passes tint * ((1 - w) + w Pc) on the strip, Pc its own certified pass;
+             * outside the strip exactly lb_weights' coat_through. */
+            float cw = lb_clamp01(q.coat_weight), tint = 1 - cw * (1 - lb_clamp01(q.coat_color[i]));
+            float ci_c, co_c;
+            for (int d = 0; d < 2; ++d) {
+                float mu = d ? co : ci;
+                float u = lb_albedo_upper(s.ac, s.f0c, mu), f;
+                if (mu >= 1.f/32 || mu < 1.f/16384) f = tint * fmaxf(0, 1 - cw * u);
+                else {
+                    float rc = s.f0c * lb_a_raw(s.ac, mu) + (1 - s.f0c) * lb_b_raw(s.ac, mu);
+                    float sc = (1 - s.f0c) * (1 - 1 / (1 + 4 * s.ac));
+                    float pc = mu <= 1.f/64 ? sc : fmaxf(lb_clamp01(fminf(512 * mu - 8, 1 - rc)), fminf(2 - 64 * mu, sc));
+                    f = tint * ((1 - cw) + cw * pc);
+                }
+                if (d) co_c = f; else ci_c = f;
+            }
+            CHECK(fabsf(ci_c - lbs_coat_skin_through(&s, ci, i)) < 2e-6f, "coat skin pass %d", k);
+            float cap = fminf(pi * ci_c, po * co_c);
             float tau, v;
             lbs_skin_tv(&p.skin, nm[i], &tau, &v);
             float target = n.spec_through * n.coat_through[i] * q.subsurface_color[i] *
@@ -155,6 +172,28 @@ static void t_angular(void) {
         }
     }
     CHECK(worst < 1e-5f, "lobe shape off by %g", worst);
+    /* Full coat weight: the coat's own strip pass keeps the skin at grazing (it used to be zero for
+     * every cosine up to 1/64), while the coat reflection plus what it passes stays within one unit. */
+    {
+        LbsParams c = p;
+        c.coat_weight = 1; c.coat_roughness = 0.3f; c.coat_ior = 1.5f; sp_s8_flat(1.0f, c.coat_color);
+        LbParams cq; LbState cs;
+        for (int d = 0; d < 4; ++d) {
+            float mu = d == 0 ? 1.f/16384 : d == 1 ? 1.f/1024 : d == 2 ? 1.f/64 : 1.f/48;
+            LbV wo = lb_v(sqrtf(1 - mu * mu), 0, mu);
+            lbs_lane_params(&c, nm, &cq); lb_prepare(&cq, wo, &cs);
+            float through = lbs_coat_skin_through(&cs, mu, 2);
+            CHECK(through > 0.0f, "full coat passes nothing to the skin at mu %g", mu);
+            CHECK(lb_albedo_upper(cs.ac, cs.f0c, mu) >= 1.0f || through <= 1.0f, "coat pass above one");
+            double skin = 0;
+            for (int a = 0; a < 64; ++a) for (int b = 0; b < 32; ++b) {
+                double z = (a + 0.5) / 64, ph = 6.283185307 * (b + 0.5) / 32, st = sqrt(1 - z * z);
+                skin += lbs_lobe_cos(&c, 1, &cs, lb_v((float)(st * cos(ph)), (float)(st * sin(ph)), (float)z), nm[2], 2)
+                        * (1.0 / 64) * (6.283185307 / 32);
+            }
+            CHECK(skin > 0.01, "skin return %g under a full coat at mu %g", skin, mu);
+        }
+    }
     /* Across roughness knots, both endpoints and extreme optical coefficients. */
     for (int j = 0; j < 8; ++j) {
         float b = j & 1 ? 3.5f : 0.01f, c = j & 2 ? 3.5f : 0.01f, g = j & 4 ? 3.5f : 0.01f;

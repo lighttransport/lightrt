@@ -65,9 +65,15 @@ int main(void) {
             p.skin.eumelanin = rnd(); p.skin.epidermis = 10.0f + 140.0f * rnd();
             p.skin.blood = 0.002f + 0.078f * rnd(); p.skin.oxygen = 0.5f + 0.5f * rnd();
         }
+        /* half of the skin rows: full coat weight, view (and for some, light) on the grazing strip
+         * [1/16384, 1/32], where the coat's own certified pass reaches the skin */
+        int coat_strip = i % 10 == 2;
+        if (coat_strip) p.coat_weight = 1.0f;
         lbs_prepare(&p);
-        LbV wo = direction((rnd() < 0.3f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
-        LbV wi = direction((rnd() < 0.5f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
+        LbV wo = direction(coat_strip ? 0.03125f * exp2f(-9.0f * rnd())
+                                      : (rnd() < 0.3f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
+        LbV wi = direction(coat_strip && i % 20 == 2 ? 0.03125f * exp2f(-9.0f * rnd())
+                                                     : (rnd() < 0.5f ? -1.0f : 1.0f) * (0.1f + 0.9f * rnd()));
         float nm[3], r[4];
         for (int k = 0; k < 3; ++k) nm[k] = 380.0f + 400.0f * rnd();
         for (int k = 0; k < 4; ++k) r[k] = rnd();

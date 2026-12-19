@@ -101,16 +101,32 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
     return fminf(s->w.coat_through[i] * s->w.diffuse[i], w.coat_through[i] * w.diffuse[i]) * (wi.z / LB_PI);
 }
 
-/* Strip certificates bound Schlick black by 1/(1+4 alpha). White is
- * bounded by one. Fade the extra pass out over the certified overlap. */
-SP_FN float lbs_skin_pass(const LbState *s, float mu, float pass) {
+/* Strip certificates bound Schlick black by 1/(1+4 alpha) for any alpha in [1/64, 1]. White is
+ * bounded by one. Fade the extra pass out over the certified overlap. pass is the layer's own
+ * unweighted pass (1 - its albedo bound), returned unchanged outside the strip. */
+SP_FN float lbs_strip_pass(float a, float f0, float mu, float pass) {
     if (mu >= 1.0f/32.0f || mu < 1.0f/16384.0f) return pass;
-    float x = 4.0f * s->a;
-    float strip = (1.0f - s->f0s) * (x / (1.0f + x));
+    float x = 4.0f * a;
+    float strip = (1.0f - f0) * (x / (1.0f + x));
     if (mu <= 1.0f/64.0f) return strip;
-    float raw = s->f0s * lb_a_raw(s->a, mu) + (1.0f - s->f0s) * lb_b_raw(s->a, mu);
+    float raw = f0 * lb_a_raw(a, mu) + (1.0f - f0) * lb_b_raw(a, mu);
     float previous = fmaxf(0.0f, 1.0f - fmaxf(9.0f - 512.0f * mu, raw));
     return fmaxf(previous, fminf(2.0f - 64.0f * mu, strip));
+}
+
+SP_FN float lbs_skin_pass(const LbState *s, float mu, float pass) {
+    return lbs_strip_pass(s->a, s->f0s, mu, pass);
+}
+
+/* What the coat passes to the skin, tint included: tint * ((1 - w) + w P), with P the coat's own
+ * certified strip pass (its alpha and F0). Outside the strip this is exactly coat_through. */
+SP_FN float lbs_coat_skin_through(const LbState *s, float mu, int i) {
+    float cw = lb_clamp01(s->p.coat_weight);
+    float tint = 1.0f - cw * (1.0f - lb_clamp01(s->p.coat_color[i]));
+    float u = lb_albedo_upper(s->ac, s->f0c, mu);
+    if (mu >= 1.0f/32.0f || mu < 1.0f/16384.0f)   /* bit-identical to lb_weights' coat_through */
+        return tint * fmaxf(0.0f, 1.0f - cw * u);
+    return tint * ((1.0f - cw) + cw * lbs_strip_pass(s->ac, s->f0c, mu, fmaxf(0.0f, 1.0f - u)));
 }
 
 /* Replace only the skin share of the reciprocally attenuated diffuse term.
@@ -132,8 +148,8 @@ SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s,
     float g = lbs_skin_profile(tau, v, rho, s->p.specular_roughness, wi.z, s->v.z);
     float old = fminf(k * rho * fminf(ti, to), fminf(s->w.diffuse[i] * s->w.coat_through[i],
                                                       in_w.diffuse[i] * in_w.coat_through[i]));
-    ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * in_w.coat_through[i];
-    to = lbs_skin_pass(s, s->v.z, s->w.spec_through) * s->w.coat_through[i];
+    ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * lbs_coat_skin_through(s, wi.z, i);
+    to = lbs_skin_pass(s, s->v.z, s->w.spec_through) * lbs_coat_skin_through(s, s->v.z, i);
     float skin = k * fminf(fminf(ti, to), tn * rho * g);
     return (old - skin) * (wi.z / LB_PI);
 }
