@@ -25,9 +25,14 @@
 //   --mtlx FILE            load the first chiang_hair_bsdf node (common/hair_mtlx.hh)
 //   --absorption-from-color  absorption = chiang_hair_absorption_from_color(hair
 //                          color, azimuthal roughness); uses values given before it
+//   --light-hair PRESET    shade with LightHairBSDF (common/light_hair_spectral.hh), spectral and
+//                          biophysical: black, brown, auburn, blond, red, grey, dyed
+//   --eumelanin C --pheomelanin C --medulla M --medulla-scatter S --voids V
+//                          LightHairBSDF inputs (after --light-hair, which they modify)
 
 #include "common/hair_chiang.hh"
 #include "common/hair_mtlx.hh"
+#include "common/light_hair_spectral.hh"
 #include <fstream>
 #include <sstream>
 #include "common/renderer.hh"
@@ -164,6 +169,7 @@ int main(int argc, char* argv[]) {
   bool env_sky = false;
   bool save_reference = false;
 
+  static lightrt_common::light_hair::Params light_hair;
   // Parse command line
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--num-strands") && i + 1 < argc)
@@ -226,6 +232,19 @@ int main(int argc, char* argv[]) {
       double a[3];
       lightrt_common::hair_chiang::absorptionFromColor(c, mat.hair_roughness_azimuthal, a);
       mat.hair_absorption = lightrt::Vec3((float)a[0], (float)a[1], (float)a[2]);
+    } else if (!std::strcmp(argv[i], "--light-hair") && i + 1 < argc) {
+      light_hair = lightrt_common::light_hair::preset(argv[++i]);
+      mat.light_hair = &light_hair;
+    } else if (!std::strcmp(argv[i], "--eumelanin") && i + 1 < argc) {
+      light_hair.eumelanin = std::atof(argv[++i]); mat.light_hair = &light_hair;
+    } else if (!std::strcmp(argv[i], "--pheomelanin") && i + 1 < argc) {
+      light_hair.pheomelanin = std::atof(argv[++i]); mat.light_hair = &light_hair;
+    } else if (!std::strcmp(argv[i], "--medulla") && i + 1 < argc) {
+      light_hair.medulla = std::atof(argv[++i]); mat.light_hair = &light_hair;
+    } else if (!std::strcmp(argv[i], "--medulla-scatter") && i + 1 < argc) {
+      light_hair.medulla_scatter = std::atof(argv[++i]); mat.light_hair = &light_hair;
+    } else if (!std::strcmp(argv[i], "--voids") && i + 1 < argc) {
+      light_hair.voids = std::atof(argv[++i]); mat.light_hair = &light_hair;
     } else if (!std::strcmp(argv[i], "--hair-weight") && i + 1 < argc)
       mat.hair_weight = (float)std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--width") && i + 1 < argc)

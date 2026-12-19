@@ -129,6 +129,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64)|(AMD64|amd64)|(^i.86$)")
   endif()
 endif()
 
+# === LightHairBSDF checks (common/light_hair_spectral.hh) ===
+add_executable(lightrt_light_hair_spectral_test light_hair_spectral_test.cc)
+target_include_directories(lightrt_light_hair_spectral_test PRIVATE "${LIGHTRT_DIR}" "${LIGHTRT_DIR}/common")
+
 # === SSS validation test ===
 add_executable(lightrt_sss_test
   sss_test.cc

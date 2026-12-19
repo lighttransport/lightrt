@@ -88,6 +88,10 @@ struct OpenPBRMaterial {
   // instead of the artist (longitudinal, azimuthal) mapping when hair_lobe_roughness_set.
   float          hair_lobe_roughness[6]      = {0.1f, 0.1f, 0.05f, 0.05f, 0.2f, 0.2f};
   bool           hair_lobe_roughness_set     = false;
+  // LightHairBSDF (common/light_hair_spectral.hh): when set, curves with hair_weight > 0 are shaded by the
+  // spectral biophysical model instead (a lightrt_common::light_hair::Params owned by the caller; its ior,
+  // roughness and cuticle are taken from the chiang inputs above).
+  const void*    light_hair                  = nullptr;
 
   // --- Texture image indices (-1 = none) ---
   int32_t        base_color_tex_id     = -1;

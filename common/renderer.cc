@@ -3,6 +3,7 @@
 #include "common/sss.hh"
 #include "common/sss_render.hh"
 #include "common/hair_bsdf.hh"
+#include "common/light_hair_spectral.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -421,6 +422,14 @@ void renderFrame(const scene::Scene& scene,
               lightrt::Vec3 brdf_ndl;
               if (is_curve && mat.hair_weight > 0.01f) {
                 lightrt_common::hair::HairParams hp = lightrt_common::hair::HairParams::fromMaterial(mat);
+                if (mat.light_hair) {
+                  lightrt_common::light_hair::Params lp = *static_cast<const lightrt_common::light_hair::Params*>(mat.light_hair);
+                  lp.base = lightrt_common::hair::chiangParams(hp);
+                  auto d3 = [](const lightrt::Vec3& v) { return lightrt_common::hair_chiang::Vec3d{v.x, v.y, v.z}; };
+                  double f[3];
+                  lightrt_common::light_hair::evalRGB(lp, d3(fiber_T.normalize()), d3(N), d3(L), d3(V), f);
+                  brdf_ndl = lightrt::Vec3(float(f[0]), float(f[1]), float(f[2]));
+                } else
                 brdf_ndl = lightrt_common::hair::evalChiangHair(hp, fiber_T, N, L, V);
               } else {
                 brdf_ndl = evalBRDF(N, V, L, mat);
@@ -453,12 +462,24 @@ void renderFrame(const scene::Scene& scene,
               };
               const lightrt::Vec3 Tn = fiber_T.normalize();
               const auto st = lightrt_common::hair_chiang::chiangSetup(cp, d3(Tn), d3(N), d3(V));
+              lightrt_common::light_hair::Params lp;
+              lightrt_common::light_hair::Setup lst;
+              if (mat.light_hair) {
+                lp = *static_cast<const lightrt_common::light_hair::Params*>(mat.light_hair);
+                lp.base = cp;
+                lst = lightrt_common::light_hair::setup(lp, d3(Tn), d3(N), d3(V));
+              }
+              auto hpdf_of = [&](const lightrt::Vec3& L) {
+                return mat.light_hair ? lightrt_common::light_hair::pdf(lp, lst, d3(Tn), d3(L))
+                                      : lightrt_common::hair_chiang::chiangPdf(st, d3(Tn), d3(L));
+              };
               auto shade = [&](const lightrt::Vec3& L, float pdf_self, float pdf_other) {
                 lightrt::Ray shadow_ray(hit_pos + L * bias, L);
                 if (scene::traceSceneAnyHit(scene, shadow_ray, hit.instance_id, hit_prim_id, ray_time))
                   return;
                 double f[3];
-                lightrt_common::hair_chiang::chiangEval(cp, d3(Tn), d3(N), d3(L), d3(V), f);
+                if (mat.light_hair) lightrt_common::light_hair::evalRGB(lp, d3(Tn), d3(N), d3(L), d3(V), f);
+                else lightrt_common::hair_chiang::chiangEval(cp, d3(Tn), d3(N), d3(L), d3(V), f);
                 lightrt::Vec3 env_col = evalEnvmap(scene.envmap, L);
                 float w = misBalance(pdf_self, pdf_other) / pdf_self;
                 color = color + lightrt::Vec3(float(f[0]) * env_col.x * w,
@@ -469,13 +490,14 @@ void renderFrame(const scene::Scene& scene,
                 float env_pdf = 0.0f;
                 lightrt::Vec3 L = sampleEnvmap(scene.envmap, dist01(rng), dist01(rng), env_pdf);
                 if (env_pdf > 1e-8f)
-                  shade(L, env_pdf, float(lightrt_common::hair_chiang::chiangPdf(st, d3(Tn), d3(L))));
+                  shade(L, env_pdf, float(hpdf_of(L)));
               }
               {
                 lightrt_common::hair_chiang::Vec3d wi;
                 double hpdf = 0.0;
-                if (lightrt_common::hair_chiang::chiangSample(st, d3(Tn), dist01(rng), dist01(rng),
-                                                              dist01(rng), dist01(rng), wi, hpdf) &&
+                const double u0 = dist01(rng), u1 = dist01(rng), u2 = dist01(rng), u3 = dist01(rng);
+                if ((mat.light_hair ? lightrt_common::light_hair::sample(lp, lst, d3(Tn), u0, u1, u2, u3, wi, hpdf)
+                                    : lightrt_common::hair_chiang::chiangSample(st, d3(Tn), u0, u1, u2, u3, wi, hpdf)) &&
                     hpdf > 1e-8) {
                   lightrt::Vec3 L = lightrt::Vec3(float(wi.x), float(wi.y), float(wi.z)).normalize();
                   shade(L, float(hpdf), envmapPDF(scene.envmap, L));
