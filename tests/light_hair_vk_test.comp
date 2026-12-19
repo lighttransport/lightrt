@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../vk/shaders/light_hair.glsl"
+// Replays LightHairBSDF cases: in[40 i ..] = ior vR sR vTT sTT vTRT sTRT cuticle eu ph dye[9] medulla
+// medulla_scatter medulla_melanin voids g | T[3] wo[3] wi[3] h nm[3]; out[4 i ..] = value[3], pdf.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer In { float in_[]; };
+layout(binding = 1, std430) writeonly buffer Out { float out_[]; };
+layout(push_constant) uniform Push { uint count, pad0, pad1, pad2; } pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x; if (i >= pc.count) return;
+  uint b = i * 40u;
+  LhParams p;
+  p.ior = in_[b]; p.vR = in_[b + 1u]; p.sR = in_[b + 2u]; p.vTT = in_[b + 3u]; p.sTT = in_[b + 4u];
+  p.vTRT = in_[b + 5u]; p.sTRT = in_[b + 6u]; p.cuticle = in_[b + 7u];
+  p.eumelanin = in_[b + 8u]; p.pheomelanin = in_[b + 9u];
+  for (int k = 0; k < 9; ++k) p.dye[k] = in_[b + 10u + uint(k)];
+  p.medulla = in_[b + 19u]; p.medulla_scatter = in_[b + 20u]; p.medulla_melanin = in_[b + 21u];
+  p.voids = in_[b + 22u]; p.g = in_[b + 23u];
+  vec3 T = vec3(in_[b + 24u], in_[b + 25u], in_[b + 26u]), wo = vec3(in_[b + 27u], in_[b + 28u], in_[b + 29u]);
+  vec3 wi = vec3(in_[b + 30u], in_[b + 31u], in_[b + 32u]);
+  float h = in_[b + 33u];
+  vec3 nm = vec3(in_[b + 34u], in_[b + 35u], in_[b + 36u]);
+  LhGeo G = lh_geometry(p, T, wo, h);
+  vec3 val;
+  float pdf = lh_eval(p, G, wi, nm, val);
+#ifdef LH_DEBUG_TT
+  {
+    float si = dot(wi, G.T), thetaI = asin(clamp(si, -1.0, 1.0)), phi = atan(dot(wi, G.ey), dot(wi, G.ex));
+    float alpha = LH_PI * p.cuticle - LH_PI * 0.5;
+    float m1 = lh_long(p.vTT, sin(thetaI - alpha), cos(thetaI - alpha), G.so, G.co);
+    float Phi = 2.0 * G.gammaT - 2.0 * G.gammaO + LH_PI;
+    float n1 = lh_logistic(lh_wrap(phi - Phi), p.sTT * sqrt(LH_PI / 8.0));
+    float a[5];
+    lh_lobes(p, lh_sigma_a(p, nm.x), G.f, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
+    out_[i * 4u] = m1; out_[i * 4u + 1u] = n1; out_[i * 4u + 2u] = a[1]; out_[i * 4u + 3u] = lh_wrap(phi - Phi);
+  }
+#elif defined(LH_DEBUG_ANGLES)
+  float si = dot(wi, G.T);
+  out_[i * 4u] = G.gammaO; out_[i * 4u + 1u] = G.gammaT; out_[i * 4u + 2u] = atan(dot(wi, G.ey), dot(wi, G.ex)); out_[i * 4u + 3u] = asin(si);
+#else
+  out_[i * 4u] = val.x; out_[i * 4u + 1u] = val.y; out_[i * 4u + 2u] = val.z; out_[i * 4u + 3u] = pdf;
+#endif
+}

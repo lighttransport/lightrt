@@ -335,6 +335,18 @@ if(BUILD_TESTING)
             target_link_libraries(skin_glsl_exhaustive_vk m)
         endif()
         add_test(NAME skin_glsl_exhaustive_vk COMMAND skin_glsl_exhaustive_vk)
+        add_executable(light_hair_vk_test
+            lightrt_vkew.c lightrt_c_tri.c tests/test_light_hair_vk.c)
+        target_include_directories(light_hair_vk_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(light_hair_vk_test ${CMAKE_DL_LIBS})
+        if(Threads_FOUND)
+            target_link_libraries(light_hair_vk_test Threads::Threads)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(light_hair_vk_test m)
+        endif()
+        add_test(NAME light_hair_vk_test COMMAND light_hair_vk_test)
 
         # Spectral LightBSDF (EXT-004): GLSL port against lightbsdf_spectral.h. Skips without a device.
         add_executable(lightbsdf_spectral_vk_test

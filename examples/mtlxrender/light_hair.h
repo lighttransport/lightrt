@@ -13,6 +13,9 @@
 #include "../../common/light_hair_tables.inc"
 
 #define LH_PI 3.14159265358979323846
+#ifndef LH_FN
+#define LH_FN static inline   /* CUDA: static inline __host__ __device__ (tests/light_hair_kernel_test.cu) */
+#endif
 
 typedef struct {
     double ior, vR, sR, vTT, sTT, vTRT, sTRT, cuticle;  /* chiang_hair_bsdf fiber inputs */
@@ -20,12 +23,12 @@ typedef struct {
     double medulla, medulla_scatter, medulla_melanin, voids, g;
 } LhParams;
 
-static inline void lh_default(LhParams *p) {
+LH_FN void lh_default(LhParams *p) {
     LhParams d = {1.55, 0.1, 0.1, 0.05, 0.05, 0.2, 0.2, 0.5, 1.0, 0.2, {0}, 0.0, 20.0, 0.2, 0.0, 0.4};
     *p = d;
 }
 
-static inline double lh_sigma_a(const LhParams *p, double nm) {
+LH_FN double lh_sigma_a(const LhParams *p, double nm) {
     double d = fmin(400.0, fmax(0.0, nm - 380.0)) / 50.0;
     int i = (int)d; if (i > 7) i = 7;
     double f = d - i, dye = p->dye[i] * (1 - f) + p->dye[i + 1] * f;
@@ -33,16 +36,16 @@ static inline double lh_sigma_a(const LhParams *p, double nm) {
            fmax(0.0, p->pheomelanin) * LH_PH_550 * pow(nm / 550.0, (double)LH_PH_EXP) + fmax(0.0, dye);
 }
 
-static inline double lh_pade(double x) { return 1.0 / (1.0 + x + 0.5 * x * x + x * x * x / 6.0); }
+LH_FN double lh_pade(double x) { return 1.0 / (1.0 + x + 0.5 * x * x + x * x * x / 6.0); }
 
-static inline double lh_seg(double mus, double mua, double len, double *T) {
+LH_FN double lh_seg(double mus, double mua, double len, double *T) {
     double mut = mus + mua;
     *T = exp(-mut * len);
     return mut > 0.0 ? mus / mut * (1.0 - *T) : 0.0;
 }
 
 /* lobe energies R, TT, TRT, TRRT+, S at one wavelength */
-static inline void lh_lobes(const LhParams *p, double sa, double f, double cg, double sg, double cosT, double a[5]) {
+LH_FN void lh_lobes(const LhParams *p, double sa, double f, double cg, double sg, double cosT, double a[5]) {
     double m = fmin(0.9, fmax(0.0, p->medulla));
     double mus_m = fmax(0.0, p->medulla_scatter), mus_c = fmax(0.0, p->voids);
     double sa_m = fmax(0.0, p->medulla_melanin) * sa, g = fmin(0.95, fmax(0.0, p->g));
@@ -62,7 +65,7 @@ static inline void lh_lobes(const LhParams *p, double sa, double f, double cg, d
     a[4] = rho_m * k * sig_m + rho_c * k * sig_c;
 }
 
-static inline double lh_bessel_i0(double z) {
+LH_FN double lh_bessel_i0(double z) {
     double a = z * z / 4.0, term = 1.0, acc = 1.0;
     for (int k = 1; k < 400; ++k) {
         term *= a / ((double)k * (double)k);
@@ -71,26 +74,26 @@ static inline double lh_bessel_i0(double z) {
     }
     return acc;
 }
-static inline double lh_fresnel(double eta, double c) {
+LH_FN double lh_fresnel(double eta, double c) {
     double g2 = eta * eta + c * c - 1.0;
     if (g2 < 0.0) return 1.0;
     double g = sqrt(g2), r = (g - c) / (g + c), q = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
     return 0.5 * r * r * (1.0 + q * q);
 }
-static inline double lh_long(double v, double si, double ci, double so, double co) {
+LH_FN double lh_long(double v, double si, double ci, double so, double co) {
     return exp(-(si * so) / v) * lh_bessel_i0(ci * co / v) / (2.0 * v * sinh(1.0 / v));
 }
-static inline double lh_logistic(double x, double s) {
+LH_FN double lh_logistic(double x, double s) {
     double e = exp(-x / s);
     double span = 1.0 / (1.0 + exp(-LH_PI / s)) - 1.0 / (1.0 + exp(LH_PI / s));
     return e / (s * (1.0 + e) * (1.0 + e)) / span;
 }
-static inline double lh_wrap(double a) {
+LH_FN double lh_wrap(double a) {
     a = fmod(a + LH_PI, 2.0 * LH_PI);
     if (a < 0.0) a += 2.0 * LH_PI;
     return a - LH_PI;
 }
-static inline double lh_shift(int k, double alpha) { return k == 3 ? 0.0 : (2.0 - 3.0 * k) * alpha; }
+LH_FN double lh_shift(int k, double alpha) { return k == 3 ? 0.0 : (2.0 - 3.0 * k) * alpha; }
 
 /* frame and per-hit geometry: T fiber direction (unit), wo outgoing (unit), h in [-1, 1] */
 typedef struct {
@@ -100,9 +103,9 @@ typedef struct {
     double w[5];  /* lobe sampling weights */
 } LhGeo;
 
-static inline double lh_dot(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+LH_FN double lh_dot(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
-static inline LhGeo lh_geometry(const LhParams *p, const double T[3], const double wo[3], double h) {
+LH_FN LhGeo lh_geometry(const LhParams *p, const double T[3], const double wo[3], double h) {
     LhGeo G;
     G.ok = 0;
     for (int i = 0; i < 3; ++i) G.T[i] = T[i];
@@ -138,7 +141,7 @@ static inline LhGeo lh_geometry(const LhParams *p, const double T[3], const doub
 
 typedef struct { double thetaI, phi, m[4], nAz[3], nS, ci; } LhDir;
 
-static inline int lh_direction(const LhParams *p, const LhGeo *G, const double wi[3], LhDir *D) {
+LH_FN int lh_direction(const LhParams *p, const LhGeo *G, const double wi[3], LhDir *D) {
     double si = lh_dot(wi, G->T);
     D->ci = sqrt(fmax(0.0, 1.0 - si * si));
     if (D->ci < 1e-12) return 0;
@@ -156,7 +159,7 @@ static inline int lh_direction(const LhParams *p, const LhGeo *G, const double w
     return 1;
 }
 
-static inline double lh_value(const LhParams *p, const LhGeo *G, const LhDir *D, double nm) {
+LH_FN double lh_value(const LhParams *p, const LhGeo *G, const LhDir *D, double nm) {
     double a[5];
     lh_lobes(p, lh_sigma_a(p, nm), G->f, cos(G->gammaT), sin(G->gammaT), G->cosT, a);
     double acc = a[3] * D->m[3] / (2.0 * LH_PI);
@@ -165,7 +168,7 @@ static inline double lh_value(const LhParams *p, const LhGeo *G, const LhDir *D,
 }
 
 /* values at n wavelengths; returns the solid-angle pdf of lh_sample for wi */
-static inline double lh_eval(const LhParams *p, const LhGeo *G, const double wi[3], const float *nm, int n, float *out) {
+LH_FN double lh_eval(const LhParams *p, const LhGeo *G, const double wi[3], const float *nm, int n, float *out) {
     LhDir D;
     for (int i = 0; i < n; ++i) out[i] = 0.0f;
     if (!G->ok || !lh_direction(p, G, wi, &D)) return 0.0;
@@ -183,7 +186,7 @@ static inline double lh_eval(const LhParams *p, const LhGeo *G, const double wi[
 }
 
 /* samples wi; returns 0 on failure */
-static inline int lh_sample(const LhParams *p, const LhGeo *G, double u0, double u1, double u2, double u3, double wi[3]) {
+LH_FN int lh_sample(const LhParams *p, const LhGeo *G, double u0, double u1, double u2, double u3, double wi[3]) {
     if (!G->ok) return 0;
     int k = 0;
     double acc = G->w[0];
