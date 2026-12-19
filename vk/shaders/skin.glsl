@@ -69,5 +69,6 @@ float lbs_skin_profile(float tau, float v, float rho, float roughness, float mi,
     float b = lbs_skin_coef(j, 0, t, D, v, h);
     float c = lbs_skin_coef(j, 1, t, D, v, h);
     float g = lbs_skin_coef(j, 2, t, D, v, h);
-    return lbs_skin_basis(b,c,g,mi) * lbs_skin_basis(b,c,g,mo);
+    float n = 5.0/6.0 + b/10.0 + c*(17.0/330.0) + g/66.0;   /* anchor at normal, see skin.h */
+    return lbs_skin_basis(b,c,g,mi) * lbs_skin_basis(b,c,g,mo) * (n * LBS_SKIN_NORMAL_GAIN);
 }

@@ -21,3 +21,4 @@ float lbs_profile_knot(int j, int k, float D, float v, float h) {
         return 1.351323 - 0.476507 * D + 0.666180 * v - 0.376772 * h;
     }
 }
+const float LBS_SKIN_NORMAL_GAIN = 1.083004;

@@ -194,6 +194,16 @@ static void t_angular(void) {
             CHECK(skin > 0.01, "skin return %g under a full coat at mu %g", skin, mu);
         }
     }
+    /* Normal anchoring: at normal incidence the profile integrates to the NIST gain over exits,
+     * for any skin and roughness (the basis is 1/normalizer at mu = 1). */
+    for (int j = 0; j < 12; ++j) {
+        float nmj = 380 + 36.0f * j, r = 0.07f * j, tau, v;
+        lbs_skin_tv(&p.skin, nmj, &tau, &v);
+        float rho = lbs_skin_albedo_tv(tau, v);
+        double m = 0;
+        for (int i = 0; i < 20000; ++i) { double mu = (i + 0.5) / 20000; m += 2 * mu * lbs_skin_profile(tau, v, rho, r, 1.0f, (float)mu) / 20000; }
+        CHECK(fabs(m - LBS_SKIN_NORMAL_GAIN) < 2e-5, "normal anchoring %g at %g nm", m, nmj);
+    }
     /* Across roughness knots, both endpoints and extreme optical coefficients. */
     for (int j = 0; j < 8; ++j) {
         float b = j & 1 ? 3.5f : 0.01f, c = j & 2 ? 3.5f : 0.01f, g = j & 4 ? 3.5f : 0.01f;

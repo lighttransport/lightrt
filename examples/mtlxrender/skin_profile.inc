@@ -21,6 +21,7 @@ SP_FN float lbs_profile_knot(int j, int k, float D, float v, float h) {
         return 1.351323f - 0.476507f * D + 0.666180f * v - 0.376772f * h;
     }
 }
+#define LBS_SKIN_NORMAL_GAIN (1.083004f)
 #define LBS_RADIUS_0 (0.175159f)
 #define LBS_RADIUS_1 (1.882436f)
 #define LBS_RADIUS_2 (0.325941f)

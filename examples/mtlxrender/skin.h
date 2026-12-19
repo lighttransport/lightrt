@@ -132,7 +132,11 @@ SP_FN float lbs_skin_profile(float tau, float v, float rho, float roughness, flo
     float b = lbs_skin_coef(j, 0, t, D, v, h);
     float c = lbs_skin_coef(j, 1, t, D, v, h);
     float g = lbs_skin_coef(j, 2, t, D, v, h);
-    return lbs_skin_basis(b,c,g,mi) * lbs_skin_basis(b,c,g,mo);
+    /* Anchor at normal: the basis is 1/normalizer at mu = 1, so multiplying by the normalizer
+     * makes the normal return the NIST-calibrated C rho (LBS_SKIN_NORMAL_GAIN = C / normal pass
+     * at IOR 1.4); the angular shape is unchanged. */
+    float n = 5.0f/6.0f + b/10.0f + c*(17.0f/330.0f) + g/66.0f;
+    return lbs_skin_basis(b,c,g,mi) * lbs_skin_basis(b,c,g,mo) * (n * LBS_SKIN_NORMAL_GAIN);
 }
 
 #endif
