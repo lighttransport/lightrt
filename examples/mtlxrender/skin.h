@@ -83,26 +83,22 @@ SP_FN float lbs_skin_albedo_tv(float tau, float v) {
     return lbs_skin_c01(t2 * rd + c[4] * (1.0f - t2) * w);
 }
 
-/* Mean exit radius [mm] of the light the skin returns at wavelength nm (normal incidence), fitted to the
- * layered MC (lightusd-assets skin/scripts/fit_radius.py, reports/fit_radius.md: median relative error 0.11,
- * 0.07 weighted by the returned light): a mix of the dermal light, share D = Te^2 Rd / rho, with radius
- * ell (c0 / v + c1), ell = 1 / (mu_a + mu_s') the dermal transport length, and the epidermal back-scatter,
- * radius c2 d_e. */
-#define LBS_SKIN_RAD_C0 0.241871f
-#define LBS_SKIN_RAD_C1 1.43322f
-#define LBS_SKIN_RAD_C2 0.372709f
-SP_FN float lbs_skin_radius_mm(const LbsSkin *s, float nm) {
-    const float *c = LBS_SKIN_COEF;
+#include "skin_profile.inc"
+
+/* Normal-incidence mean exit radius [mm], fitted to packaged MC. */
+SP_FN float lbs_skin_radius_rough_mm(const LbsSkin *s, float nm, float roughness) {
     float tau, v, ext;
     lbs_skin_tve(s, nm, &tau, &v, &ext);
-    float te = 1.0f / (1.0f + tau + 0.5f * tau * tau + tau * tau * tau * (1.0f / 6.0f));
-    float t2 = te * te;
-    float derm = t2 * c[1] * (1.0f - v) / (1.0f + c[2] * v + c[3] * v * v);
-    float epi = c[4] * (1.0f - t2) * (1.0f - v) * (1.0f - v);
-    float D = derm + epi > 0.0f ? derm / (derm + epi) : 1.0f;
-    float de = fmaxf(10.0f, fminf(150.0f, s->epidermis)) * 1e-4f; /* cm */
-    float r_cm = D * (LBS_SKIN_RAD_C0 / fmaxf(v, 1e-4f) + LBS_SKIN_RAD_C1) / ext + (1.0f - D) * LBS_SKIN_RAD_C2 * de;
-    return 10.0f * r_cm;
+    float h = tau / (1.0f + tau), r = lbs_skin_c01(roughness);
+    float b = 1.0f + LBS_RADIUS_4 * v;
+    float scale = 1.0f + tau * (LBS_RADIUS_2 + LBS_RADIUS_3 * h) * b * b;
+    float de = fmaxf(10.0f, fminf(150.0f, s->epidermis)) * 1e-4f;
+    float cm = (LBS_RADIUS_0 / fmaxf(v, 1e-4f) + LBS_RADIUS_1) / (ext * scale) + LBS_RADIUS_5 * de;
+    return 10.0f * cm * (1.0f + LBS_RADIUS_6 * r * r);
+}
+
+SP_FN float lbs_skin_radius_mm(const LbsSkin *s, float nm) {
+    return lbs_skin_radius_rough_mm(s, nm, 0.3f);
 }
 
 /* albedo in [0, 1] at wavelength nm */
@@ -112,13 +108,31 @@ SP_FN float lbs_skin_albedo(const LbsSkin *s, float nm) {
     return lbs_skin_albedo_tv(tau, v);
 }
 
-/* Separable profile fitted to packaged MC at 70 and 85 degrees.
- * Integral of 2 mu (1-mu)^6 over [0,1] is 1/28. The spectral layer
- * applies a symmetric transmission cap after normalization. */
-#define LBS_SKIN_ANG_A 0.970f
-SP_FN float lbs_skin_angular(float mu) {
-    float x = 1.0f - lbs_skin_c01(mu), x2 = x * x, x4 = x2 * x2;
-    return (1.0f - LBS_SKIN_ANG_A * x4 * x2) * (1.0f / (1.0f - LBS_SKIN_ANG_A / 28.0f));
+/* Nonnegative angular basis, cosine means 5/6, 1/10, 17/330 and 1/66.
+ * Interpolate the optical regression between roughness knots, saturating at .7. */
+SP_FN float lbs_skin_basis(float b, float c, float g, float mu) {
+    float x = 1.0f - lbs_skin_c01(mu), x2 = x * x, x4 = x2 * x2, x10 = x4 * x4 * x2;
+    return ((1.0f - x2) + b * (x2 - x4) + c * (x4 - x10) + g * x10) /
+           (5.0f/6.0f + b/10.0f + c*(17.0f/330.0f) + g/66.0f);
+}
+
+SP_FN float lbs_skin_coef(int j, int k, float t, float D, float v, float h) {
+    float lo = lbs_profile_knot(j, k, D, v, h), hi = lbs_profile_knot(j+1, k, D, v, h);
+    return fminf(3.5f, fmaxf(0.01f, lo + t * (hi - lo)));
+}
+
+SP_FN float lbs_skin_profile(float tau, float v, float rho, float roughness, float mi, float mo) {
+    float te = 1.0f / (1.0f + tau + 0.5f * tau * tau + tau * tau * tau * (1.0f/6.0f));
+    float derm = te * te * LBS_SKIN_COEF[1] * (1.0f - v) /
+                 (1.0f + LBS_SKIN_COEF[2] * v + LBS_SKIN_COEF[3] * v * v);
+    float D = rho > 0.0f ? lbs_skin_c01(derm/rho) : 0.0f;
+    float h = tau / (1.0f + tau), r = lbs_skin_c01(roughness);
+    int j = r < 0.2f ? 0 : (r < 0.4f ? 1 : 2);
+    float t = lbs_skin_c01(j == 2 ? (r-0.4f)/0.3f : (r-0.2f*j)*5.0f);
+    float b = lbs_skin_coef(j, 0, t, D, v, h);
+    float c = lbs_skin_coef(j, 1, t, D, v, h);
+    float g = lbs_skin_coef(j, 2, t, D, v, h);
+    return lbs_skin_basis(b,c,g,mi) * lbs_skin_basis(b,c,g,mo);
 }
 
 #endif

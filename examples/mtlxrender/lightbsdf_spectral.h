@@ -5,7 +5,7 @@
  * lightbsdf.h treats its three colour channels independently: every channel value depends
  * only on its own colour, and only the lobe-selection probabilities average the channels. So a
  * hero set of three wavelengths is evaluated by loading one wavelength per channel, and the
- * RGB code is reused unchanged. A dispersive index (Sellmeier) changes F0, Fresnel and the
+ * shared code uses reciprocal reflection weights. A dispersive index (Sellmeier) changes F0, Fresnel and the
  * refraction direction, which are shared by the channels; then the call carries one
  * wavelength (nm[0]) in all three channels.
  *
@@ -96,10 +96,12 @@ SP_FN float lbs_absorb(const LbsParams *p, float nm) {
 }
 /* Diffuse and subsurface cosine lobe, value * cos, channel i; wi in the view's side frame. */
 SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
-    return wi.z > 0.0f ? s->w.coat_through[i] * s->w.diffuse[i] * (wi.z / LB_PI) : 0.0f;
+    if (!(wi.z > 0.0f)) return 0.0f;
+    LbWeights w = lb_weights(&s->p, wi.z);
+    return fminf(s->w.coat_through[i] * s->w.diffuse[i], w.coat_through[i] * w.diffuse[i]) * (wi.z / LB_PI);
 }
 
-/* Replace only the skin share of the original view-weighted diffuse term.
+/* Replace only the skin share of the reciprocally attenuated diffuse term.
  * Target the normal layer transmission times the calibrated angular profile,
  * bounded pointwise by BOTH directions' available diffuse budgets. The
  * signed difference is shared by eval, sample and fluorescence. */
@@ -112,9 +114,12 @@ SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s,
     float ti = in_w.spec_through * in_w.coat_through[i];
     float to = s->w.spec_through * s->w.coat_through[i];
     float tn = normal.spec_through * normal.coat_through[i];
-    float rho = lbs_skin_albedo(&p->skin, nm);
-    float g = lbs_skin_angular(s->v.z) * lbs_skin_angular(wi.z);
-    float old = fminf(k * rho * s->w.spec_through, s->w.diffuse[i]) * s->w.coat_through[i];
+    float tau, v;
+    lbs_skin_tv(&p->skin, nm, &tau, &v);
+    float rho = lbs_skin_albedo_tv(tau, v);
+    float g = lbs_skin_profile(tau, v, rho, s->p.specular_roughness, wi.z, s->v.z);
+    float old = fminf(k * rho * fminf(ti, to), fminf(s->w.diffuse[i] * s->w.coat_through[i],
+                                                      in_w.diffuse[i] * in_w.coat_through[i]));
     float skin = k * fminf(fminf(ti, to), tn * rho * g);
     return (old - skin) * (wi.z / LB_PI);
 }
@@ -141,7 +146,7 @@ SP_FN float lbs_eval(const LbsParams *p, LbV wo, LbV wi, const float nm[SP_NWL],
     lbs_lane_params(p, nm, &q);
     if (!lb_prepare(&q, wo, &s)) { out[0] = out[1] = out[2] = 0.0f; return 0.0f; }
     if (s.inside) wi.z = -wi.z;
-    float pdf = lb_eval_local(&s, wi, out, 0);
+    float pdf = lb_eval_terms_mode(&s, wi, out, 0, 1, 1);
     if (p->fluor_yield > 0.0f || p->skin.weight > 0.0f)
         for (int i = 0; i < 3; ++i) out[i] -= lbs_lobe_sub(p, 1, &s, wi, nm, i);
     return pdf;
@@ -153,7 +158,7 @@ SP_FN int lbs_sample(const LbsParams *p, LbV wo, float r0, float r1, float r2, f
                      uint32_t seed, const float nm[SP_NWL], LbSample *out) {
     LbParams q;
     lbs_lane_params(p, nm, &q);
-    if (!lb_sample(&q, wo, r0, r1, r2, r3, seed, out)) return 0;
+    if (!lb_sample_mode(&q, 1, wo, r0, r1, r2, r3, seed, out)) return 0;
     if ((p->fluor_yield > 0.0f || p->skin.weight > 0.0f) && !out->delta && !out->transmitted && out->pdf > 0.0f) {
         LbState s;
         lb_prepare(&q, wo, &s);

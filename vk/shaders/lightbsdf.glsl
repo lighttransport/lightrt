@@ -270,7 +270,7 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
 }
 
 // value * |cos| and the sampling density; wi in the frame of the view's side.
-float lb_eval_terms(LbState s, vec3 wi, out vec3 value, bool glass_on) {
+float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool reciprocal) {
   LbParams p = s.p;
   vec3 v = s.v;
   float cw = lb_clamp01(p.coat_weight);
@@ -292,7 +292,17 @@ float lb_eval_terms(LbState s, vec3 wi, out vec3 value, bool glass_on) {
     vec3 cos_part = (s.w.diffuse + s.w.metal_comp) * lam;
     vec3 metal = vec3(lb_schlick(bc.x, voh), lb_schlick(bc.y, voh), lb_schlick(bc.z, voh));
     vec3 spec = vec3((1.0 - m) * (1.0 - tw) * lb_schlick(s.f0s, voh) * g) + m * metal * g;
-    value = vec3(coat) + s.w.coat_through * (spec + vec3((1.0 - m) * tw * glass) + cos_part);
+    if (reciprocal) {
+      LbWeights iw = lb_weights(p, wi.z);
+      vec3 co = s.w.coat_through, ci = iw.coat_through;
+      vec3 diffuse = min(co * s.w.diffuse, ci * iw.diffuse);
+      vec3 mc = min(co * s.w.metal_comp, ci * iw.metal_comp);
+      vec3 thin = p.thin_walled ? min(co * s.w.white_through * s.back,
+                       ci * iw.white_through * lb_fresnel(s.eta, wi.z)) : vec3(0.0);
+      vec3 beneath = spec + vec3(glass_on ? (1.0 - m) * tw * f * g : 0.0);
+      value = vec3(coat) + min(co,ci) * beneath + (diffuse + mc + (1.0 - m) * tw * thin) * lam;
+    } else
+        value = vec3(coat) + s.w.coat_through * (spec + vec3((1.0 - m) * tw * glass) + cos_part);
     pdf = s.prob[LB_COAT] * dc + s.prob[LB_SPEC] * d + (glass_on ? s.prob[LB_GLASS] * f * d : 0.0) + s.prob[LB_UP] * lam;
   } else if (wi.z < 0.0) {
     float ci = -wi.z, val = 0.0, comp = 0.0, lam = ci / LB_PI;
@@ -328,7 +338,7 @@ float lb_eval_terms(LbState s, vec3 wi, out vec3 value, bool glass_on) {
   return pdf;
 }
 
-float lb_eval_local(LbState s, vec3 wi, out vec3 value) { return lb_eval_terms(s, wi, value, true); }
+float lb_eval_local(LbState s, vec3 wi, out vec3 value) { return lb_eval_terms_mode(s, wi, value, true, false); }
 
 // wo, wi in the outward-normal frame.
 float lb_eval(LbParams p, vec3 wo, vec3 wi, out vec3 value) {
@@ -341,7 +351,7 @@ float lb_eval(LbParams p, vec3 wo, vec3 wi, out vec3 value) {
 
 // r.x picks the lobe, r.yz the direction, r.w reflection or refraction; seed
 // drives the walk. delta: light sampling cannot produce it (MIS weight one).
-bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 weight,
+bool lb_sample_mode(LbParams p, bool reciprocal, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 weight,
                out float pdf, out bool transmitted, out bool delta) {
   wi = vec3(0.0); weight = vec3(0.0); pdf = 0.0; transmitted = false; delta = false;
   LbState s;
@@ -362,7 +372,9 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 wei
     vec3 t = vec3(1.0);
     if (p.transmission_depth <= 0.0)
       for (int c = 0; c < crossings; ++c) t *= lb_clamp013(p.transmission_color);
-    weight = s.w.coat_through * (1.0 - lb_clamp01(p.metalness)) *
+    vec3 pass = s.w.coat_through;
+    if (reciprocal && l.z > 0.0) pass = min(pass, lb_weights(p, l.z).coat_through);
+    weight = pass * (1.0 - lb_clamp01(p.metalness)) *
              lb_clamp01(p.transmission_weight) * t / s.prob[LB_GLASS];
     transmitted = l.z < 0.0;
     delta = !(bounces == 1 && l.z > 0.0);
@@ -394,7 +406,7 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 wei
   }
   l = lb_normalize(l);
   vec3 value;
-  pdf = lb_eval_terms(s, l, value, !s.walk);
+  pdf = lb_eval_terms_mode(s, l, value, !s.walk, reciprocal);
   if (!(pdf > 0.0)) return false;
   weight = value / pdf;
   if (s.walk) { vec3 all; pdf = lb_eval_local(s, l, all); }
@@ -402,4 +414,9 @@ bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 wei
   if (s.inside) l.z = -l.z;
   wi = l;
   return true;
+}
+
+bool lb_sample(LbParams p, vec3 wo, vec4 r, uint seed, out vec3 wi, out vec3 weight,
+               out float pdf, out bool transmitted, out bool delta) {
+  return lb_sample_mode(p, false, wo, r, seed, wi, weight, pdf, transmitted, delta);
 }

@@ -123,36 +123,39 @@ static void t_angular(void) {
         LbParams q; LbState s;
         lbs_lane_params(&p, nm, &q); lb_prepare(&q, wo, &s);
         float spec[3], tmp[3]; /* the specular part: eval of the same state minus its cosine lobe */
-        lb_eval_local(&s, wi, tmp, spec);
-        /* The shared coat also attenuates the underlying specular highlight
-         * by view only. Isolate the skin term in each orientation. */
+        lb_eval_terms_mode(&s, wi, tmp, spec, 1, 1);
+        /* Check the isolated skin and the full coated reflection separately. */
         LbState back;
         float rev_all[3], rev_cos[3];
         lb_prepare(&q, wi, &back);
-        lb_eval_local(&back, wo, rev_all, rev_cos);
+        lb_eval_terms_mode(&back, wo, rev_all, rev_cos, 1, 1);
         for (int i = 0; i < 3; ++i) {
             LbWeights in_w = lb_weights(&q, ci), n = lb_weights(&q, 1);
             float cap = fminf(in_w.spec_through * in_w.coat_through[i], s.w.spec_through * s.w.coat_through[i]);
+            float tau, v;
+            lbs_skin_tv(&p.skin, nm[i], &tau, &v);
             float target = n.spec_through * n.coat_through[i] * q.subsurface_color[i] *
-                           lbs_skin_angular(co) * lbs_skin_angular(ci);
+                           lbs_skin_profile(tau, v, q.subsurface_color[i], p.specular_roughness, ci, co);
             float e = (tmp[i] - spec[i]) + fminf(cap, target) * ci / LB_PI;
             worst = fmaxf(worst, fabsf(a[i] - e) / (1 + e));
             float forward = (a[i] - (tmp[i] - spec[i])) / ci;
             float reverse = (rev[i] - (rev_all[i] - rev_cos[i])) / co;
             CHECK(forward >= -2e-5f && forward <= cap / LB_PI + 2e-5f, "layer budget %d", k);
             CHECK(fabsf(forward - reverse) < 2e-5f, "skin reciprocity %d", k);
-            if (!p.coat_weight)
-                CHECK(fabsf(a[i]/ci - rev[i]/co) < 2e-5f * (1 + a[i]/ci), "uncoated reciprocity %d", k);
+            CHECK(fabsf(a[i]/ci - rev[i]/co) < 2e-5f * (1 + a[i]/ci), "layered reciprocity %d", k);
         }
     }
     CHECK(worst < 1e-5f, "lobe shape off by %g", worst);
-    float f0 = lbs_skin_angular(1.0f);
-    CHECK(fabsf(lbs_skin_angular(cosf(85.0f * 3.14159265f / 180.0f)) / f0 - 0.4368f) < 0.005f, "85 deg factor");
-    CHECK(fabsf(lbs_skin_angular(cosf(50.0f * 3.14159265f / 180.0f)) / f0 - 1.0f) < 3e-3f, "50 deg factor");
-    CHECK(fabsf(lbs_skin_angular(cosf(70.0f * LB_PI / 180)) / f0 - 0.91586f) < 0.006f, "70 deg factor");
-    double mean = 0.0; /* cosine-weighted mean 1 (midpoint rule) */
-    for (int k = 0; k < 100000; ++k) { double mu = (k + 0.5) / 100000.0; mean += 2.0 * mu * lbs_skin_angular((float)mu) / 100000.0; }
-    CHECK(fabs(mean - 1.0) < 1e-5, "cosine-weighted mean %g", mean);
+    /* Across roughness knots, both endpoints and extreme optical coefficients. */
+    for (int j = 0; j < 8; ++j) {
+        float b = j & 1 ? 3.5f : 0.01f, c = j & 2 ? 3.5f : 0.01f, g = j & 4 ? 3.5f : 0.01f;
+        double mean = 0;
+        for (int i=0; i<10000; ++i) {
+            double mu = (i + 0.5)/10000;
+            mean += 2*mu*lbs_skin_basis(b,c,g,(float)mu)/10000;
+        }
+        CHECK(fabs(mean - 1) < 1e-6, "cosine mean %g", mean);
+    }
     /* with specular and coat on: sampled weight = eval / pdf, directional albedo below the albedo */
     p.specular_weight = 1.0f; p.coat_weight = 0.3f; p.coat_roughness = 0.2f;
     for (int d = 0; d < 4; ++d) {
@@ -177,12 +180,12 @@ static void t_angular(void) {
 }
 
 /* exit radius: the value of the fitted form at the defaults (lightusd-assets skin/scripts/render_diffusion.py
- * computes 0.922 mm at 650 nm, melanin 0.03), finite and positive over the parameter box, longer in red */
+ * computes 0.821 mm at 650 nm, melanin 0.03), finite and positive over the parameter box, longer in red */
 static void t_radius(void) {
     LbsSkin s;
     lbs_skin_defaults(&s); s.melanin = 0.03f;
     float r = lbs_skin_radius_mm(&s, 650.0f);
-    CHECK(fabsf(r - 0.9216f) < 2e-3f, "radius at defaults %g mm", r);
+    CHECK(fabsf(r - 0.8213f) < 2e-3f, "radius at defaults %g mm", r);
     unsigned seed = 7u;
     for (int k = 0; k < 20000; ++k) {
         seed = seed * 1664525u + 1013904223u; s.melanin = 0.002f + 0.398f * (float)(seed >> 8) / 16777216.0f;

@@ -47,7 +47,7 @@ SP_FN float spec_eval_local(const SpecSurface *s, LbV wo, LbV wi, const float nm
     out[0] = out[1] = out[2] = 0.0f;
     if (!lb_prepare(&q, wo, &st)) return 0.0f;
     if (st.inside) wi.z = -wi.z;
-    float pdf = lb_eval_local(&st, wi, out, 0);
+    float pdf = lb_eval_terms_mode(&st, wi, out, 0, 1, 1);
     if (s->lp.fluor_yield > 0.0f || s->lp.skin.weight > 0.0f)
         for (int i = 0; i < 3; ++i) out[i] -= lbs_lobe_sub(&s->lp, !s->use_var[SPEC_SUBSURFACE], &st, wi, nm, i);
     return pdf;
@@ -57,7 +57,7 @@ SP_FN int spec_sample_local(const SpecSurface *s, LbV wo, float r0, float r1, fl
                             uint32_t seed, const float nm[3], LbSample *out) {
     LbParams q;
     spec_lane_params(s, nm, &q);
-    if (!lb_sample(&q, wo, r0, r1, r2, r3, seed, out)) return 0;
+    if (!lb_sample_mode(&q, 1, wo, r0, r1, r2, r3, seed, out)) return 0;
     if ((s->lp.fluor_yield > 0.0f || s->lp.skin.weight > 0.0f) && !out->delta && !out->transmitted && out->pdf > 0.0f) {
         LbState st;
         lb_prepare(&q, wo, &st);

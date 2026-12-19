@@ -323,7 +323,7 @@ static float fluor_phi(const LbsParams *p, v3 Ns, v3 wo, v3 wi, LightSpecFn ligh
             if (!lb_prepare(&q, lo, &st)) continue;
             LbV l = lw;
             if (st.inside) l.z = -l.z;
-            phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm[k]) * lbs_diffuse_cos(&st, l, 0)) * L[k];
+            phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm[k]) * lbs_lobe_cos(p, 1, &st, l, nm[k], 0)) * L[k];
         }
     }
     return (float)phi;
@@ -338,7 +338,7 @@ static void rgb_light(const void *c, const float nm[3], float out[3]) {
  * The light the skin returns leaves at a distance from where it entered: the mean exit radius at each
  * wavelength comes from the model (lbs_skin_radius_mm). With --sss-walk, the subsurface share of the direct
  * light at a skin hit P is gathered at an entry point P' near P: r from the radial profile
- * p_s(r) = r / s^2 e^(-r/s) (mean 2 s = the model radius), one lane's s chosen uniformly and the lanes
+ * p_s(r) = exp(-r/s)/s (mean s = the model radius), one lane's s chosen uniformly and the lanes
  * weighted by the balance heuristic p_i(r) / mean_j p_j(r) (one-sample MIS over the lanes; each p_i
  * integrates to 1, so on a flat surface no energy is gained or lost), angle uniform, P' found by a probe
  * along -N on the same material. The rest of the BSDF (specular, coat, base diffuse, fluorescence) stays
@@ -349,13 +349,13 @@ static int skin_entry(const Job *j, const HitInfo *hi, const SpecNode *sn, const
                       const float nm[3], int lanes, pcg32 *rng, SkinEntry *e) {
     if (!(sf->lp.skin.weight > 0.0f) || !(sf->lp.subsurface_weight > 0.0f) || !(sn->skin_upm > 0.0f)) return 0;
     float s[3];
-    for (int i = 0; i < lanes; ++i) s[i] = 0.5f * sn->skin_upm * lbs_skin_radius_mm(&sf->lp.skin, nm[i]);
+    for (int i = 0; i < lanes; ++i) s[i] = sn->skin_upm * lbs_skin_radius_rough_mm(&sf->lp.skin, nm[i], sf->lp.specular_roughness);
     int k = lanes > 1 ? (int)(pcg32_f(rng) * (float)lanes) : 0;
     if (k >= lanes) k = lanes - 1;
-    float r = -s[k] * logf(fmaxf(1e-12f, (1.0f - pcg32_f(rng)) * (1.0f - pcg32_f(rng))));
+    float r = -s[k] * logf(fmaxf(1e-12f, 1.0f - pcg32_f(rng)));
     float phi = 6.2831853f * pcg32_f(rng);
     float pr[3], mean = 0.0f;
-    for (int i = 0; i < lanes; ++i) { pr[i] = expf(-r / s[i]) / (s[i] * s[i]); mean += pr[i] / (float)lanes; }
+    for (int i = 0; i < lanes; ++i) { pr[i] = expf(-r / s[i]) / s[i]; mean += pr[i] / (float)lanes; }
     if (!(mean > 0.0f)) return 0;
     v3 N = v3_normalize(hi->Ng), t, b;
     onb(N, &t, &b);
@@ -543,7 +543,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         v3 Nsh = params.normal;
 
         /* skin diffusion: entry point of the subsurface share of the direct light */
-        SkinEntry se;
+        SkinEntry se = {0};
         SpecSurface noss;
         int skin_d = cfg->sss_walk && sn &&
                      skin_entry(j, &hi, sn, sf, nm, collapsed || lbs_dispersive(&sf->lp) ? 1 : 3, rng, &se);

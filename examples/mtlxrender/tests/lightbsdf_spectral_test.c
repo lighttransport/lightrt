@@ -1,6 +1,6 @@
 /*
  * LightBSDF spectral (EXT-004) against its RGB code and its own invariants.
- *  1. flat spectra, no dispersion: bitwise equal to lb_eval on grey RGB
+ *  1. flat spectra, no dispersion: bitwise equal to reciprocal three-channel evaluation
  *  2. three wavelengths in one call equal three separate calls
  *  3. dispersion: the reflection follows F0(n(l)) from the Sellmeier index
  *  4. per-wavelength furnace: sampled albedo <= 1 for random spectral materials
@@ -79,11 +79,17 @@ static void t_identity_and_packing(void) {
         float nm[3] = {380.0f + 400.0f * rnd(), 380.0f + 400.0f * rnd(), 380.0f + 400.0f * rnd()};
         float out[3];
         lbs_eval(&p, wo, wi, nm, out);
-        /* 1: against lb_eval on the same per-wavelength colours */
+        /* 1: against reciprocal evaluation on the same per-wavelength colours */
         LbParams q;
         lbs_lane_params(&p, nm, &q);
         float ref[3];
-        lb_eval(&q, wo, wi, ref);
+        LbState state;
+        if (!lb_prepare(&q, wo, &state)) memset(ref, 0, sizeof ref);
+        else {
+            LbV local = wi;
+            if (state.inside) local.z = -local.z;
+            lb_eval_terms_mode(&state, local, ref, 0, 1, 1);
+        }
         for (int i = 0; i < 3; ++i) if (memcmp(&out[i], &ref[i], 4)) ++bad1;
         /* 2: one wavelength per call */
         for (int i = 0; i < 3; ++i) {
@@ -92,7 +98,7 @@ static void t_identity_and_packing(void) {
             if (fabsf(o[0] - out[i]) > 1e-6f * (1.0f + fabsf(out[i]))) ++bad2;
         }
     }
-    CHECK(bad1 == 0, "%d channels differ from lb_eval", bad1);
+    CHECK(bad1 == 0, "%d channels differ from reciprocal RGB", bad1);
     CHECK(bad2 == 0, "%d packed channels differ from single-wavelength calls", bad2);
     /* flat grey: the spectral result is the RGB result of the same grey */
     LbsParams p; LbParams g;
@@ -283,8 +289,39 @@ static void t_cost(void) {
            t_disp * 1e9, t_disp / t_eval);
 }
 
+/* All elastic reflection terms, including metal compensation, rough
+ * dielectric, thin sheet and the underlying highlight seen through coat. */
+static void t_layer_reciprocity(void) {
+    float worst = 0;
+    for (int k=0; k<20000; ++k) {
+        LbsParams p;
+        random_params(&p, k%3 == 0, 0, 0);
+        p.coat_weight = .1f + .9f*rnd();
+        p.subsurface_weight = rnd();
+        p.base_metalness = rnd();
+        p.transmission_weight = rnd();
+        p.thin_walled = k%2;
+        lbs_skin_defaults(&p.skin);
+        p.skin.weight = rnd();
+        LbV wo = random_wo(), wi = random_wi();
+        if (fabsf(wi.z) < .01f) continue;
+        wi.z = copysignf(fabsf(wi.z), wo.z);
+        float nm[3]={450,550,650}, a[3], b[3];
+        lbs_eval(&p,wo,wi,nm,a);
+        lbs_eval(&p,wi,wo,nm,b);
+        for (int i=0;i<3;i++) {
+            float x=a[i]/fabsf(wi.z), y=b[i]/fabsf(wo.z);
+            CHECK(isfinite(x+y) && x>=-1e-6f && y>=-1e-6f, "reflection range %d",k);
+            worst=fmaxf(worst,fabsf(x-y)/(1+fmaxf(x,y)));
+        }
+    }
+    printf("coated mixed reflection: worst scaled swap error %g\n",worst);
+    CHECK(worst<2e-4f, "mixed reflection reciprocity %g",worst);
+}
+
 int main(void) {
     t_identity_and_packing();
+    t_layer_reciprocity();
     t_dispersion();
     t_furnace();
     t_fluorescence();

@@ -76,7 +76,9 @@ vec3 lbs_absorb3(LbsParams p, vec3 nm) {
 }
 // Diffuse and subsurface cosine lobe, value * cos, per channel; wi in the view's side frame.
 vec3 lbs_diffuse_cos(LbState s, vec3 wi) {
-  return wi.z > 0.0 ? s.w.coat_through * s.w.diffuse * (wi.z / LB_PI) : vec3(0.0);
+  if (!(wi.z > 0.0)) return vec3(0.0);
+  LbWeights iw = lb_weights(s.p, wi.z);
+  return min(s.w.coat_through * s.w.diffuse, iw.coat_through * iw.diffuse) * (wi.z / LB_PI);
 }
 
 // What the skin angular factor removes from the cosine lobe (lightbsdf_spectral.h lbs_skin_ang_loss).
@@ -90,10 +92,13 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
   vec3 ti = in_w.spec_through * in_w.coat_through;
   vec3 to = s.w.spec_through * s.w.coat_through;
   vec3 tn = normal.spec_through * normal.coat_through;
-  vec3 rho = vec3(lbs_skin_albedo(p.skin, nm.x), lbs_skin_albedo(p.skin, disp ? nm.x : nm.y),
-                  lbs_skin_albedo(p.skin, disp ? nm.x : nm.z));
-  float g = lbs_skin_angular(s.v.z) * lbs_skin_angular(wi.z);
-  vec3 old = min(k * rho * s.w.spec_through, s.w.diffuse) * s.w.coat_through;
+  vec3 rho, g;
+  for (int i=0; i<3; ++i) {
+    vec2 tv = lbs_skin_tv(p.skin, disp ? nm.x : nm[i]);
+    rho[i] = lbs_skin_albedo_tv(tv.x, tv.y);
+    g[i] = lbs_skin_profile(tv.x, tv.y, rho[i], s.p.specular_roughness, wi.z, s.v.z);
+  }
+  vec3 old = min(k * rho * min(ti, to), min(s.w.diffuse * s.w.coat_through, in_w.diffuse * in_w.coat_through));
   return (old - k * min(min(ti, to), tn * rho * g)) * (wi.z / LB_PI);
 }
 // Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).
@@ -110,7 +115,7 @@ float lbs_eval(LbsParams p, vec3 wo, vec3 wi, vec3 nm, out vec3 value) {
   value = vec3(0.0);
   if (!lb_prepare(q, wo, s)) return 0.0;
   if (s.inside) wi.z = -wi.z;
-  float pdf = lb_eval_local(s, wi, value);
+  float pdf = lb_eval_terms_mode(s, wi, value, true, true);
   if (p.fluor_yield > 0.0 || p.skin.weight > 0.0) value -= lbs_lobe_sub(p, s, wi, nm);
   return pdf;
 }
@@ -118,7 +123,7 @@ float lbs_eval(LbsParams p, vec3 wo, vec3 wi, vec3 nm, out vec3 value) {
 bool lbs_sample(LbsParams p, vec3 wo, vec4 r, uint seed, vec3 nm, out vec3 wi, out vec3 weight,
                 out float pdf, out bool transmitted, out bool delta) {
   LbParams q = lbs_lane_params(p, nm);
-  if (!lb_sample(q, wo, r, seed, wi, weight, pdf, transmitted, delta)) return false;
+  if (!lb_sample_mode(q, true, wo, r, seed, wi, weight, pdf, transmitted, delta)) return false;
   if ((p.fluor_yield > 0.0 || p.skin.weight > 0.0) && !delta && !transmitted && pdf > 0.0) {
     LbState s;
     lb_prepare(q, wo, s);
