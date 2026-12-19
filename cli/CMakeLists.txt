@@ -132,6 +132,8 @@ endif()
 # === LightHairBSDF checks (common/light_hair_spectral.hh) ===
 add_executable(lightrt_light_hair_spectral_test light_hair_spectral_test.cc)
 target_include_directories(lightrt_light_hair_spectral_test PRIVATE "${LIGHTRT_DIR}" "${LIGHTRT_DIR}/common")
+add_executable(lightrt_light_hair_c_test light_hair_c_test.cc)
+target_include_directories(lightrt_light_hair_c_test PRIVATE "${LIGHTRT_DIR}" "${LIGHTRT_DIR}/common")
 
 # === SSS validation test ===
 add_executable(lightrt_sss_test

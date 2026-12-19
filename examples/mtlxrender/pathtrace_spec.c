@@ -23,6 +23,7 @@
 
 #include "bsdf.h"
 #include "bsdf_spec.h"
+#include "light_hair.h"
 #include "mtlx_eval.h"
 #include "spectral_color.h"
 #include "spectral_texture.h"
@@ -40,6 +41,8 @@ typedef struct {
     SpecTex *tex[4];      /* spectral textures of the four colours, or NULL */
     int has_tex;
     float skin_upm;       /* scene units per millimetre, for the skin exit radius */
+    int is_hair;          /* light_hair_bsdf (EXT-005), directly or as a surface node's bsdf */
+    LhParams hair;
 } SpecNode;
 
 typedef struct {
@@ -135,8 +138,50 @@ static int in_spectrum(const MtlxDoc *doc, const MtlxNode *n, const char *name, 
     return 0;
 }
 
+/* light_hair_bsdf inputs (materialx/lighttransport/1.0/light_hair_bsdf.mtlx) */
+static void hair_params(const MtlxNode *n, LhParams *p) {
+    lh_default(p);
+    p->eumelanin = in_float(n, "eumelanin", 1.0f);
+    p->pheomelanin = in_float(n, "pheomelanin", 0.2f);
+    p->medulla = in_float(n, "medulla", 0.0f);
+    p->medulla_scatter = in_float(n, "medulla_scatter", 20.0f);
+    p->medulla_melanin = in_float(n, "medulla_melanin", 0.2f);
+    p->voids = in_float(n, "voids", 0.0f);
+    p->g = in_float(n, "scatter_anisotropy", 0.4f);
+    p->ior = in_float(n, "ior", 1.55f);
+    p->cuticle = in_float(n, "cuticle_angle", 0.5f);
+    const MtlxInput *in;
+    if ((in = find_input(n, "roughness_R")) && in->has_value) { p->vR = in->value.v[0]; p->sR = in->value.v[1]; }
+    if ((in = find_input(n, "roughness_TT")) && in->has_value) { p->vTT = in->value.v[0]; p->sTT = in->value.v[1]; }
+    if ((in = find_input(n, "roughness_TRT")) && in->has_value) { p->vTRT = in->value.v[0]; p->sTRT = in->value.v[1]; }
+    if ((in = find_input(n, "dye")) && in->has_value && in->value.s) {
+        const char *s = in->value.s;
+        for (int i = 0; i < 9 && *s; ++i) {
+            char *end;
+            double v = strtod(s, &end);
+            if (end == s) break;
+            p->dye[i] = v;
+            s = end;
+            while (*s == ',' || *s == ' ') ++s;
+        }
+    }
+}
+
 static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralConfig *sc) {
     sh->nodes = (SpecNode *)calloc((size_t)(doc->nnode > 0 ? doc->nnode : 1), sizeof(SpecNode));
+    for (int id = 0; id < doc->nnode; ++id) { /* LightHairBSDF: the node itself or a surface wrapping it */
+        const MtlxNode *n = &doc->nodes[id];
+        const MtlxNode *h = NULL;
+        if (!strcmp(n->category, "light_hair_bsdf")) h = n;
+        else if (!strcmp(n->category, "surface")) {
+            const MtlxInput *b = find_input(n, "bsdf");
+            if (b && b->src_node >= 0 && b->src_node < doc->nnode && !strcmp(doc->nodes[b->src_node].category, "light_hair_bsdf"))
+                h = &doc->nodes[b->src_node];
+        }
+        if (!h) continue;
+        hair_params(h, &sh->nodes[id].hair);
+        sh->nodes[id].is_hair = 1;
+    }
     SpvBudget budget = spv_default_budget();
     if (sc->budget_abs > 0.0f) budget.max_abs = sc->budget_abs;
     if (sc->budget_de > 0.0f) budget.max_de = sc->budget_de;
@@ -370,6 +415,63 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         HitInfo hi;
         pt_fill_hit(s, j->bind, &ray, &hit, &hi);
         v3 wo = v3_neg(dir);
+
+        if (hi.surface_node >= 0 && sh->nodes[hi.surface_node].is_hair) {
+            /* LightHairBSDF on ribbon geometry: fiber along dP/du, offset h = 2 v - 1 across the ribbon */
+            const LhParams *hp = &sh->nodes[hi.surface_node].hair;
+            v3 Tv = v3_normalize(hi.dpdu);
+            double T3[3] = {Tv.x, Tv.y, Tv.z}, o3[3] = {wo.x, wo.y, wo.z};
+            LhGeo G = lh_geometry(hp, T3, o3, 2.0 * hi.uv[1] - 1.0);
+            if (!G.ok) break;
+            { /* NEE: environment */
+                v3 wi_l; float pdf_l;
+                v3 Lrgb = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_l, &pdf_l);
+                if (pdf_l > 0.0f && luminance(Lrgb) > 0.0f) {
+                    double i3[3] = {wi_l.x, wi_l.y, wi_l.z};
+                    float f[3];
+                    float pdf_b = (float)lh_eval(hp, &G, i3, nm, 3, f);
+                    if (pdf_b > 0.0f && f[0] + f[1] + f[2] > 0.0f) {
+                        lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
+                        if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                            float L[3], w = pt_mis_power(pdf_l, pdf_b);
+                            lift(sh->env_tab, Lrgb, nm, L);
+                            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * w / pdf_l;
+                        }
+                    }
+                }
+            }
+            if (cfg->sun.enabled) { /* NEE: sun */
+                v3 wi_s = cfg->sun.dir;
+                double i3[3] = {wi_s.x, wi_s.y, wi_s.z};
+                float f[3];
+                lh_eval(hp, &G, i3, nm, 3, f);
+                if (f[0] + f[1] + f[2] > 0.0f) {
+                    lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
+                    if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                        float L[3];
+                        lift(sh->env_tab, cfg->sun.radiance, nm, L);
+                        for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i];
+                    }
+                }
+            }
+            double wi3[3];
+            if (!lh_sample(hp, &G, pcg32_f(rng), pcg32_f(rng), pcg32_f(rng), pcg32_f(rng), wi3)) break;
+            float f[3];
+            float pdf = (float)lh_eval(hp, &G, wi3, nm, 3, f);
+            if (!(pdf > 0.0f)) break;
+            for (int i = 0; i < 3; ++i) thr[i] *= f[i] / pdf;
+            specular_bounce = 0;
+            prev_pdf = pdf;
+            for (int i = 0; i < 3; ++i) if (!isfinite(thr[i])) goto done;
+            if (depth >= 3) {
+                float q = clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.02f, 0.95f);
+                if (pcg32_f(rng) >= q) break;
+                for (int i = 0; i < 3; ++i) thr[i] /= q;
+            }
+            v3 wi = v3_make((float)wi3[0], (float)wi3[1], (float)wi3[2]);
+            ray = pt_make_ray(hi.P, wi, hi.Ng, 1e30f);
+            continue;
+        }
         ctx.V = wo;
         ctx.uv[0] = hi.uv[0]; ctx.uv[1] = hi.uv[1];
         ctx.P = hi.P;

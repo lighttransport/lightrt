@@ -22,6 +22,7 @@ static MtlxType parse_type(const char *t) {
     if (!strcmp(t, "boolean")) return MV_BOOL;
     if (!strcmp(t, "string")) return MV_STRING;
     if (!strcmp(t, "filename")) return MV_FILENAME;
+    if (!strcmp(t, "floatarray")) return MV_STRING;  /* kept as text; readers parse the list */
     if (!strcmp(t, "spectrum8") || !strcmp(t, "spectrum_curve")) return MV_SPECTRUM;
     return MV_NONE;
 }
