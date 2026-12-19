@@ -43,7 +43,7 @@ SP_FN float lbs_skin_blood(float nm, float sat) {
     return sat * o2 + (1.0f - sat) * hb;
 }
 
-/* packaging factor (1 - exp(-x)) / x of blood in vessels, x = mu VD (skin.glsl: series below 0.01, no expm1) */
+/* packaging factor (1 - exp(-x)) / x of blood in vessels, x = mu VD (skin.glsl: series below 0.5, no expm1) */
 SP_FN float lbs_skin_pack(float x) {
     return x > 0.0f ? -expm1f(-x) / x : 1.0f; /* expm1f: no cancellation near 0 */
 }
