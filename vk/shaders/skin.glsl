@@ -31,3 +31,10 @@ float lbs_skin_albedo(LbsSkin s, float nm) {
   float musp_d = LBS_SKIN_COEF[6] * pow(nm / 500.0, -1.3);
   return lbs_skin_albedo_tv(LBS_SKIN_COEF[0] * de * mua_e, sqrt(mua_d / (mua_d + musp_d)));
 }
+
+// Angular factor of the skin lobe, f(mu) = (1 - a (1 - mu)^10) / (1 - a / 66) (skin.h lbs_skin_angular).
+const float LBS_SKIN_ANG_A = 0.671;
+float lbs_skin_angular(float mu) {
+  float x = 1.0 - lbs_skin_c01(mu), x2 = x * x, x4 = x2 * x2;
+  return (1.0 - LBS_SKIN_ANG_A * x4 * x4 * x2) * (1.0 / (1.0 - LBS_SKIN_ANG_A / 66.0));
+}

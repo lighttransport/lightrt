@@ -99,6 +99,33 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
     return wi.z > 0.0f ? s->w.coat_through[i] * s->w.diffuse[i] * (wi.z / LB_PI) : 0.0f;
 }
 
+/* What the skin angular factor removes from the cosine lobe (negative where f(mu_o) f(mu_i) > 1, near
+ * normal), value * cos, channel i at wavelength nm: (1 - f(mu_o) f(mu_i)) times the skin share of w.diffuse (the skin weight times the skin albedo, through
+ * the same metal / transmission / specular / coat factors). 0 when skin is off or not mixed in. */
+SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s, LbV wi, float nm, int i) {
+    if (!skin_on || !(p->skin.weight > 0.0f) || !(wi.z > 0.0f)) return 0.0f;
+    float m = lb_clamp01(s->p.base_metalness), tw = lb_clamp01(s->p.transmission_weight);
+    float share = (1.0f - m) * (1.0f - tw) * s->w.spec_through * lb_clamp01(s->p.subsurface_weight) *
+                  lbs_skin_c01(p->skin.weight) * lbs_skin_albedo(&p->skin, nm);
+    share = fminf(share, s->w.diffuse[i]);
+    float g = lbs_skin_angular(s->v.z) * lbs_skin_angular(wi.z);
+    return (1.0f - g) * s->w.coat_through[i] * share * (wi.z / LB_PI);
+}
+
+/* Total subtracted from the cosine lobe of lane i: the skin angular loss, then the fluorescent
+ * absorption of what is left; what remains, (1 - a) (cosine lobe - loss), is never negative. */
+SP_FN float lbs_lobe_sub(const LbsParams *p, int skin_on, const LbState *s, LbV wi, const float nm[SP_NWL], int i) {
+    float l = nm[lbs_dispersive(p) ? 0 : i];
+    float loss = lbs_skin_ang_loss(p, skin_on, s, wi, l, i);
+    float a = p->fluor_yield > 0.0f ? lbs_absorb(p, l) : 0.0f;
+    return loss + a * (lbs_diffuse_cos(s, wi, i) - loss);
+}
+
+/* The cosine lobe after the skin angular factor (what fluorescence absorbs from). */
+SP_FN float lbs_lobe_cos(const LbsParams *p, int skin_on, const LbState *s, LbV wi, float nm, int i) {
+    return lbs_diffuse_cos(s, wi, i) - lbs_skin_ang_loss(p, skin_on, s, wi, nm, i);
+}
+
 /* value * |cos| per wavelength into out[3] (first term of the fluorescence formula) and the
  * sampling density. wo, wi in the outward-normal frame. */
 SP_FN float lbs_eval(const LbsParams *p, LbV wo, LbV wi, const float nm[SP_NWL], float out[3]) {
@@ -108,9 +135,8 @@ SP_FN float lbs_eval(const LbsParams *p, LbV wo, LbV wi, const float nm[SP_NWL],
     if (!lb_prepare(&q, wo, &s)) { out[0] = out[1] = out[2] = 0.0f; return 0.0f; }
     if (s.inside) wi.z = -wi.z;
     float pdf = lb_eval_local(&s, wi, out, 0);
-    if (p->fluor_yield > 0.0f)
-        for (int i = 0; i < 3; ++i)
-            out[i] -= lbs_absorb(p, nm[lbs_dispersive(p) ? 0 : i]) * lbs_diffuse_cos(&s, wi, i);
+    if (p->fluor_yield > 0.0f || p->skin.weight > 0.0f)
+        for (int i = 0; i < 3; ++i) out[i] -= lbs_lobe_sub(p, 1, &s, wi, nm, i);
     return pdf;
 }
 
@@ -121,14 +147,12 @@ SP_FN int lbs_sample(const LbsParams *p, LbV wo, float r0, float r1, float r2, f
     LbParams q;
     lbs_lane_params(p, nm, &q);
     if (!lb_sample(&q, wo, r0, r1, r2, r3, seed, out)) return 0;
-    if (p->fluor_yield > 0.0f && !out->delta && !out->transmitted && out->pdf > 0.0f) {
+    if ((p->fluor_yield > 0.0f || p->skin.weight > 0.0f) && !out->delta && !out->transmitted && out->pdf > 0.0f) {
         LbState s;
         lb_prepare(&q, wo, &s);
         LbV wl = out->wi;
         if (s.inside) wl.z = -wl.z;
-        for (int i = 0; i < 3; ++i)
-            out->weight[i] -= lbs_absorb(p, nm[lbs_dispersive(p) ? 0 : i]) *
-                              lbs_diffuse_cos(&s, wl, i) / out->pdf;
+        for (int i = 0; i < 3; ++i) out->weight[i] -= lbs_lobe_sub(p, 1, &s, wl, nm, i) / out->pdf;
     }
     return 1;
 }
@@ -153,7 +177,7 @@ SP_FN float lbs_fluor_kernel(const LbsParams *p, LbV wo, LbV wi, float nm_in, fl
     if (!lb_prepare(&q, wo, &s)) return 0.0f;
     if (s.inside) wi.z = -wi.z;
     return p->fluor_yield * lbs_fluor_emission(p, nm_out) * lbs_absorb(p, nm_in) *
-           lbs_diffuse_cos(&s, wi, 0);
+           lbs_lobe_cos(p, 1, &s, wi, nm_in, 0);
 }
 
 /* Emission wavelength with density E: inverse CDF over the 1 nm cells, uniform inside a cell.

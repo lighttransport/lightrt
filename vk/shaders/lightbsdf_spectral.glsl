@@ -79,6 +79,25 @@ vec3 lbs_diffuse_cos(LbState s, vec3 wi) {
   return wi.z > 0.0 ? s.w.coat_through * s.w.diffuse * (wi.z / LB_PI) : vec3(0.0);
 }
 
+// What the skin angular factor removes from the cosine lobe (lightbsdf_spectral.h lbs_skin_ang_loss).
+vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
+  if (!(p.skin.weight > 0.0) || !(wi.z > 0.0)) return vec3(0.0);
+  bool disp = lbs_dispersive(p);
+  float m = lb_clamp01(s.p.metalness), tw = lb_clamp01(s.p.transmission_weight);
+  float k = (1.0 - m) * (1.0 - tw) * s.w.spec_through * lb_clamp01(s.p.subsurface_weight) * lbs_skin_c01(p.skin.weight);
+  vec3 share = k * vec3(lbs_skin_albedo(p.skin, nm.x), lbs_skin_albedo(p.skin, disp ? nm.x : nm.y),
+                        lbs_skin_albedo(p.skin, disp ? nm.x : nm.z));
+  share = min(share, s.w.diffuse);
+  float g = lbs_skin_angular(s.v.z) * lbs_skin_angular(wi.z);
+  return (1.0 - g) * s.w.coat_through * share * (wi.z / LB_PI);
+}
+// Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).
+vec3 lbs_lobe_sub(LbsParams p, LbState s, vec3 wi, vec3 nm) {
+  vec3 loss = lbs_skin_ang_loss(p, s, wi, nm);
+  vec3 a = p.fluor_yield > 0.0 ? lbs_absorb3(p, nm) : vec3(0.0);
+  return loss + a * (lbs_diffuse_cos(s, wi) - loss);
+}
+
 // value * |cos| per wavelength and the sampling density; wo, wi in the outward-normal frame.
 float lbs_eval(LbsParams p, vec3 wo, vec3 wi, vec3 nm, out vec3 value) {
   LbParams q = lbs_lane_params(p, nm);
@@ -87,7 +106,7 @@ float lbs_eval(LbsParams p, vec3 wo, vec3 wi, vec3 nm, out vec3 value) {
   if (!lb_prepare(q, wo, s)) return 0.0;
   if (s.inside) wi.z = -wi.z;
   float pdf = lb_eval_local(s, wi, value);
-  if (p.fluor_yield > 0.0) value -= lbs_absorb3(p, nm) * lbs_diffuse_cos(s, wi);
+  if (p.fluor_yield > 0.0 || p.skin.weight > 0.0) value -= lbs_lobe_sub(p, s, wi, nm);
   return pdf;
 }
 
@@ -95,12 +114,12 @@ bool lbs_sample(LbsParams p, vec3 wo, vec4 r, uint seed, vec3 nm, out vec3 wi, o
                 out float pdf, out bool transmitted, out bool delta) {
   LbParams q = lbs_lane_params(p, nm);
   if (!lb_sample(q, wo, r, seed, wi, weight, pdf, transmitted, delta)) return false;
-  if (p.fluor_yield > 0.0 && !delta && !transmitted && pdf > 0.0) {
+  if ((p.fluor_yield > 0.0 || p.skin.weight > 0.0) && !delta && !transmitted && pdf > 0.0) {
     LbState s;
     lb_prepare(q, wo, s);
     vec3 wl = wi;
     if (s.inside) wl.z = -wl.z;
-    weight -= lbs_absorb3(p, nm) * lbs_diffuse_cos(s, wl) / pdf;
+    weight -= lbs_lobe_sub(p, s, wl, nm) / pdf;
   }
   return true;
 }
@@ -117,5 +136,5 @@ float lbs_fluor_kernel(LbsParams p, vec3 wo, vec3 wi, float nm_in, float nm_out)
   LbState s;
   if (!lb_prepare(q, wo, s)) return 0.0;
   if (s.inside) wi.z = -wi.z;
-  return p.fluor_yield * lbs_fluor_emission(p, nm_out) * lbs_absorb(p, nm_in) * lbs_diffuse_cos(s, wi).x;
+  return p.fluor_yield * lbs_fluor_emission(p, nm_out) * lbs_absorb(p, nm_in) * (lbs_diffuse_cos(s, wi) - lbs_skin_ang_loss(p, s, wi, vec3(nm_in))).x;
 }

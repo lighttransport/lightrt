@@ -6,6 +6,8 @@
  *  4. skin.weight = 0 leaves the lane parameters bit-identical, whatever the skin fields hold
  *  5. skin.weight = 1 puts the model albedo into the subsurface colour of every hero lane
  *  6. a skin material through lbs_eval stays finite and below the Lambert bound
+ *  7. the angular factor: a pure skin lobe is the cosine lobe times f(mu_o) f(mu_i) (symmetric); sampled
+ *     weights equal eval / pdf; directional albedo never above the albedo, 85 degrees at the MC value
  */
 #include <math.h>
 #include <stdint.h>
@@ -98,8 +100,61 @@ static void t_weight(void) {
     CHECK(out[2] > out[0], "skin should be redder than blue: %g %g", out[2], out[0]);
 }
 
+static void t_angular(void) {
+    LbsParams p;
+    memset(&p, 0, sizeof p);
+    p.subsurface_weight = 1; p.specular_ior = 1.4f; p.coat_ior = 1.6f; p.specular_roughness = 0.4f;
+    sp_s8_flat(0.3f, p.subsurface_color); sp_s8_flat(1.0f, p.transmission_color); sp_s8_flat(1.0f, p.coat_color);
+    p.skin = mk(0.08f, 0.9f, 60, 0.02f, 0.75f); p.skin.weight = 1.0f;
+    const float nm[3] = {450.0f, 550.0f, 650.0f};
+    /* pure skin (weight 1): the lobe is the unchanged cosine lobe times f(mu_o) f(mu_i) */
+    float worst = 0.0f;
+    for (int k = 0; k < 200; ++k) {
+        float co = 0.02f + 0.98f * rnd(), ci = 0.02f + 0.98f * rnd(), ph = 6.2831853f * rnd();
+        LbV wo = lb_v(sqrtf(1 - co * co), 0, co), wi = lb_v(sqrtf(1 - ci * ci) * cosf(ph), sqrtf(1 - ci * ci) * sinf(ph), ci);
+        float a[3];
+        lbs_eval(&p, wo, wi, nm, a);
+        LbParams q; LbState s;
+        lbs_lane_params(&p, nm, &q); lb_prepare(&q, wo, &s);
+        float spec[3], tmp[3]; /* the specular part: eval of the same state minus its cosine lobe */
+        lb_eval_local(&s, wi, tmp, spec);
+        for (int i = 0; i < 3; ++i) {
+            float e = (tmp[i] - spec[i]) + lbs_diffuse_cos(&s, wi, i) * lbs_skin_angular(co) * lbs_skin_angular(ci);
+            worst = fmaxf(worst, fabsf(a[i] - e) / e);
+        }
+    }
+    CHECK(worst < 1e-5f, "lobe shape off by %g", worst);
+    float f0 = lbs_skin_angular(1.0f);
+    CHECK(fabsf(lbs_skin_angular(cosf(85.0f * 3.14159265f / 180.0f)) / f0 - 0.431f / 0.590f) < 2e-3f, "85 deg factor");
+    CHECK(fabsf(lbs_skin_angular(cosf(50.0f * 3.14159265f / 180.0f)) / f0 - 1.0f) < 2e-3f, "50 deg factor");
+    double mean = 0.0; /* cosine-weighted mean 1 (midpoint rule) */
+    for (int k = 0; k < 100000; ++k) { double mu = (k + 0.5) / 100000.0; mean += 2.0 * mu * lbs_skin_angular((float)mu) / 100000.0; }
+    CHECK(fabs(mean - 1.0) < 1e-5, "cosine-weighted mean %g", mean);
+    /* with specular and coat on: sampled weight = eval / pdf, directional albedo below the albedo */
+    p.specular_weight = 1.0f; p.coat_weight = 0.3f; p.coat_roughness = 0.2f;
+    for (int d = 0; d < 4; ++d) {
+        float co = d == 0 ? 1.0f : d == 1 ? 0.7f : d == 2 ? 0.3f : 0.08f;
+        LbV wo = lb_v(sqrtf(1 - co * co), 0, co);
+        double alb[3] = {0, 0, 0};
+        int n = 200000, bad = 0;
+        for (int k = 0; k < n; ++k) {
+            LbSample s;
+            if (!lbs_sample(&p, wo, rnd(), rnd(), rnd(), rnd(), (uint32_t)k, nm, &s)) continue;
+            for (int i = 0; i < 3; ++i) alb[i] += s.weight[i];
+            if (!s.delta && !s.transmitted && s.pdf > 0.0f && k % 50 == 0) {
+                float o[3]; float pdf = lbs_eval(&p, wo, s.wi, nm, o);
+                for (int i = 0; i < 3; ++i)
+                    if (fabsf(o[i] / pdf - s.weight[i]) > 1e-4f * (1.0f + fabsf(s.weight[i]))) ++bad;
+            }
+        }
+        CHECK(bad == 0, "mu %g: %d sampled weights differ from eval/pdf", co, bad);
+        for (int i = 0; i < 3; ++i)
+            CHECK(alb[i] / n <= 1.0 + 0.01, "mu %g lane %d directional albedo %g", co, i, alb[i] / n);
+    }
+}
+
 int main(void) {
-    t_vs_mc(); t_range_and_monotone(); t_weight();
+    t_vs_mc(); t_range_and_monotone(); t_weight(); t_angular();
     printf("%d failures\n", fails);
     return fails != 0;
 }

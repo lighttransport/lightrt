@@ -81,4 +81,16 @@ SP_FN float lbs_skin_albedo(const LbsSkin *s, float nm) {
     return lbs_skin_albedo_tv(tau, v);
 }
 
+/* Angular factor of the skin lobe, f(mu) = (1 - a (1 - mu)^10) / (1 - a / 66): its cosine-weighted mean
+ * (int 2 mu f dmu) is 1, so the lobe's albedo under diffuse light stays the model albedo the calibration fits,
+ * and f <= 1 / (1 - a / 66) = 1.0103. The lobe is multiplied by f(mu_i) f(mu_o) (reciprocal); a = 0.671 makes
+ * its grazing value at 85 degrees, relative to normal incidence, match the layered MC (lightusd-assets
+ * skin/reports/angular_probe.md) and leaves the 0-50 degree ratios unchanged within 0.1%. The skin albedo is
+ * at most R0 = 0.807, so albedo * f <= 0.816: no energy is created (LightBsdfSkin.skin_angular_energy). */
+#define LBS_SKIN_ANG_A 0.671f
+SP_FN float lbs_skin_angular(float mu) {
+    float x = 1.0f - lbs_skin_c01(mu), x2 = x * x, x4 = x2 * x2;
+    return (1.0f - LBS_SKIN_ANG_A * x4 * x4 * x2) * (1.0f / (1.0f - LBS_SKIN_ANG_A / 66.0f));
+}
+
 #endif

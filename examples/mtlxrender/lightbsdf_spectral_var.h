@@ -48,9 +48,8 @@ SP_FN float spec_eval_local(const SpecSurface *s, LbV wo, LbV wi, const float nm
     if (!lb_prepare(&q, wo, &st)) return 0.0f;
     if (st.inside) wi.z = -wi.z;
     float pdf = lb_eval_local(&st, wi, out, 0);
-    if (s->lp.fluor_yield > 0.0f)
-        for (int i = 0; i < 3; ++i)
-            out[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, wi, i);
+    if (s->lp.fluor_yield > 0.0f || s->lp.skin.weight > 0.0f)
+        for (int i = 0; i < 3; ++i) out[i] -= lbs_lobe_sub(&s->lp, !s->use_var[SPEC_SUBSURFACE], &st, wi, nm, i);
     return pdf;
 }
 
@@ -59,13 +58,13 @@ SP_FN int spec_sample_local(const SpecSurface *s, LbV wo, float r0, float r1, fl
     LbParams q;
     spec_lane_params(s, nm, &q);
     if (!lb_sample(&q, wo, r0, r1, r2, r3, seed, out)) return 0;
-    if (s->lp.fluor_yield > 0.0f && !out->delta && !out->transmitted && out->pdf > 0.0f) {
+    if ((s->lp.fluor_yield > 0.0f || s->lp.skin.weight > 0.0f) && !out->delta && !out->transmitted && out->pdf > 0.0f) {
         LbState st;
         lb_prepare(&q, wo, &st);
         LbV wl = out->wi;
         if (st.inside) wl.z = -wl.z;
         for (int i = 0; i < 3; ++i)
-            out->weight[i] -= lbs_absorb(&s->lp, nm[lbs_dispersive(&s->lp) ? 0 : i]) * lbs_diffuse_cos(&st, wl, i) / out->pdf;
+            out->weight[i] -= lbs_lobe_sub(&s->lp, !s->use_var[SPEC_SUBSURFACE], &st, wl, nm, i) / out->pdf;
     }
     return 1;
 }
@@ -83,7 +82,7 @@ SP_FN float spec_fluor_phi(const LbsParams *p, LbV wo, LbV wi, const float *ligh
         if (!lb_prepare(&q, wo, &st)) continue;
         LbV l = wi;
         if (st.inside) l.z = -l.z;
-        phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm) * lbs_diffuse_cos(&st, l, 0)) * light[(int)(nm - SP_LAMBDA_MIN)];
+        phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm) * lbs_lobe_cos(p, 1, &st, l, nm, 0)) * light[(int)(nm - SP_LAMBDA_MIN)];
     }
     return (float)phi;
 }
