@@ -1,5 +1,5 @@
 /* Prints inputs and outputs (hex floats) of the compiled skin profile anchoring (lbs_skin_basis),
- * lbs_strip_pass, lbs_coat_skin_through and lbs_skin_f0 at random floats, for
+ * the whole lbs_skin_profile, lbs_strip_pass, lbs_coat_skin_through and lbs_skin_f0 at random floats, for
  * lightusd-assets/skin/scripts/check_lean_compiled.py, which replays them through the Lean
  * binary32 evaluators of LightBsdfSkinCompiled. usage: skin_compiled_dump [n] [seed] */
 #include <stdio.h>
@@ -44,6 +44,14 @@ int main(int argc, char **argv) {
         p.coat_weight = i % 4 == 0 ? 0.0f : rnd(); p.coat_ior = 1.0f + 2.2f * rnd();
         printf("F %a %a %a %a %a\n", lb_ior(p.specular_ior), lb_ior(p.coat_ior), lb_clamp01(p.specular_weight),
                lb_clamp01(p.coat_weight), lbs_skin_f0(&p));
+    }
+    static const float rk[] = {0.0f, 0.2f, 0.4f, 1.0f};
+    for (int i = 0; i < n; ++i) {   /* whole profile: regression, knot intervals and their edges */
+        float tau = i % 4 == 0 ? 1000.0f * rnd() : 4.0f * rnd(), v = rnd();
+        float rho = i % 8 == 0 ? 1e-6f + rnd() * 1e-3f : 1e-3f + rnd();
+        float r = i % 5 == 4 ? rk[(i / 5) % 4] : rnd();
+        float mi = i % 8 == 0 ? 0.0f : rnd(), mo = i % 8 == 1 ? 1.0f : rnd();
+        printf("P %a %a %a %a %a %a %a\n", tau, v, rho, r, mi, mo, lbs_skin_profile(tau, v, rho, r, mi, mo));
     }
     return 0;
 }
