@@ -99,17 +99,24 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
     return wi.z > 0.0f ? s->w.coat_through[i] * s->w.diffuse[i] * (wi.z / LB_PI) : 0.0f;
 }
 
-/* What the skin angular factor removes from the cosine lobe (negative where f(mu_o) f(mu_i) > 1, near
- * normal), value * cos, channel i at wavelength nm: (1 - f(mu_o) f(mu_i)) times the skin share of w.diffuse (the skin weight times the skin albedo, through
- * the same metal / transmission / specular / coat factors). 0 when skin is off or not mixed in. */
+/* Replace only the skin share of the original view-weighted diffuse term.
+ * Target the normal layer transmission times the calibrated angular profile,
+ * bounded pointwise by BOTH directions' available diffuse budgets. The
+ * signed difference is shared by eval, sample and fluorescence. */
 SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s, LbV wi, float nm, int i) {
     if (!skin_on || !(p->skin.weight > 0.0f) || !(wi.z > 0.0f)) return 0.0f;
     float m = lb_clamp01(s->p.base_metalness), tw = lb_clamp01(s->p.transmission_weight);
-    float share = (1.0f - m) * (1.0f - tw) * s->w.spec_through * lb_clamp01(s->p.subsurface_weight) *
-                  lbs_skin_c01(p->skin.weight) * lbs_skin_albedo(&p->skin, nm);
-    share = fminf(share, s->w.diffuse[i]);
+    float k = (1.0f - m) * (1.0f - tw) * lb_clamp01(s->p.subsurface_weight) * lbs_skin_c01(p->skin.weight);
+    if (!(k > 0.0f)) return 0.0f;
+    LbWeights in_w = lb_weights(&s->p, wi.z), normal = lb_weights(&s->p, 1.0f);
+    float ti = in_w.spec_through * in_w.coat_through[i];
+    float to = s->w.spec_through * s->w.coat_through[i];
+    float tn = normal.spec_through * normal.coat_through[i];
+    float rho = lbs_skin_albedo(&p->skin, nm);
     float g = lbs_skin_angular(s->v.z) * lbs_skin_angular(wi.z);
-    return (1.0f - g) * s->w.coat_through[i] * share * (wi.z / LB_PI);
+    float old = fminf(k * rho * s->w.spec_through, s->w.diffuse[i]) * s->w.coat_through[i];
+    float skin = k * fminf(fminf(ti, to), tn * rho * g);
+    return (old - skin) * (wi.z / LB_PI);
 }
 
 /* Total subtracted from the cosine lobe of lane i: the skin angular loss, then the fluorescent

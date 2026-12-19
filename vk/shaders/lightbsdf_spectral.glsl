@@ -84,12 +84,17 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
   if (!(p.skin.weight > 0.0) || !(wi.z > 0.0)) return vec3(0.0);
   bool disp = lbs_dispersive(p);
   float m = lb_clamp01(s.p.metalness), tw = lb_clamp01(s.p.transmission_weight);
-  float k = (1.0 - m) * (1.0 - tw) * s.w.spec_through * lb_clamp01(s.p.subsurface_weight) * lbs_skin_c01(p.skin.weight);
-  vec3 share = k * vec3(lbs_skin_albedo(p.skin, nm.x), lbs_skin_albedo(p.skin, disp ? nm.x : nm.y),
-                        lbs_skin_albedo(p.skin, disp ? nm.x : nm.z));
-  share = min(share, s.w.diffuse);
+  float k = (1.0 - m) * (1.0 - tw) * lb_clamp01(s.p.subsurface_weight) * lbs_skin_c01(p.skin.weight);
+  if (!(k > 0.0)) return vec3(0.0);
+  LbWeights in_w = lb_weights(s.p, wi.z), normal = lb_weights(s.p, 1.0);
+  vec3 ti = in_w.spec_through * in_w.coat_through;
+  vec3 to = s.w.spec_through * s.w.coat_through;
+  vec3 tn = normal.spec_through * normal.coat_through;
+  vec3 rho = vec3(lbs_skin_albedo(p.skin, nm.x), lbs_skin_albedo(p.skin, disp ? nm.x : nm.y),
+                  lbs_skin_albedo(p.skin, disp ? nm.x : nm.z));
   float g = lbs_skin_angular(s.v.z) * lbs_skin_angular(wi.z);
-  return (1.0 - g) * s.w.coat_through * share * (wi.z / LB_PI);
+  vec3 old = min(k * rho * s.w.spec_through, s.w.diffuse) * s.w.coat_through;
+  return (old - k * min(min(ti, to), tn * rho * g)) * (wi.z / LB_PI);
 }
 // Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).
 vec3 lbs_lobe_sub(LbsParams p, LbState s, vec3 wi, vec3 nm) {

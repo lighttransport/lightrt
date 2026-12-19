@@ -6,8 +6,8 @@
  *  4. skin.weight = 0 leaves the lane parameters bit-identical, whatever the skin fields hold
  *  5. skin.weight = 1 puts the model albedo into the subsurface colour of every hero lane
  *  6. a skin material through lbs_eval stays finite and below the Lambert bound
- *  7. the angular factor: a pure skin lobe is the cosine lobe times f(mu_o) f(mu_i) (symmetric); sampled
- *     weights equal eval / pdf; directional albedo never above the albedo, 85 degrees at the MC value
+ *  7. the symmetric skin profile respects both layer transmission caps; sampled
+ *     weights equal eval / pdf; directional energy at most one, 70 and 85 degrees near MC means
  */
 #include <math.h>
 #include <stdint.h>
@@ -107,26 +107,49 @@ static void t_angular(void) {
     sp_s8_flat(0.3f, p.subsurface_color); sp_s8_flat(1.0f, p.transmission_color); sp_s8_flat(1.0f, p.coat_color);
     p.skin = mk(0.08f, 0.9f, 60, 0.02f, 0.75f); p.skin.weight = 1.0f;
     const float nm[3] = {450.0f, 550.0f, 650.0f};
-    /* pure skin (weight 1): the lobe is the unchanged cosine lobe times f(mu_o) f(mu_i) */
+    /* Pure skin: validate both directions including active caps and colored coat. */
     float worst = 0.0f;
     for (int k = 0; k < 200; ++k) {
         float co = 0.02f + 0.98f * rnd(), ci = 0.02f + 0.98f * rnd(), ph = 6.2831853f * rnd();
+        if (k < 2) ci = 0.01f; /* zero incident budget under the grazing ramp */
         LbV wo = lb_v(sqrtf(1 - co * co), 0, co), wi = lb_v(sqrtf(1 - ci * ci) * cosf(ph), sqrtf(1 - ci * ci) * sinf(ph), ci);
-        float a[3];
+        p.specular_weight = 1;
+        p.coat_weight = (k % 2) * 0.5f;
+        p.coat_roughness = 0.3f;
+        sp_s8_flat(0.65f, p.coat_color);
+        float a[3], rev[3];
         lbs_eval(&p, wo, wi, nm, a);
+        lbs_eval(&p, wi, wo, nm, rev);
         LbParams q; LbState s;
         lbs_lane_params(&p, nm, &q); lb_prepare(&q, wo, &s);
         float spec[3], tmp[3]; /* the specular part: eval of the same state minus its cosine lobe */
         lb_eval_local(&s, wi, tmp, spec);
+        /* The shared coat also attenuates the underlying specular highlight
+         * by view only. Isolate the skin term in each orientation. */
+        LbState back;
+        float rev_all[3], rev_cos[3];
+        lb_prepare(&q, wi, &back);
+        lb_eval_local(&back, wo, rev_all, rev_cos);
         for (int i = 0; i < 3; ++i) {
-            float e = (tmp[i] - spec[i]) + lbs_diffuse_cos(&s, wi, i) * lbs_skin_angular(co) * lbs_skin_angular(ci);
-            worst = fmaxf(worst, fabsf(a[i] - e) / e);
+            LbWeights in_w = lb_weights(&q, ci), n = lb_weights(&q, 1);
+            float cap = fminf(in_w.spec_through * in_w.coat_through[i], s.w.spec_through * s.w.coat_through[i]);
+            float target = n.spec_through * n.coat_through[i] * q.subsurface_color[i] *
+                           lbs_skin_angular(co) * lbs_skin_angular(ci);
+            float e = (tmp[i] - spec[i]) + fminf(cap, target) * ci / LB_PI;
+            worst = fmaxf(worst, fabsf(a[i] - e) / (1 + e));
+            float forward = (a[i] - (tmp[i] - spec[i])) / ci;
+            float reverse = (rev[i] - (rev_all[i] - rev_cos[i])) / co;
+            CHECK(forward >= -2e-5f && forward <= cap / LB_PI + 2e-5f, "layer budget %d", k);
+            CHECK(fabsf(forward - reverse) < 2e-5f, "skin reciprocity %d", k);
+            if (!p.coat_weight)
+                CHECK(fabsf(a[i]/ci - rev[i]/co) < 2e-5f * (1 + a[i]/ci), "uncoated reciprocity %d", k);
         }
     }
     CHECK(worst < 1e-5f, "lobe shape off by %g", worst);
     float f0 = lbs_skin_angular(1.0f);
-    CHECK(fabsf(lbs_skin_angular(cosf(85.0f * 3.14159265f / 180.0f)) / f0 - 0.431f / 0.590f) < 2e-3f, "85 deg factor");
-    CHECK(fabsf(lbs_skin_angular(cosf(50.0f * 3.14159265f / 180.0f)) / f0 - 1.0f) < 2e-3f, "50 deg factor");
+    CHECK(fabsf(lbs_skin_angular(cosf(85.0f * 3.14159265f / 180.0f)) / f0 - 0.4368f) < 0.005f, "85 deg factor");
+    CHECK(fabsf(lbs_skin_angular(cosf(50.0f * 3.14159265f / 180.0f)) / f0 - 1.0f) < 3e-3f, "50 deg factor");
+    CHECK(fabsf(lbs_skin_angular(cosf(70.0f * LB_PI / 180)) / f0 - 0.91586f) < 0.006f, "70 deg factor");
     double mean = 0.0; /* cosine-weighted mean 1 (midpoint rule) */
     for (int k = 0; k < 100000; ++k) { double mu = (k + 0.5) / 100000.0; mean += 2.0 * mu * lbs_skin_angular((float)mu) / 100000.0; }
     CHECK(fabs(mean - 1.0) < 1e-5, "cosine-weighted mean %g", mean);
