@@ -148,6 +148,8 @@ static void hair_params(const MtlxNode *n, LhParams *p) {
     p->medulla_melanin = in_float(n, "medulla_melanin", 0.2f);
     p->voids = in_float(n, "voids", 0.0f);
     p->g = in_float(n, "scatter_anisotropy", 0.4f);
+    p->aspect = in_float(n, "aspect", 1.0f);
+    p->facet_shifts = in_float(n, "facet_shifts", 0.0f) != 0.0f;
     p->ior = in_float(n, "ior", 1.55f);
     p->cuticle = in_float(n, "cuticle_angle", 0.5f);
     const MtlxInput *in;
@@ -384,6 +386,18 @@ static void skin_split(const SpecSurface *sf, SpecSurface *noss) {
     noss->any_var = noss->use_var[0] || noss->use_var[1] || noss->use_var[2] || noss->use_var[3];
 }
 
+/* Ray leaving a hair hit. Ribbons: the usual offset. Tubes of radius r: start where the direction leaves the
+ * fiber (chord of the circle through the hit point, radial normal Ns), so a fiber scatters once per visit. */
+static lrt_ray hair_ray(v3 P, v3 Ns, v3 Ng, v3 T, v3 d, float r, float tmax) {
+    if (r <= 0.0f) return pt_make_ray(P, d, Ng, tmax);
+    v3 dp = v3_sub(d, v3_scale(T, v3_dot(d, T)));
+    v3 n = v3_sub(Ns, v3_scale(T, v3_dot(Ns, T)));
+    float nl = sqrtf(v3_dot(n, n)), dd = v3_dot(dp, dp);
+    float t = 0.0f;
+    if (nl > 1e-6f && dd > 1e-8f) t = fmaxf(0.0f, -2.0f * r * v3_dot(v3_scale(n, 1.0f / nl), dp) / dd);
+    return pt_make_ray(v3_add(P, v3_scale(d, t * 1.02f)), d, Ng, tmax);
+}
+
 static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float pdfw[3], pcg32 *rng,
                      MtlxValue *memo, char *memo_done, int *collapsed_out) {
     const RenderConfig *cfg = j->cfg;
@@ -421,8 +435,12 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             const LhParams *hp = &sh->nodes[hi.surface_node].hair;
             v3 Tv = v3_normalize(hi.dpdu);
             double T3[3] = {Tv.x, Tv.y, Tv.z}, o3[3] = {wo.x, wo.y, wo.z};
-            LhGeo G = lh_geometry(hp, T3, o3, 2.0 * hi.uv[1] - 1.0);
+            const float tube_r = cfg->hair_tube_radius;
+            double hN[3] = {hi.Ns.x, hi.Ns.y, hi.Ns.z};
+            LhGeo G = lh_geometry(hp, T3, o3, tube_r > 0.0f ? lh_offset_from_normal(T3, hN, o3) : 2.0 * hi.uv[1] - 1.0);
             if (!G.ok) break;
+            /* a ray leaving the fiber: from a tube, start past the fiber's own chord */
+#define HAIR_RAY(dirv, tmax_) hair_ray(hi.P, hi.Ns, hi.Ng, Tv, (dirv), tube_r, (tmax_))
             { /* NEE: environment */
                 v3 wi_l; float pdf_l;
                 v3 Lrgb = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_l, &pdf_l);
@@ -431,7 +449,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                     float f[3];
                     float pdf_b = (float)lh_eval(hp, &G, i3, nm, 3, f);
                     if (pdf_b > 0.0f && f[0] + f[1] + f[2] > 0.0f) {
-                        lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
+                        lrt_ray sr = HAIR_RAY(wi_l, 1e30f);
                         if (!lrt_tri_occluded1(s->bvh, &sr)) {
                             float L[3], w = pt_mis_power(pdf_l, pdf_b);
                             lift(sh->env_tab, Lrgb, nm, L);
@@ -446,7 +464,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 float f[3];
                 lh_eval(hp, &G, i3, nm, 3, f);
                 if (f[0] + f[1] + f[2] > 0.0f) {
-                    lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
+                    lrt_ray sr = HAIR_RAY(wi_s, 1e30f);
                     if (!lrt_tri_occluded1(s->bvh, &sr)) {
                         float L[3];
                         lift(sh->env_tab, cfg->sun.radiance, nm, L);
@@ -469,7 +487,8 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 for (int i = 0; i < 3; ++i) thr[i] /= q;
             }
             v3 wi = v3_make((float)wi3[0], (float)wi3[1], (float)wi3[2]);
-            ray = pt_make_ray(hi.P, wi, hi.Ng, 1e30f);
+            ray = HAIR_RAY(wi, 1e30f);
+#undef HAIR_RAY
             continue;
         }
         ctx.V = wo;

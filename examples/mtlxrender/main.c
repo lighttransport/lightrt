@@ -138,6 +138,7 @@ static void usage(const char *prog) {
         "  --light-spectrum S     spectrum of env and sun: D65 (default), D50, A, E, F1, F2, F7, F11,\n"
         "                         blackbody:<kelvin>\n"
         "  --exposure <f>         PNG tonemap exposure (default 1)\n"
+        "  --hair-tubes <r>       light_hair_bsdf geometry is tubes of radius r (h from the normal); default ribbons\n"
         "  --sss-walk             enable random-walk subsurface scattering (with --spectral: skin diffusion by the model exit radius)\n"
         "  --hq                   high-quality SBVH build\n"
         "  --cam-yaw <deg> --cam-pitch <deg> --cam-dist <f>   orbit camera\n"
@@ -159,6 +160,7 @@ int main(int argc, char **argv) {
     const char *gltf_path = NULL, *obj_path = NULL, *mtlx_path = NULL;
     const char *out_path = "chess.exr", *png_path = NULL, *env_path = NULL;
     const char *srgb_path = NULL; /* plain linear->sRGB PNG (no ACES) for verify harness */
+    float hair_tube_radius = 0.0f;
     int W = 800, H = 600, spp = 64, bounces = 8, threads = 0, hq = 0, sss_walk = 0, sky = 0;
     int pixel_filter_tent = 0;
     int hide_env_bg = 0; /* black background, env still lights (for verify harness) */
@@ -242,6 +244,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--spectral-stats")) spectral_stats = 1;
         else if (!strcmp(a, "--exposure")) exposure = (float)atof(NEXT);
         else if (!strcmp(a, "--sss-walk")) sss_walk = 1;
+        else if (!strcmp(a, "--hair-tubes")) hair_tube_radius = (float)atof(NEXT);
         else if (!strcmp(a, "--hq")) hq = 1;
         else if (!strcmp(a, "--cam-yaw")) cam_yaw = (float)atof(NEXT);
         else if (!strcmp(a, "--cam-pitch")) cam_pitch = (float)atof(NEXT);
@@ -325,6 +328,7 @@ int main(int argc, char **argv) {
     cfg.width = W; cfg.height = H; cfg.spp = spp; cfg.max_bounces = bounces;
     cfg.nthreads = threads > 0 ? threads : (int)cpu_count();
     cfg.sss_walk = sss_walk; cfg.seed = 12345u;
+    cfg.hair_tube_radius = hair_tube_radius;
     cfg.hide_env_bg = hide_env_bg;
     cfg.pixel_filter_tent = pixel_filter_tent;
 

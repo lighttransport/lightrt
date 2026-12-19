@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../vk/shaders/light_hair.glsl"
 // Replays LightHairBSDF cases: in[40 i ..] = ior vR sR vTT sTT vTRT sTRT cuticle eu ph dye[9] medulla
-// medulla_scatter medulla_melanin voids g | T[3] wo[3] wi[3] h nm[3]; out[4 i ..] = value[3], pdf.
+// medulla_scatter medulla_melanin voids g | T[3] wo[3] wi[3] h nm[3] aspect facet_shifts; out[4 i ..] = value[3], pdf.
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) readonly buffer In { float in_[]; };
 layout(binding = 1, std430) writeonly buffer Out { float out_[]; };
@@ -16,7 +16,7 @@ void main() {
   p.eumelanin = in_[b + 8u]; p.pheomelanin = in_[b + 9u];
   for (int k = 0; k < 9; ++k) p.dye[k] = in_[b + 10u + uint(k)];
   p.medulla = in_[b + 19u]; p.medulla_scatter = in_[b + 20u]; p.medulla_melanin = in_[b + 21u];
-  p.voids = in_[b + 22u]; p.g = in_[b + 23u];
+  p.voids = in_[b + 22u]; p.g = in_[b + 23u]; p.aspect = in_[b + 37u]; p.facet_shifts = in_[b + 38u] != 0.0;
   vec3 T = vec3(in_[b + 24u], in_[b + 25u], in_[b + 26u]), wo = vec3(in_[b + 27u], in_[b + 28u], in_[b + 29u]);
   vec3 wi = vec3(in_[b + 30u], in_[b + 31u], in_[b + 32u]);
   float h = in_[b + 33u];
@@ -32,7 +32,7 @@ void main() {
     float Phi = 2.0 * G.gammaT - 2.0 * G.gammaO + LH_PI;
     float n1 = lh_logistic(lh_wrap(phi - Phi), p.sTT * sqrt(LH_PI / 8.0));
     float a[5];
-    lh_lobes(p, lh_sigma_a(p, nm.x), G.f, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
+    lh_lobes(p, lh_sigma_a(p, nm.x), G.f, G.f2, G.cg, G.sg, G.cosT, a);
     out_[i * 4u] = m1; out_[i * 4u + 1u] = n1; out_[i * 4u + 2u] = a[1]; out_[i * 4u + 3u] = lh_wrap(phi - Phi);
   }
 #elif defined(LH_DEBUG_ANGLES)

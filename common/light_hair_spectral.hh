@@ -42,7 +42,29 @@ struct Params {
   double medulla_melanin = 0.2; // medulla absorption as a share of the cortex absorption
   double voids = 0.0;           // cortex void scattering per radius (grey hair)
   double g = 0.4;               // anisotropy of the scatterers
+  double aspect = 1.0;          // cross-section aspect b in (0, 1] at equal area (1: round, chiang_hair_bsdf)
+  bool facet_shifts = false;    // cuticle shifts calibrated to tilted facets instead of chiang_hair_bsdf's
 };
+
+// Internal Fresnel of an elliptical fiber (lightusd-assets hair/reports/fit_ellipse.md): internal reflections
+// happen at steeper angles, f2 = min(1, f + K (1 - b)^Q (1 + R sin^2 theta_o) (1 - f)); f2 = f when round.
+inline double internalFresnel(const Params &p, double f, double so) {
+  const double b = std::fmin(1.0, std::fmax(0.3, p.aspect));
+  if (b >= 1.0) return f;
+  return std::fmin(1.0, f + LH_ECC_K * std::pow(1.0 - b, (double)LH_ECC_Q) * (1.0 + LH_ECC_R * so * so) * (1.0 - f));
+}
+
+// Longitudinal shift of lobe k (theta_i^p - theta_i): chiang_hair_bsdf's (2 - 3k) alpha, or with facet_shifts
+// scaled by factors fitted to tilted cuticle facets (hair/reports/cuticle_tilt.md), from theta_o.
+inline double lobeShiftP(const Params &p, int k, double alpha, double co) {
+  if (k == 3) return 0.0;
+  double s = 1.0;
+  if (p.facet_shifts) {
+    const double gc = 1.0 / std::fmax(co, 0.05) - 1.0;
+    s = k == 0 ? LH_TILT_R : k == 1 ? LH_TILT_TT0 + LH_TILT_TT1 * gc : LH_TILT_TRT0 + LH_TILT_TRT1 * gc;
+  }
+  return (2.0 - 3.0 * k) * alpha * s;
+}
 
 inline double pigmentE(double nm) { return LH_EU_550 * std::pow(nm / 550.0, (double)LH_EU_EXP); }
 inline double pigmentP(double nm) { return LH_PH_550 * std::pow(nm / 550.0, (double)LH_PH_EXP); }
@@ -60,8 +82,9 @@ inline double sigmaA(const Params &p, double nm) {
 inline double pade(double x) { return 1.0 / (1.0 + x + 0.5 * x * x + x * x * x / 6.0); }
 
 // Lobe energies at one wavelength: a[0..3] for R, TT, TRT, TRRT+ and a[4] for S.
-// f: Fresnel at the entry, cg = cos gamma_t, sg = sin gamma_t, cosT = cos theta_t.
-inline void lobeEnergies(const Params &p, double sa, double f, double cg, double sg, double cosT,
+// f: Fresnel at the entry, f2: at internal events (f when round), cg = cos gamma_t, sg = sin gamma_t,
+// cosT = cos theta_t.
+inline void lobeEnergies(const Params &p, double sa, double f, double f2, double cg, double sg, double cosT,
                          double a[5]) {
   const double m = std::fmin(0.9, std::fmax(0.0, p.medulla));
   const double mus_m = std::fmax(0.0, p.medulla_scatter), mus_c = std::fmax(0.0, p.voids);
@@ -76,11 +99,11 @@ inline void lobeEnergies(const Params &p, double sa, double f, double cg, double
   double T1, T2, T3;
   const double s1 = seg(mus_c, sa, Lc / 2, T1), s2 = seg(mus_m, sa_m, Lm, T2), s3 = seg(mus_c, sa, Lc / 2, T3);
   const double t = T1 * T2 * T3, sig_m = T1 * s2, sig_c = s1 + T1 * T2 * s3;
-  const double oneF = 1.0 - f, d = 1.0 - f * t;
+  const double oneF = 1.0 - f, oneF2 = 1.0 - f2, d = 1.0 - f2 * t;
   a[0] = f;
-  a[1] = oneF * oneF * t;
-  a[2] = oneF * oneF * f * t * t;
-  a[3] = d > 0.0 ? oneF * oneF * f * f * t * t * t / d : 0.0;
+  a[1] = oneF * oneF2 * t;
+  a[2] = oneF * f2 * oneF2 * t * t;
+  a[3] = d > 0.0 ? oneF * f2 * f2 * oneF2 * t * t * t / d : 0.0;
   const double k = d > 0.0 ? oneF / d : 0.0;
   const double vm = sa_m + mus_m > 0.0 ? std::sqrt(sa_m / (sa_m + mus_m * (1.0 - g))) : 1.0;
   const double rho_m = pade(LH_A1 * sa * (1.0 - m) + LH_A2 * sa) * (1.0 - vm) / (1.0 + LH_A3 * vm);
@@ -91,7 +114,7 @@ inline void lobeEnergies(const Params &p, double sa, double f, double cg, double
 // Per-hit geometry shared by every wavelength (the chiangEval frame).
 struct Geo {
   bool ok = false;
-  double so, co, thetaI, phi, gammaO, gammaT, f, cosT;
+  double so, co, thetaI, phi, gammaO, gammaT, f, f2, cosT;
   double m[4], nAz[3], nS;
   Vec3d ex, ey;
 };
@@ -117,6 +140,7 @@ inline Geo geometry(const Params &p, const Vec3d &T, const Vec3d &N, const Vec3d
   const double sinT = G.so / eta;
   G.cosT = std::sqrt(std::fmax(0.0, 1.0 - sinT * sinT));
   G.f = fresnel(eta, G.co * std::cos(G.gammaO));
+  G.f2 = internalFresnel(p, G.f, G.so);
   G.ok = true;
   return G;
 }
@@ -132,7 +156,8 @@ inline bool directional(const Params &p, Geo &G, const Vec3d &T, const Vec3d &Wi
   const double alpha = kPi * p.base.cuticle - kPi / 2.0;
   const double v[4] = {p.base.vR, p.base.vTT, p.base.vTRT, p.base.vTRT};
   const double sc[3] = {p.base.sR, p.base.sTT, p.base.sTRT};
-  const double ti[4] = {G.thetaI + 2.0 * alpha, G.thetaI - alpha, G.thetaI - 4.0 * alpha, G.thetaI};
+  double ti[4];
+  for (int k = 0; k < 4; ++k) ti[k] = G.thetaI + lobeShiftP(p, k, alpha, G.co);
   for (int k = 0; k < 4; ++k) G.m[k] = longitudinal(v[k], std::sin(ti[k]), std::cos(ti[k]), G.so, G.co);
   for (int k = 0; k < 3; ++k) {
     const double Phi = 2.0 * k * G.gammaT - 2.0 * G.gammaO + k * kPi;
@@ -145,7 +170,7 @@ inline bool directional(const Params &p, Geo &G, const Vec3d &T, const Vec3d &Wi
 // BCSDF times |cos theta_i| (chiangEval's convention) at wavelength nm, for prepared G.
 inline double evalAt(const Params &p, const Geo &G, double nm) {
   double a[5];
-  lobeEnergies(p, sigmaA(p, nm), G.f, std::cos(G.gammaT), std::sin(G.gammaT), G.cosT, a);
+  lobeEnergies(p, sigmaA(p, nm), G.f, G.f2, std::cos(G.gammaT), std::sin(G.gammaT), G.cosT, a);
   double acc = a[3] * G.m[3] / (2.0 * kPi);
   for (int k = 0; k < 3; ++k) acc += a[k] * G.m[k] * G.nAz[k];
   return acc + a[4] * 0.5 * G.nS;
@@ -187,7 +212,7 @@ inline Setup setup(const Params &p, const Vec3d &T, const Vec3d &N, const Vec3d 
   double sum = 0.0;
   for (double nm : {450.0, 550.0, 650.0}) {
     double a[5];
-    lobeEnergies(p, sigmaA(p, nm), st.G.f, std::cos(st.G.gammaT), std::sin(st.G.gammaT), st.G.cosT, a);
+    lobeEnergies(p, sigmaA(p, nm), st.G.f, st.G.f2, std::cos(st.G.gammaT), std::sin(st.G.gammaT), st.G.cosT, a);
     for (int k = 0; k < 5; ++k) st.w[k] += a[k];
   }
   for (int k = 0; k < 5; ++k) sum += st.w[k];
@@ -208,7 +233,7 @@ inline double pdf(const Params &p, const Setup &st, const Vec3d &T, const Vec3d 
   double acc = 0.0;
   for (int k = 0; k < 4; ++k) {
     if (st.w[k] <= 0.0) continue;
-    const double tp = G.thetaI + hair_chiang::lobeShift(k, alpha);
+    const double tp = G.thetaI + lobeShiftP(p, k, alpha, G.co);
     if (std::fabs(tp) > kPi / 2.0) continue;
     const double mm = hair_chiang::longitudinal(v[k], std::sin(tp), std::cos(tp), G.so, G.co);
     acc += st.w[k] * mm * std::cos(tp) * (k < 3 ? G.nAz[k] : 1.0 / (2.0 * kPi)) / ci;
@@ -233,7 +258,7 @@ inline bool sample(const Params &p, const Setup &st, const Vec3d &T, double u0, 
     const double sinD = std::sqrt(std::fmax(0.0, 1.0 - cosD * cosD));
     const double sinTp = -cosD * G.so + sinD * std::cos(2.0 * kPi * u2) * G.co;
     const double tp = std::asin(std::fmax(-1.0, std::fmin(1.0, sinTp)));
-    thetaI = tp - hair_chiang::lobeShift(k, alpha);
+    thetaI = tp - lobeShiftP(p, k, alpha, G.co);
     if (std::fabs(thetaI) >= kPi / 2.0) return false;
     if (k < 3) {
       const double sc[3] = {p.base.sR, p.base.sTT, p.base.sTRT};

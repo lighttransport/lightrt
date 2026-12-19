@@ -51,6 +51,8 @@ int main() {
   for (int k = 0; k < 24; ++k) {
     Params p = light_hair::preset(k % 3 == 0 ? "grey" : k % 3 == 1 ? "blond" : "brown");
     p.medulla = 0.4 * U(rng); p.voids = k % 2 ? 4 * U(rng) : 0; p.medulla_scatter = 50 * U(rng);
+    if (k % 3 == 1) p.aspect = 0.5 + 0.5 * U(rng);   // eccentric fibers
+    if (k % 4 == 2) p.facet_shifts = true;           // facet-calibrated cuticle shifts
     Vec3d Wo = sphere(rng);
     double hh = 2 * U(rng) - 1;
     Vec3d N{std::sqrt(1 - hh * hh), hh, 0};

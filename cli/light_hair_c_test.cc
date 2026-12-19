@@ -31,6 +31,8 @@ int main() {
     for (int i = 0; i < 9; ++i) C.dye[i] = P.dye[i];
     C.medulla = P.medulla; C.medulla_scatter = P.medulla_scatter; C.medulla_melanin = P.medulla_melanin;
     C.voids = P.voids; C.g = P.g;
+    if (k % 5 == 1) { P.aspect = C.aspect = 0.5 + 0.5 * U(rng); }
+    if (k % 7 == 3) { P.facet_shifts = true; C.facet_shifts = 1; }
     Vec3d T = sphere(), Wo = sphere(), Wi = sphere();
     double h = 2 * U(rng) - 1;
     // the C++ normal that gives offset h: N = ex sqrt(1 - h^2) - ey h

@@ -49,6 +49,8 @@ typedef struct {
     int   max_bounces;
     int   nthreads;
     int   sss_walk;     /* enable random-walk subsurface scattering */
+    float hair_tube_radius; /* > 0: light_hair_bsdf geometry is tubes of this radius (h from the shading normal,
+                               rays leave past the fiber); 0: ribbons (h = 2 v - 1) */
     int   pixel_filter_tent; /* use a tent reconstruction filter for camera rays */
     int   hide_env_bg;  /* primary-ray miss returns black, not the env (env still lights) */
     SunLight sun;       /* optional directional delta light */

@@ -35,7 +35,10 @@ int main(void) {
         if (i % 2) { p->medulla = 0.5 * U(); p->medulla_scatter = 60 * U(); p->medulla_melanin = U(); }
         if (i % 3 == 0) p->voids = 5 * U();
         p->g = 0.8 * U();
+        if (i % 5 == 1) p->aspect = 0.5 + 0.5 * U();
+        if (i % 7 == 3) p->facet_shifts = 1;
         float *b = in + (size_t)i * 40;
+        b[37] = (float)p->aspect; b[38] = (float)p->facet_shifts; p->aspect = b[37];
         double q[24] = {p->ior, p->vR, p->sR, p->vTT, p->sTT, p->vTRT, p->sTRT, p->cuticle, p->eumelanin, p->pheomelanin};
         for (int k = 0; k < 9; ++k) q[10 + k] = p->dye[k];
         q[19] = p->medulla; q[20] = p->medulla_scatter; q[21] = p->medulla_melanin; q[22] = p->voids; q[23] = p->g;
@@ -74,11 +77,11 @@ int main(void) {
         for (int k = 0; k < 3; ++k) { T[k] /= lt; wo[k] /= lo; }
         LhGeo G = lh_geometry(&P[i], T, wo, b[33]);
         double thetaI = asin(lh_dot(wi, T)), phi = atan2(lh_dot(wi, G.ey), lh_dot(wi, G.ex)), al = LH_PI * P[i].cuticle - LH_PI / 2;
-        double m1 = lh_long(P[i].vTT, sin(thetaI - al), cos(thetaI - al), G.so, G.co);
+        double m1 = lh_long(P[i].vTT, sin(thetaI + lh_shift(&P[i], 1, al, G.co)), cos(thetaI + lh_shift(&P[i], 1, al, G.co)), G.so, G.co);
         double Phi = 2 * G.gammaT - 2 * G.gammaO + LH_PI, x = lh_wrap(phi - Phi);
         double n1 = lh_logistic(x, P[i].sTT * sqrt(LH_PI / 8));
         double a[5];
-        lh_lobes(&P[i], lh_sigma_a(&P[i], b[34]), G.f, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
+        lh_lobes(&P[i], lh_sigma_a(&P[i], b[34]), G.f, G.f2, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
         printf("gpu M %.7e N %.7e A %.7e x %.7f\ncpu M %.7e N %.7e A %.7e x %.7f\n", out[i*4], out[i*4+1], out[i*4+2], out[i*4+3], m1, n1, a[1], x);
         return 0;
     }

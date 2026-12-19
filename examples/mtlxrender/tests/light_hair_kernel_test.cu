@@ -40,6 +40,8 @@ int main(void) {
         if (i % 2) { p->medulla = 0.5 * U(); p->medulla_scatter = 60 * U(); p->medulla_melanin = U(); }
         if (i % 3 == 0) p->voids = 5 * U();
         p->g = 0.8 * U();
+        if (i % 5 == 1) p->aspect = 0.5 + 0.5 * U();
+        if (i % 7 == 3) p->facet_shifts = 1;
         sph(rows[i].T); sph(rows[i].wo); sph(rows[i].wi);
         rows[i].h = 1.98 * U() - 0.99;
         for (int k = 0; k < 4; ++k) rows[i].u[k] = U();

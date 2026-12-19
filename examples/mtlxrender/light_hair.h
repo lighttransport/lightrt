@@ -21,10 +21,12 @@ typedef struct {
     double ior, vR, sR, vTT, sTT, vTRT, sTRT, cuticle;  /* chiang_hair_bsdf fiber inputs */
     double eumelanin, pheomelanin, dye[9];
     double medulla, medulla_scatter, medulla_melanin, voids, g;
+    double aspect;      /* cross-section aspect at equal area, (0, 1]; 1 = round */
+    int facet_shifts;   /* 1: cuticle shifts calibrated to tilted facets */
 } LhParams;
 
 LH_FN void lh_default(LhParams *p) {
-    LhParams d = {1.55, 0.1, 0.1, 0.05, 0.05, 0.2, 0.2, 0.5, 1.0, 0.2, {0}, 0.0, 20.0, 0.2, 0.0, 0.4};
+    LhParams d = {1.55, 0.1, 0.1, 0.05, 0.05, 0.2, 0.2, 0.5, 1.0, 0.2, {0}, 0.0, 20.0, 0.2, 0.0, 0.4, 1.0, 0};
     *p = d;
 }
 
@@ -44,8 +46,15 @@ LH_FN double lh_seg(double mus, double mua, double len, double *T) {
     return mut > 0.0 ? mus / mut * (1.0 - *T) : 0.0;
 }
 
-/* lobe energies R, TT, TRT, TRRT+, S at one wavelength */
-LH_FN void lh_lobes(const LhParams *p, double sa, double f, double cg, double sg, double cosT, double a[5]) {
+/* internal Fresnel of an elliptical fiber; f when round (common/light_hair_spectral.hh internalFresnel) */
+LH_FN double lh_internal_fresnel(const LhParams *p, double f, double so) {
+    double b = fmin(1.0, fmax(0.3, p->aspect));
+    if (b >= 1.0) return f;
+    return fmin(1.0, f + LH_ECC_K * pow(1.0 - b, (double)LH_ECC_Q) * (1.0 + LH_ECC_R * so * so) * (1.0 - f));
+}
+
+/* lobe energies R, TT, TRT, TRRT+, S at one wavelength; f2 = internal Fresnel */
+LH_FN void lh_lobes(const LhParams *p, double sa, double f, double f2, double cg, double sg, double cosT, double a[5]) {
     double m = fmin(0.9, fmax(0.0, p->medulla));
     double mus_m = fmax(0.0, p->medulla_scatter), mus_c = fmax(0.0, p->voids);
     double sa_m = fmax(0.0, p->medulla_melanin) * sa, g = fmin(0.95, fmax(0.0, p->g));
@@ -53,11 +62,11 @@ LH_FN void lh_lobes(const LhParams *p, double sa, double f, double cg, double sg
     double T1, T2, T3;
     double s1 = lh_seg(mus_c, sa, Lc / 2, &T1), s2 = lh_seg(mus_m, sa_m, Lm, &T2), s3 = lh_seg(mus_c, sa, Lc / 2, &T3);
     double t = T1 * T2 * T3, sig_m = T1 * s2, sig_c = s1 + T1 * T2 * s3;
-    double oneF = 1.0 - f, d = 1.0 - f * t;
+    double oneF = 1.0 - f, oneF2 = 1.0 - f2, d = 1.0 - f2 * t;
     a[0] = f;
-    a[1] = oneF * oneF * t;
-    a[2] = oneF * oneF * f * t * t;
-    a[3] = d > 0.0 ? oneF * oneF * f * f * t * t * t / d : 0.0;
+    a[1] = oneF * oneF2 * t;
+    a[2] = oneF * f2 * oneF2 * t * t;
+    a[3] = d > 0.0 ? oneF * f2 * f2 * oneF2 * t * t * t / d : 0.0;
     double k = d > 0.0 ? oneF / d : 0.0;
     double vm = sa_m + mus_m > 0.0 ? sqrt(sa_m / (sa_m + mus_m * (1.0 - g))) : 1.0;
     double rho_m = lh_pade(LH_A1 * sa * (1.0 - m) + LH_A2 * sa) * (1.0 - vm) / (1.0 + LH_A3 * vm);
@@ -93,13 +102,21 @@ LH_FN double lh_wrap(double a) {
     if (a < 0.0) a += 2.0 * LH_PI;
     return a - LH_PI;
 }
-LH_FN double lh_shift(int k, double alpha) { return k == 3 ? 0.0 : (2.0 - 3.0 * k) * alpha; }
+LH_FN double lh_shift(const LhParams *p, int k, double alpha, double co) {
+    if (k == 3) return 0.0;
+    double s = 1.0;
+    if (p->facet_shifts) {
+        double gc = 1.0 / fmax(co, 0.05) - 1.0;
+        s = k == 0 ? LH_TILT_R : k == 1 ? LH_TILT_TT0 + LH_TILT_TT1 * gc : LH_TILT_TRT0 + LH_TILT_TRT1 * gc;
+    }
+    return (2.0 - 3.0 * k) * alpha * s;
+}
 
 /* frame and per-hit geometry: T fiber direction (unit), wo outgoing (unit), h in [-1, 1] */
 typedef struct {
     int ok;
     double T[3], ex[3], ey[3];
-    double so, co, gammaO, gammaT, f, cosT;
+    double so, co, gammaO, gammaT, f, f2, cosT;
     double w[5];  /* lobe sampling weights */
 } LhGeo;
 
@@ -124,12 +141,13 @@ LH_FN LhGeo lh_geometry(const LhParams *p, const double T[3], const double wo[3]
     double sinT = G.so / eta;
     G.cosT = sqrt(fmax(0.0, 1.0 - sinT * sinT));
     G.f = lh_fresnel(eta, G.co * cos(G.gammaO));
+    G.f2 = lh_internal_fresnel(p, G.f, G.so);
     /* lobe sampling weights at 450 / 550 / 650 nm */
     double sum = 0.0;
     for (int k = 0; k < 5; ++k) G.w[k] = 0.0;
     for (int j = 0; j < 3; ++j) {
         double a[5];
-        lh_lobes(p, lh_sigma_a(p, 450.0 + 100.0 * j), G.f, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
+        lh_lobes(p, lh_sigma_a(p, 450.0 + 100.0 * j), G.f, G.f2, cos(G.gammaT), sin(G.gammaT), G.cosT, a);
         for (int k = 0; k < 5; ++k) G.w[k] += a[k];
     }
     for (int k = 0; k < 5; ++k) sum += G.w[k];
@@ -137,6 +155,19 @@ LH_FN LhGeo lh_geometry(const LhParams *p, const double T[3], const double wo[3]
     for (int k = 0; k < 5; ++k) G.w[k] /= sum;
     G.ok = 1;
     return G;
+}
+
+/* offset h from a shading normal N (the radial normal of a tube), as common/light_hair_spectral.hh */
+LH_FN double lh_offset_from_normal(const double T[3], const double N[3], const double wo[3]) {
+    double so = lh_dot(wo, T), co = sqrt(fmax(0.0, 1.0 - so * so));
+    if (co < 1e-9) return 0.0;
+    double ex[3], ey[3], n[3], nt = lh_dot(N, T);
+    for (int i = 0; i < 3; ++i) { ex[i] = (wo[i] - T[i] * so) / co; n[i] = N[i] - T[i] * nt; }
+    ey[0] = T[1] * ex[2] - T[2] * ex[1]; ey[1] = T[2] * ex[0] - T[0] * ex[2]; ey[2] = T[0] * ex[1] - T[1] * ex[0];
+    double nl = sqrt(lh_dot(n, n));
+    if (nl < 1e-12) return 0.0;
+    if (lh_dot(n, ex) < 0.0) nl = -nl;
+    return fmax(-1.0, fmin(1.0, -lh_dot(n, ey) / nl));
 }
 
 typedef struct { double thetaI, phi, m[4], nAz[3], nS, ci; } LhDir;
@@ -149,7 +180,8 @@ LH_FN int lh_direction(const LhParams *p, const LhGeo *G, const double wi[3], Lh
     D->phi = atan2(lh_dot(wi, G->ey), lh_dot(wi, G->ex));
     double alpha = LH_PI * p->cuticle - LH_PI / 2.0;
     double v[4] = {p->vR, p->vTT, p->vTRT, p->vTRT}, sc[3] = {p->sR, p->sTT, p->sTRT};
-    double ti[4] = {D->thetaI + 2.0 * alpha, D->thetaI - alpha, D->thetaI - 4.0 * alpha, D->thetaI};
+    double ti[4];
+    for (int k = 0; k < 4; ++k) ti[k] = D->thetaI + lh_shift(p, k, alpha, G->co);
     for (int k = 0; k < 4; ++k) D->m[k] = lh_long(v[k], sin(ti[k]), cos(ti[k]), G->so, G->co);
     for (int k = 0; k < 3; ++k) {
         double Phi = 2.0 * k * G->gammaT - 2.0 * G->gammaO + k * LH_PI;
@@ -161,7 +193,7 @@ LH_FN int lh_direction(const LhParams *p, const LhGeo *G, const double wi[3], Lh
 
 LH_FN double lh_value(const LhParams *p, const LhGeo *G, const LhDir *D, double nm) {
     double a[5];
-    lh_lobes(p, lh_sigma_a(p, nm), G->f, cos(G->gammaT), sin(G->gammaT), G->cosT, a);
+    lh_lobes(p, lh_sigma_a(p, nm), G->f, G->f2, cos(G->gammaT), sin(G->gammaT), G->cosT, a);
     double acc = a[3] * D->m[3] / (2.0 * LH_PI);
     for (int k = 0; k < 3; ++k) acc += a[k] * D->m[k] * D->nAz[k];
     return acc + a[4] * 0.5 * D->nS;
@@ -177,7 +209,7 @@ LH_FN double lh_eval(const LhParams *p, const LhGeo *G, const double wi[3], cons
     double v[4] = {p->vR, p->vTT, p->vTRT, p->vTRT}, acc = 0.0;
     for (int k = 0; k < 4; ++k) {
         if (G->w[k] <= 0.0) continue;
-        double tp = D.thetaI + lh_shift(k, alpha);
+        double tp = D.thetaI + lh_shift(p, k, alpha, G->co);
         if (fabs(tp) > LH_PI / 2.0) continue;
         double mm = lh_long(v[k], sin(tp), cos(tp), G->so, G->co);
         acc += G->w[k] * mm * cos(tp) * (k < 3 ? D.nAz[k] : 1.0 / (2.0 * LH_PI)) / D.ci;
@@ -199,7 +231,7 @@ LH_FN int lh_sample(const LhParams *p, const LhGeo *G, double u0, double u1, dou
         double sinD = sqrt(fmax(0.0, 1.0 - cosD * cosD));
         double sinTp = -cosD * G->so + sinD * cos(2.0 * LH_PI * u2) * G->co;
         double tp = asin(fmax(-1.0, fmin(1.0, sinTp)));
-        thetaI = tp - lh_shift(k, alpha);
+        thetaI = tp - lh_shift(p, k, alpha, G->co);
         if (fabs(thetaI) >= LH_PI / 2.0) return 0;
         if (k < 3) {
             double sc[3] = {p->sR, p->sTT, p->sTRT}, s = sc[k] * sqrt(LH_PI / 8.0);

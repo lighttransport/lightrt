@@ -9,6 +9,16 @@
 #define LH_B1 1.94757137f
 #define LH_B2 0.0463706519f
 #define LH_AZ_K 0.348644516f
+/* eccentricity (model/ellipse_coeffs.json): f2 = min(1, f + K (1 - b)^Q (1 + R sin^2 theta_o) (1 - f)) */
+#define LH_ECC_K 0.501869387f
+#define LH_ECC_Q 1.1327055f
+#define LH_ECC_R 2.51495652f
+/* facet-calibrated cuticle shifts (model/tilt_coeffs.json): k = k0 + k1 (1 / cos theta_o - 1) */
+#define LH_TILT_R 0.585203958f
+#define LH_TILT_TT0 1.28289557f
+#define LH_TILT_TT1 1.60037431f
+#define LH_TILT_TRT0 1.0495333f
+#define LH_TILT_TRT1 0.613450057f
 /* linear sRGB under D65 of a reflectance spectrum: rgb[c] = sum_j LH_RGB_W[j][c] f(380 + 5 j) */
 static const float LH_RGB_W[81][3] = {
   {2.7372996e-05f, -2.32849873e-05f, 0.000162864168f},
