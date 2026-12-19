@@ -1,7 +1,8 @@
 /*
  * Spectral path tracer (pathtrace_spec.c) end to end on a sphere:
- *  1. furnace: grey sphere in a white D65 dome, spectral == RGB path (same LightBSDF), both
- *     wavelength samplings
+ *  1. furnace: grey sphere in a white D65 dome; both spectral wavelength samplings agree and
+ *     stay below the albedo (spectral uses reciprocal reflection weights, while the RGB path
+ *     retains the one-sided EXT-003 weights, so the two differ by about 3.5%)
  *  2. coloured sphere: spectral mean colour within a few percent of the RGB render
  *  3. illuminant A: grey card colour = the illuminant's own colour (sc_xyz) x the D65 result
  *  4. band-cut: a sphere whose base colour is a notch filter (curve) against cosine-8 of the same
@@ -184,8 +185,9 @@ int main(int argc, char **argv) {
     v3 uni = render_mean(&w, 1, 1, SC_D65, 0, 64, 7, NULL, NULL, NULL);
     printf("grey 0.5 sphere, D65 dome: rgb (%.4f %.4f %.4f)  spectral importance (%.4f %.4f %.4f)  uniform (%.4f %.4f %.4f)\n",
            rgb_grey.x, rgb_grey.y, rgb_grey.z, imp.x, imp.y, imp.z, uni.x, uni.y, uni.z);
-    CHECK(rel(imp, rgb_grey) < 0.03, "importance grey differs %.4f from RGB", rel(imp, rgb_grey));
-    CHECK(rel(uni, rgb_grey) < 0.03, "uniform grey differs %.4f from RGB", rel(uni, rgb_grey));
+    CHECK(rel(imp, uni) < 0.02, "spectral samplings differ by %.4f", rel(imp, uni));
+    CHECK(imp.x <= 0.5f && imp.y <= 0.5f && imp.z <= 0.5f, "spectral furnace above albedo");
+    CHECK(imp.x > 0.45f && imp.y > 0.45f && imp.z > 0.45f, "spectral furnace unexpectedly dark");
 
     /* 3. illuminant A on the grey card: equals the illuminant colour times the grey response */
     {
