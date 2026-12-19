@@ -114,8 +114,28 @@ SP_FN float lbs_strip_pass(float a, float f0, float mu, float pass) {
     return fmaxf(previous, fminf(2.0f - 64.0f * mu, strip));
 }
 
-SP_FN float lbs_skin_pass(const LbState *s, float mu, float pass) {
-    return lbs_strip_pass(s->a, s->f0s, mu, pass);
+/* Interface F0 of the skin surface. Without a coat it is the air/skin Fresnel F0;
+ * under a coat the skin surface sees the coat index, blended by the coat weight.
+ * Inside [0, 1], so the strip certificates apply with the same alpha. */
+SP_FN float lbs_skin_f0(const LbParams *p) {
+    float sw = lb_clamp01(p->specular_weight);
+    float ns = lb_ior(p->specular_ior);
+    float f0 = lb_f0(ns);
+    float cw = lb_clamp01(p->coat_weight);
+    if (cw > 0.0f) {
+        float nc = lb_ior(p->coat_ior);
+        float r = (nc - ns) / (nc + ns);
+        f0 = (1.0f - cw) * f0 + cw * (r * r);
+    }
+    return sw * f0;
+}
+
+/* The skin interface pass at mu: 1 minus the GGX reflection upper bound at the
+ * interface F0, then the certified grazing pass. */
+SP_FN float lbs_skin_pass(const LbParams *p, const LbState *s, float mu) {
+    float f0 = lbs_skin_f0(p);
+    float pass = fmaxf(0.0f, 1.0f - lb_albedo_upper(s->a, f0, mu));
+    return lbs_strip_pass(s->a, f0, mu, pass);
 }
 
 /* What the coat passes to the skin, tint included: tint * ((1 - w) + w P), with P the coat's own
@@ -141,15 +161,15 @@ SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s,
     LbWeights in_w = lb_weights(&s->p, wi.z), normal = lb_weights(&s->p, 1.0f);
     float ti = in_w.spec_through * in_w.coat_through[i];
     float to = s->w.spec_through * s->w.coat_through[i];
-    float tn = normal.spec_through * normal.coat_through[i];
     float tau, v;
     lbs_skin_tv(&p->skin, nm, &tau, &v);
     float rho = lbs_skin_albedo_tv(tau, v);
     float g = lbs_skin_profile(tau, v, rho, s->p.specular_roughness, wi.z, s->v.z);
     float old = fminf(k * rho * fminf(ti, to), fminf(s->w.diffuse[i] * s->w.coat_through[i],
                                                       in_w.diffuse[i] * in_w.coat_through[i]));
-    ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * lbs_coat_skin_through(s, wi.z, i);
-    to = lbs_skin_pass(s, s->v.z, s->w.spec_through) * lbs_coat_skin_through(s, s->v.z, i);
+    ti = lbs_skin_pass(&s->p, s, wi.z) * lbs_coat_skin_through(s, wi.z, i);
+    to = lbs_skin_pass(&s->p, s, s->v.z) * lbs_coat_skin_through(s, s->v.z, i);
+    float tn = lbs_skin_pass(&s->p, s, 1.0f) * normal.coat_through[i];
     float skin = k * fminf(fminf(ti, to), tn * rho * g);
     return (old - skin) * (wi.z / LB_PI);
 }

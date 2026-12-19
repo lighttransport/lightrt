@@ -132,14 +132,16 @@ static void t_angular(void) {
         lb_eval_terms_mode(&back, wo, rev_all, rev_cos, 1, 1);
         for (int i = 0; i < 3; ++i) {
             LbWeights in_w = lb_weights(&q, ci), n = lb_weights(&q, 1);
-            float pi = lbs_skin_pass(&s, ci, in_w.spec_through);
-            float po = lbs_skin_pass(&s, co, s.w.spec_through);
-            float raw = s.f0s * lb_a_raw(s.a, ci) + (1 - s.f0s) * lb_b_raw(s.a, ci);
-            float strip = (1 - s.f0s) * (1 - 1 / (1 + 4 * s.a));
+            float f0_eff = lbs_skin_f0(&q);
+            float pi = lbs_skin_pass(&q, &s, ci);
+            float po = lbs_skin_pass(&q, &s, co);
+            float raw = f0_eff * lb_a_raw(s.a, ci) + (1 - f0_eff) * lb_b_raw(s.a, ci);
+            float strip = (1 - f0_eff) * (1 - 1 / (1 + 4 * s.a));
             float expected = fmaxf(lb_clamp01(fminf(512 * ci - 8, 1 - raw)), fminf(2 - 64 * ci, strip));
             CHECK(fabsf(pi - expected) < 2e-6f, "skin guard %d", k);
-            CHECK(lbs_skin_pass(&s, 1.f/32768, 0) == 0, "outside certificate");
-            CHECK(lbs_skin_pass(&s, 1.f/16384, 0) > 0, "strip lower endpoint");
+            CHECK(lbs_skin_pass(&q, &s, 1.f/32768) == 0, "outside certificate");
+            CHECK(lbs_skin_pass(&q, &s, 1.f/16384) > 0, "strip lower endpoint");
+            CHECK(f0_eff >= 0.0f && f0_eff <= 1.0f, "skin interface f0 %g", f0_eff);
             /* The coat passes tint * ((1 - w) + w Pc) on the strip, Pc its own certified pass;
              * outside the strip exactly lb_weights' coat_through. */
             float cw = lb_clamp01(q.coat_weight), tint = 1 - cw * (1 - lb_clamp01(q.coat_color[i]));
@@ -160,7 +162,7 @@ static void t_angular(void) {
             float cap = fminf(pi * ci_c, po * co_c);
             float tau, v;
             lbs_skin_tv(&p.skin, nm[i], &tau, &v);
-            float target = n.spec_through * n.coat_through[i] * q.subsurface_color[i] *
+            float target = lbs_skin_pass(&q, &s, 1.0f) * n.coat_through[i] * q.subsurface_color[i] *
                            lbs_skin_profile(tau, v, q.subsurface_color[i], p.specular_roughness, ci, co);
             float e = (tmp[i] - spec[i]) + fminf(cap, target) * ci / LB_PI;
             worst = fmaxf(worst, fabsf(a[i] - e) / (1 + e));
@@ -176,8 +178,30 @@ static void t_angular(void) {
      * every cosine up to 1/64), while the coat reflection plus what it passes stays within one unit. */
     {
         LbsParams c = p;
-        c.coat_weight = 1; c.coat_roughness = 0.3f; c.coat_ior = 1.5f; sp_s8_flat(1.0f, c.coat_color);
+        c.specular_weight = 1; c.coat_weight = 1; c.coat_roughness = 0.3f; c.coat_ior = 1.5f;
+        sp_s8_flat(1.0f, c.coat_color);
         LbParams cq; LbState cs;
+        /* The skin interface under a coat uses the coat-relative Fresnel F0:
+         * (n_c - n_s)/(n_c + n_s) squared instead of the air/skin (n_s - 1)/(n_s + 1). */
+        {
+            LbsParams k1 = c, k2 = c;
+            k1.coat_ior = 1.5f; k2.coat_ior = 2.0f;
+            LbParams q1, q2;
+            lbs_lane_params(&k1, nm, &q1); lbs_lane_params(&k2, nm, &q2);
+            float e1 = (1.5f - 1.4f) / (1.5f + 1.4f), e2 = (2.0f - 1.4f) / (2.0f + 1.4f);
+            float f1 = lbs_skin_f0(&q1), f2 = lbs_skin_f0(&q2);
+            CHECK(fabsf(f1 - e1 * e1) < 2e-6f, "coat 1.5 interface f0 %g vs %g", f1, e1 * e1);
+            CHECK(fabsf(f2 - e2 * e2) < 2e-6f, "coat 2.0 interface f0 %g vs %g", f2, e2 * e2);
+            CHECK(f1 < f2, "coat interface f0 not increasing with coat ior");
+            LbsParams k0 = c; k0.coat_weight = 0.0f;
+            LbParams q0; lbs_lane_params(&k0, nm, &q0);
+            float f0_air = lb_clamp01(q0.specular_weight) * lb_f0(q0.specular_ior);
+            CHECK(fabsf(lbs_skin_f0(&q0) - f0_air) < 1e-7f, "uncoated interface f0 changed");
+            LbsParams kh = c; kh.coat_weight = 0.5f;
+            LbParams qh; lbs_lane_params(&kh, nm, &qh);
+            float mix = 0.5f * f0_air + 0.5f * e1 * e1;
+            CHECK(fabsf(lbs_skin_f0(&qh) - mix) < 2e-6f, "half coat interface f0 %g vs %g", lbs_skin_f0(&qh), mix);
+        }
         for (int d = 0; d < 4; ++d) {
             float mu = d == 0 ? 1.f/16384 : d == 1 ? 1.f/1024 : d == 2 ? 1.f/64 : 1.f/48;
             LbV wo = lb_v(sqrtf(1 - mu * mu), 0, mu);

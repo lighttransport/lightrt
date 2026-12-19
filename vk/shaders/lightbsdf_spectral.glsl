@@ -92,7 +92,24 @@ float lbs_strip_pass(float a, float f0, float mu, float pass) {
   float previous = max(0.0, 1.0 - max(9.0 - 512.0 * mu, raw));
   return max(previous, min(2.0 - 64.0 * mu, strip));
 }
-float lbs_skin_pass(LbState s, float mu, float pass) { return lbs_strip_pass(s.a, s.f0s, mu, pass); }
+// Interface F0 of the skin surface (lightbsdf_spectral.h lbs_skin_f0).
+float lbs_skin_f0(LbParams p) {
+  float sw = lb_clamp01(p.specular_weight);
+  float ns = lb_ior(p.specular_ior);
+  float f0 = lb_f0(ns);
+  float cw = lb_clamp01(p.coat_weight);
+  if (cw > 0.0) {
+    float nc = lb_ior(p.coat_ior);
+    float r = (nc - ns) / (nc + ns);
+    f0 = (1.0 - cw) * f0 + cw * (r * r);
+  }
+  return sw * f0;
+}
+float lbs_skin_pass(LbParams p, LbState s, float mu) {
+  float f0 = lbs_skin_f0(p);
+  float pass = max(0.0, 1.0 - lb_albedo_upper(s.a, f0, mu));
+  return lbs_strip_pass(s.a, f0, mu, pass);
+}
 // What the coat passes to the skin, tint included (lightbsdf_spectral.h lbs_coat_skin_through).
 vec3 lbs_coat_skin_through(LbState s, float mu) {
   float cw = lb_clamp01(s.p.coat_weight);
@@ -111,7 +128,6 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
   LbWeights in_w = lb_weights(s.p, wi.z), normal = lb_weights(s.p, 1.0);
   vec3 ti = in_w.spec_through * in_w.coat_through;
   vec3 to = s.w.spec_through * s.w.coat_through;
-  vec3 tn = normal.spec_through * normal.coat_through;
   vec3 rho, g;
   for (int i=0; i<3; ++i) {
     vec2 tv = lbs_skin_tv(p.skin, disp ? nm.x : nm[i]);
@@ -119,8 +135,9 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
     g[i] = lbs_skin_profile(tv.x, tv.y, rho[i], s.p.specular_roughness, wi.z, s.v.z);
   }
   vec3 old = min(k * rho * min(ti, to), min(s.w.diffuse * s.w.coat_through, in_w.diffuse * in_w.coat_through));
-  ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * lbs_coat_skin_through(s, wi.z);
-  to = lbs_skin_pass(s, s.v.z, s.w.spec_through) * lbs_coat_skin_through(s, s.v.z);
+  ti = lbs_skin_pass(s.p, s, wi.z) * lbs_coat_skin_through(s, wi.z);
+  to = lbs_skin_pass(s.p, s, s.v.z) * lbs_coat_skin_through(s, s.v.z);
+  vec3 tn = lbs_skin_pass(s.p, s, 1.0) * normal.coat_through;
   return (old - k * min(min(ti, to), tn * rho * g)) * (wi.z / LB_PI);
 }
 // Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).
