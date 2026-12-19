@@ -101,6 +101,14 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
     return fminf(s->w.coat_through[i] * s->w.diffuse[i], w.coat_through[i] * w.diffuse[i]) * (wi.z / LB_PI);
 }
 
+/* Keep full reflection below the certified cosine floor. Fade the guard
+ * over 1/512 above it. The original weights still define the removed term. */
+SP_FN float lbs_skin_pass(const LbState *s, float mu, float pass) {
+    if (mu >= 1.0f/32.0f || mu <= 1.0f/64.0f) return pass;
+    float raw = s->f0s * lb_a_raw(s->a, mu) + (1.0f - s->f0s) * lb_b_raw(s->a, mu);
+    return fmaxf(0.0f, 1.0f - fmaxf(9.0f - 512.0f * mu, raw));
+}
+
 /* Replace only the skin share of the reciprocally attenuated diffuse term.
  * Target the normal layer transmission times the calibrated angular profile,
  * bounded pointwise by BOTH directions' available diffuse budgets. The
@@ -120,6 +128,8 @@ SP_FN float lbs_skin_ang_loss(const LbsParams *p, int skin_on, const LbState *s,
     float g = lbs_skin_profile(tau, v, rho, s->p.specular_roughness, wi.z, s->v.z);
     float old = fminf(k * rho * fminf(ti, to), fminf(s->w.diffuse[i] * s->w.coat_through[i],
                                                       in_w.diffuse[i] * in_w.coat_through[i]));
+    ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * in_w.coat_through[i];
+    to = lbs_skin_pass(s, s->v.z, s->w.spec_through) * s->w.coat_through[i];
     float skin = k * fminf(fminf(ti, to), tn * rho * g);
     return (old - skin) * (wi.z / LB_PI);
 }

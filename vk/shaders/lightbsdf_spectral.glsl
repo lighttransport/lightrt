@@ -81,6 +81,12 @@ vec3 lbs_diffuse_cos(LbState s, vec3 wi) {
   return min(s.w.coat_through * s.w.diffuse, iw.coat_through * iw.diffuse) * (wi.z / LB_PI);
 }
 
+// Same certified floor and narrow skin transition as lbs_skin_pass on the host.
+float lbs_skin_pass(LbState s, float mu, float pass) {
+  if (mu >= 1.0/32.0 || mu <= 1.0/64.0) return pass;
+  float raw = s.f0s * lb_a_raw(s.a, mu) + (1.0 - s.f0s) * lb_b_raw(s.a, mu);
+  return max(0.0, 1.0 - max(9.0 - 512.0 * mu, raw));
+}
 // What the skin angular factor removes from the cosine lobe (lightbsdf_spectral.h lbs_skin_ang_loss).
 vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
   if (!(p.skin.weight > 0.0) || !(wi.z > 0.0)) return vec3(0.0);
@@ -99,6 +105,8 @@ vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
     g[i] = lbs_skin_profile(tv.x, tv.y, rho[i], s.p.specular_roughness, wi.z, s.v.z);
   }
   vec3 old = min(k * rho * min(ti, to), min(s.w.diffuse * s.w.coat_through, in_w.diffuse * in_w.coat_through));
+  ti = lbs_skin_pass(s, wi.z, in_w.spec_through) * in_w.coat_through;
+  to = lbs_skin_pass(s, s.v.z, s.w.spec_through) * s.w.coat_through;
   return (old - k * min(min(ti, to), tn * rho * g)) * (wi.z / LB_PI);
 }
 // Skin angular loss, then the fluorescent absorption of what is left (lbs_lobe_sub).

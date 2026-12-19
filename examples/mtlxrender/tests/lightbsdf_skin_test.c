@@ -112,6 +112,7 @@ static void t_angular(void) {
     for (int k = 0; k < 200; ++k) {
         float co = 0.02f + 0.98f * rnd(), ci = 0.02f + 0.98f * rnd(), ph = 6.2831853f * rnd();
         if (k < 2) ci = 0.01f; /* zero incident budget under the grazing ramp */
+        if (k >= 2 && k < 8) ci = (k + 6) / 512.0f;
         LbV wo = lb_v(sqrtf(1 - co * co), 0, co), wi = lb_v(sqrtf(1 - ci * ci) * cosf(ph), sqrtf(1 - ci * ci) * sinf(ph), ci);
         p.specular_weight = 1;
         p.coat_weight = (k % 2) * 0.5f;
@@ -131,7 +132,11 @@ static void t_angular(void) {
         lb_eval_terms_mode(&back, wo, rev_all, rev_cos, 1, 1);
         for (int i = 0; i < 3; ++i) {
             LbWeights in_w = lb_weights(&q, ci), n = lb_weights(&q, 1);
-            float cap = fminf(in_w.spec_through * in_w.coat_through[i], s.w.spec_through * s.w.coat_through[i]);
+            float pi = lbs_skin_pass(&s, ci, in_w.spec_through);
+            float po = lbs_skin_pass(&s, co, s.w.spec_through);
+            float raw = s.f0s * lb_a_raw(s.a, ci) + (1 - s.f0s) * lb_b_raw(s.a, ci);
+            CHECK(fabsf(pi - lb_clamp01(fminf(512 * ci - 8, 1 - raw))) < 2e-6f, "skin guard %d", k);
+            float cap = fminf(pi * in_w.coat_through[i], po * s.w.coat_through[i]);
             float tau, v;
             lbs_skin_tv(&p.skin, nm[i], &tau, &v);
             float target = n.spec_through * n.coat_through[i] * q.subsurface_color[i] *
@@ -158,8 +163,8 @@ static void t_angular(void) {
     }
     /* with specular and coat on: sampled weight = eval / pdf, directional albedo below the albedo */
     p.specular_weight = 1.0f; p.coat_weight = 0.3f; p.coat_roughness = 0.2f;
-    for (int d = 0; d < 4; ++d) {
-        float co = d == 0 ? 1.0f : d == 1 ? 0.7f : d == 2 ? 0.3f : 0.08f;
+    for (int d = 0; d < 5; ++d) {
+        float co = d == 0 ? 1.0f : d == 1 ? 0.7f : d == 2 ? 0.3f : d == 3 ? 0.08f : 0.017452406f;
         LbV wo = lb_v(sqrtf(1 - co * co), 0, co);
         double alb[3] = {0, 0, 0};
         int n = 200000, bad = 0;
