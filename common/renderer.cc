@@ -176,6 +176,120 @@ static scene::MaterialData resolveMaterialTextured(const scene::Scene& scene,
   return mat;
 }
 
+// Fiber frame at a curve hit: tangent T and the outward normal N from the centerline (as the primary shading).
+static bool curveFrame(const scene::Scene& scene, const scene::HitInfo& hit, const lightrt::Vec3& hit_pos,
+                       const lightrt::Vec3& V, float ray_time, lightrt::Vec3& T, lightrt::Vec3& N) {
+  if (hit.curve_id == lightrt::kInvalidIndex || hit.instance_id == lightrt::kInvalidIndex) return false;
+  const auto& inst = scene.instances[hit.instance_id];
+  if (inst.curve_mesh_id == lightrt::kInvalidIndex) return false;
+  const lightrt::Curve& curve = scene.curve_meshes[inst.curve_mesh_id].curves[hit.curve_id];
+  float xf[12];
+  const float* tr = inst.transform;
+  if (inst.has_motion && ray_time > 0.0f) {
+    scene::lerp3x4(inst.transform, inst.transform_close, std::min(1.0f, ray_time), xf);
+    tr = xf;
+  }
+  const lightrt::Vec3 pos = scene::transformPoint(tr, curve.evaluate(hit.curve_u, ray_time));
+  T = scene::transformDir(tr, curve.evaluateTangent(hit.curve_u, ray_time)).normalize();
+  lightrt::Vec3 d = hit_pos - pos;
+  N = d - T * d.dot(T);
+  const float l = N.length();
+  if (l < 1e-8f)
+    N = (std::abs(T.y) < 0.9f ? T.cross(lightrt::Vec3(0, 1, 0)) : T.cross(lightrt::Vec3(1, 0, 0))).normalize();
+  else
+    N = N * (1.0f / l);
+  if (N.dot(V) < 0.0f) N = N * -1.0f;
+  return true;
+}
+
+// Environment light reaching the primary hair vertex through a chain of other fibers. The ray (o, d) is the
+// primary vertex's hair BSDF sample, already known to be blocked; thr is f / pdf of that sample. At each
+// fiber vertex: environment sample with MIS, then a hair BSDF sample that either escapes (environment, MIS)
+// or continues. Stops at a non-hair surface or after max_vertices.
+template <class RNG>
+static lightrt::Vec3 hairIndirect(const scene::Scene& scene, lightrt::Vec3 o, lightrt::Vec3 d, lightrt::Vec3 thr,
+                                  uint32_t max_vertices, float ray_time, RNG& rng, uint32_t self_inst,
+                                  uint32_t self_curve) {
+  using shading::evalEnvmap; using shading::envmapPDF; using shading::misBalance; using shading::sampleEnvmap;
+  std::uniform_real_distribution<float> U(0.0f, 1.0f);
+  auto d3 = [](const lightrt::Vec3& v) { return hair_chiang::Vec3d{v.x, v.y, v.z}; };
+  const float bias = 0.001f;
+  lightrt::Vec3 acc(0.0f, 0.0f, 0.0f);
+  float pdf_prev = 0.0f;
+  for (uint32_t k = 0; k <= max_vertices; ++k) {
+    // The hair BSDF already carries the light through its own fiber: skip the fiber the ray leaves.
+    lightrt::Ray ray(o + d * bias, d);
+    scene::HitInfo hit = scene::traceScene(scene, ray, ray_time);
+    for (int skip = 0; skip < 8 && hit.instance_id == self_inst && hit.curve_id == self_curve &&
+                       hit.curve_id != lightrt::kInvalidIndex; ++skip) {
+      ray = lightrt::Ray(ray.origin + d * (hit.t + bias), d);
+      hit = scene::traceScene(scene, ray, ray_time);
+    }
+    if (hit.instance_id == lightrt::kInvalidIndex) {
+      if (k > 0) {   // a continuation escaped: environment with MIS against environment sampling
+        const lightrt::Vec3 e = evalEnvmap(scene.envmap, d);
+        const float w = misBalance(pdf_prev, envmapPDF(scene.envmap, d));
+        acc = acc + lightrt::Vec3(thr.x * e.x, thr.y * e.y, thr.z * e.z) * w;
+      }
+      break;
+    }
+    if (k == max_vertices) break;
+    const scene::MaterialData& mat = resolveMaterial(scene, hit);
+    const lightrt::Vec3 P = ray.origin + d * hit.t, V = d * -1.0f;
+    lightrt::Vec3 T, N;
+    if (mat.hair_weight <= 0.01f || !curveFrame(scene, hit, P, V, ray_time, T, N)) break;
+    const hair::HairParams hp = hair::HairParams::fromMaterial(mat);
+    const hair_chiang::Params cp = hair::chiangParams(hp);
+    const auto st = hair_chiang::chiangSetup(cp, d3(T), d3(N), d3(V));
+    light_hair::Params lp;
+    light_hair::Setup lst;
+    if (mat.light_hair) {
+      lp = *static_cast<const light_hair::Params*>(mat.light_hair);
+      lp.base = cp;
+      lst = light_hair::setup(lp, d3(T), d3(N), d3(V));
+    }
+    auto eval = [&](const lightrt::Vec3& L) {
+      double f[3];
+      if (mat.light_hair) light_hair::evalRGB(lp, d3(T), d3(N), d3(L), d3(V), f);
+      else hair_chiang::chiangEval(cp, d3(T), d3(N), d3(L), d3(V), f);
+      return lightrt::Vec3(float(f[0]), float(f[1]), float(f[2]));
+    };
+    auto hpdf = [&](const lightrt::Vec3& L) {
+      return float(mat.light_hair ? light_hair::pdf(lp, lst, d3(T), d3(L)) : hair_chiang::chiangPdf(st, d3(T), d3(L)));
+    };
+    {   // environment sample
+      float epdf = 0.0f;
+      const lightrt::Vec3 L = sampleEnvmap(scene.envmap, U(rng), U(rng), epdf);
+      if (epdf > 1e-8f && !scene::traceSceneAnyHit(scene, lightrt::Ray(P + L * bias, L), hit.instance_id,
+                                                   hit.curve_id, ray_time)) {
+        const lightrt::Vec3 f = eval(L), e = evalEnvmap(scene.envmap, L);
+        const float w = misBalance(epdf, hpdf(L)) / epdf;
+        acc = acc + lightrt::Vec3(thr.x * f.x * e.x, thr.y * f.y * e.y, thr.z * f.z * e.z) * w;
+      }
+    }
+    hair_chiang::Vec3d wi;
+    double sp = 0.0;
+    const double u0 = U(rng), u1 = U(rng), u2 = U(rng), u3 = U(rng);
+    if (!(mat.light_hair ? light_hair::sample(lp, lst, d3(T), u0, u1, u2, u3, wi, sp)
+                         : hair_chiang::chiangSample(st, d3(T), u0, u1, u2, u3, wi, sp)) || sp <= 1e-8)
+      break;
+    const lightrt::Vec3 L = lightrt::Vec3(float(wi.x), float(wi.y), float(wi.z)).normalize();
+    const lightrt::Vec3 f = eval(L);
+    thr = lightrt::Vec3(thr.x * f.x, thr.y * f.y, thr.z * f.z) * (1.0f / float(sp));
+    const float q = std::min(0.95f, std::max(thr.x, std::max(thr.y, thr.z)));   // Russian roulette
+    if (k >= 2) {
+      if (U(rng) >= q) break;
+      thr = thr * (1.0f / q);
+    }
+    pdf_prev = float(sp);
+    o = P;
+    d = L;
+    self_inst = hit.instance_id;
+    self_curve = hit.curve_id;
+  }
+  return acc;
+}
+
 void renderFrame(const scene::Scene& scene,
                  const RenderSettings& settings,
                  const CameraView& camera,
@@ -473,10 +587,19 @@ void renderFrame(const scene::Scene& scene,
                 return mat.light_hair ? lightrt_common::light_hair::pdf(lp, lst, d3(Tn), d3(L))
                                       : lightrt_common::hair_chiang::chiangPdf(st, d3(Tn), d3(L));
               };
-              auto shade = [&](const lightrt::Vec3& L, float pdf_self, float pdf_other) {
+              auto shade = [&](const lightrt::Vec3& L, float pdf_self, float pdf_other, bool bsdf_sample) {
                 lightrt::Ray shadow_ray(hit_pos + L * bias, L);
-                if (scene::traceSceneAnyHit(scene, shadow_ray, hit.instance_id, hit_prim_id, ray_time))
+                if (scene::traceSceneAnyHit(scene, shadow_ray, hit.instance_id, hit_prim_id, ray_time)) {
+                  if (bsdf_sample && settings.hair_bounces > 0) {   // blocked by a fiber: hair-to-hair path
+                    double f[3];
+                    if (mat.light_hair) lightrt_common::light_hair::evalRGB(lp, d3(Tn), d3(N), d3(L), d3(V), f);
+                    else lightrt_common::hair_chiang::chiangEval(cp, d3(Tn), d3(N), d3(L), d3(V), f);
+                    const lightrt::Vec3 thr(float(f[0] / pdf_self), float(f[1] / pdf_self), float(f[2] / pdf_self));
+                    color = color + hairIndirect(scene, hit_pos, L, thr, settings.hair_bounces, ray_time, rng,
+                                                         hit.instance_id, is_curve ? hit.curve_id : lightrt::kInvalidIndex) * brdf_scale;
+                  }
                   return;
+                }
                 double f[3];
                 if (mat.light_hair) lightrt_common::light_hair::evalRGB(lp, d3(Tn), d3(N), d3(L), d3(V), f);
                 else lightrt_common::hair_chiang::chiangEval(cp, d3(Tn), d3(N), d3(L), d3(V), f);
@@ -490,7 +613,7 @@ void renderFrame(const scene::Scene& scene,
                 float env_pdf = 0.0f;
                 lightrt::Vec3 L = sampleEnvmap(scene.envmap, dist01(rng), dist01(rng), env_pdf);
                 if (env_pdf > 1e-8f)
-                  shade(L, env_pdf, float(hpdf_of(L)));
+                  shade(L, env_pdf, float(hpdf_of(L)), false);
               }
               {
                 lightrt_common::hair_chiang::Vec3d wi;
@@ -500,7 +623,7 @@ void renderFrame(const scene::Scene& scene,
                                     : lightrt_common::hair_chiang::chiangSample(st, d3(Tn), u0, u1, u2, u3, wi, hpdf)) &&
                     hpdf > 1e-8) {
                   lightrt::Vec3 L = lightrt::Vec3(float(wi.x), float(wi.y), float(wi.z)).normalize();
-                  shade(L, float(hpdf), envmapPDF(scene.envmap, L));
+                  shade(L, float(hpdf), envmapPDF(scene.envmap, L), true);
                 }
               }
             } else if (has_envmap && mat.base_metalness > 0.5f && mat.specular_roughness < 0.05f) {

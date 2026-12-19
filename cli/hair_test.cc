@@ -16,9 +16,11 @@
 //   --hair-weight F        Hair BSDF weight (default 1.0)
 //   --width W --height H   Resolution
 //   --spp N                Samples per pixel
+//   --hair-bounces N       Hair-to-hair indirect bounces under the envmap (default 0: direct only)
 //   --output FILE          Output image path
 //   --reference            Also output diffuse-only reference image
 //   --env-sky              Add a sky-gradient environment map (no area lights)
+//   --env-const V          Uniform environment of radiance V (furnace test; no area lights)
 //   --tint-r/--tint-tt/--tint-trt R G B  chiang_hair_bsdf per-lobe tints (default 1)
 //   --lobe-roughness vR sR vTT sTT vTRT sTRT  per-lobe roughness, replacing the
 //                          artist mapping of --hair-roughness/--hair-azimuth-rough
@@ -161,6 +163,7 @@ int main(int argc, char* argv[]) {
   mat.base_color = Vec3(0.6f, 0.3f, 0.1f);
 
   int num_strands = 50;
+  float env_const = -1.0f;   // >= 0: uniform environment of this radiance (furnace test)
   RenderSettings settings;
   settings.width = 512;
   settings.height = 384;
@@ -189,6 +192,8 @@ int main(int argc, char* argv[]) {
       mat.base_color = mat.hair_color;
     } else if (!std::strcmp(argv[i], "--env-sky")) {
       env_sky = true;
+    } else if (!std::strcmp(argv[i], "--env-const") && i + 1 < argc) {
+      env_const = (float)std::atof(argv[++i]);
     } else if (!std::strcmp(argv[i], "--hair-absorption") && i + 3 < argc) {
       mat.hair_absorption.x = (float)std::atof(argv[++i]);
       mat.hair_absorption.y = (float)std::atof(argv[++i]);
@@ -253,6 +258,8 @@ int main(int argc, char* argv[]) {
       settings.height = (uint32_t)std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--spp") && i + 1 < argc)
       settings.spp = (uint32_t)std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--hair-bounces") && i + 1 < argc)
+      settings.hair_bounces = (uint32_t)std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--output") && i + 1 < argc)
       output_file = argv[++i];
     else if (!std::strcmp(argv[i], "--reference"))
@@ -286,7 +293,13 @@ int main(int argc, char* argv[]) {
   addInstance(sc, curve_mesh_id, Vec3(0, -0.6f, 0));
 
   // Lights
-  if (env_sky) {
+  if (env_const >= 0.0f) {
+    EnvmapData& env = sc.envmap;
+    env.width = 16;
+    env.height = 8;
+    env.pixels.assign(size_t(env.width) * env.height * 3, env_const);
+    scene::shading::buildEnvmapCDF(env);
+  } else if (env_sky) {
     // Lat-long sky: bright warm band near the horizon behind the hair, blue zenith.
     EnvmapData& env = sc.envmap;
     env.width = 128;
