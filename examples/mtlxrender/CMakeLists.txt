@@ -17,7 +17,7 @@ file(GLOB TINYEXR_SRC ${TINYEXR}/src/*.c)
 
 # First-party sources (full warnings).
 set(APP_SRC
-    main.c pathtrace.c bsdf.c env.c framebuffer.c color.c
+    main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c bsdf.c env.c framebuffer.c color.c
     gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c
     material_bind.c texture.c)
 # Third-party sources (compiled quietly).
@@ -128,9 +128,54 @@ add_test(NAME pixel_filter COMMAND pixel_filter)
 add_executable(lightbsdf_response tests/lightbsdf_response.c)
 add_executable(lightbsdf_furnace tests/lightbsdf_furnace.c)
 add_executable(lightbsdf_kernel_test tests/lightbsdf_kernel_test.c)
+add_executable(lightbsdf_spectral_test tests/lightbsdf_spectral_test.c)
+add_executable(lightbsdf_skin_test tests/lightbsdf_skin_test.c)
+# Spectral ColorChecker: coefficient texture -> lbs_eval -> XYZ under CIE illuminants.
+add_executable(spectral_checker spectral_checker.c ${TINYEXR_SRC})
+target_include_directories(spectral_checker PRIVATE ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectral_checker PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
+target_compile_options(spectral_checker PRIVATE -ffp-contract=off)
+target_link_libraries(spectral_checker PRIVATE m)
+# Spectral path tracer end to end (links the renderer minus main.c).
+set(APP_LIB_SRC ${APP_SRC} ${APP_VK_SRC})
+list(REMOVE_ITEM APP_LIB_SRC main.c)
+add_executable(spectral_render_test tests/spectral_render_test.c ${APP_LIB_SRC} ${TP_SRC} ${VERIFIED_SRC})
+target_include_directories(spectral_render_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectral_render_test PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS)
+target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse4.1> $<$<BOOL:${HAS_AVX2}>:-mavx2> $<$<BOOL:${HAS_AVX2}>:-mfma>)
+target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
+add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
+
+# Adaptive spectra: knot curves vs the cosine series on peaky and measured spectra.
+add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c spectrum_parse.c ${TINYEXR_SRC})
+target_include_directories(spectrum_var_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectrum_var_test PRIVATE EXR_NO_JPH EXR_NO_ZSTD)
+target_compile_options(spectrum_var_test PRIVATE -ffp-contract=off)
+target_link_libraries(spectrum_var_test PRIVATE m)
+add_test(NAME spectrum_var_test COMMAND spectrum_var_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
+add_test(NAME spectral_checker COMMAND spectral_checker ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
+# The texture LightUSD's Tydra builds from a stage that references 1.DS.exr (tests/data/
+# patch1_1DS.spdtex, written by lusd-spectral-export) must equal this tool's own fit and render
+# to the measured colour.
+add_test(NAME spectral_checker_tydra COMMAND spectral_checker --spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/patch1_1DS.spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr)
+# Same texture under the light that stage authored (lusd-spectral-export writes light.txt:
+# illuminantPreset = "blackbody", colorTemperature = 2700).
+add_test(NAME spectral_checker_tydra_light COMMAND spectral_checker --spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/patch1_1DS.spdtex
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr --light blackbody:2700)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
-foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_bind)
+add_executable(skin_exhaustive tests/skin_exhaustive.c)
+target_include_directories(skin_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if(NOT MSVC)
+    target_compile_options(skin_exhaustive PRIVATE -ffp-contract=off)
+    target_link_libraries(skin_exhaustive PRIVATE m)
+endif()
+add_test(NAME skin_exhaustive COMMAND skin_exhaustive)
+
+foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_skin_test lightbsdf_bind)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(${t} PRIVATE _POSIX_C_SOURCE=200809L)
     target_link_libraries(${t} PRIVATE m)

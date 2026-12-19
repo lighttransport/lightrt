@@ -76,4 +76,7 @@ fi
 "${GLSLANG}" -V --target-env vulkan1.2 --vn lightbsdf_vk_test_spv \
     -o "${SH}/../../tests/lightbsdf_vk_test.spv.h" "${SH}/../../tests/lightbsdf_vk_test.comp"
 
+"${GLSLANG}" -V --target-env vulkan1.2 --vn light_hair_vk_test_spv \
+    -o "${SH}/../../tests/light_hair_vk_test.spv.h" "${SH}/../../tests/light_hair_vk_test.comp"
+
 echo "done."

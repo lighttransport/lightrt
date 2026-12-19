@@ -80,6 +80,18 @@ struct OpenPBRMaterial {
   lightrt::Vec3  hair_absorption             = {0.0f, 0.0f, 0.0f};
   lightrt::Vec3  hair_color                  = {0.8f, 0.5f, 0.2f};
   float          hair_weight                 = 0.0f; // 0=standard, 1=full hair BSDF
+  // chiang_hair_bsdf inputs a MaterialX loader can set directly (PBRSpec L1268-1290).
+  lightrt::Vec3  hair_tint_R                 = {1.0f, 1.0f, 1.0f};
+  lightrt::Vec3  hair_tint_TT                = {1.0f, 1.0f, 1.0f};
+  lightrt::Vec3  hair_tint_TRT               = {1.0f, 1.0f, 1.0f};
+  // roughness_R/TT/TRT as (longitudinal variance, azimuthal logistic scale); used
+  // instead of the artist (longitudinal, azimuthal) mapping when hair_lobe_roughness_set.
+  float          hair_lobe_roughness[6]      = {0.1f, 0.1f, 0.05f, 0.05f, 0.2f, 0.2f};
+  bool           hair_lobe_roughness_set     = false;
+  // LightHairBSDF (common/light_hair_spectral.hh): when set, curves with hair_weight > 0 are shaded by the
+  // spectral biophysical model instead (a lightrt_common::light_hair::Params owned by the caller; its ior,
+  // roughness and cuticle are taken from the chiang inputs above).
+  const void*    light_hair                  = nullptr;
 
   // --- Texture image indices (-1 = none) ---
   int32_t        base_color_tex_id     = -1;

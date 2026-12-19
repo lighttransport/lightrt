@@ -1,4 +1,5 @@
 #include "pathtrace.h"
+#include "pathtrace_internal.h"
 #include "bsdf.h"
 #include "mtlx_eval.h"
 
@@ -11,21 +12,11 @@
 
 #define TILE 16
 
-/* Per-hit shading geometry pulled from the flat side tables. */
-typedef struct {
-    v3  P;       /* world hit point */
-    v3  Ns;      /* interpolated shading normal */
-    v3  Ng;      /* geometric normal */
-    v3  dpdu;    /* UV tangent */
-    float uv[2];
-    int surface_node;
-} HitInfo;
-
-static v3 ray_point(const lrt_ray *r, float t) {
+v3 pt_ray_point(const lrt_ray *r, float t) {
     return v3_make(r->org[0] + r->dir[0] * t, r->org[1] + r->dir[1] * t, r->org[2] + r->dir[2] * t);
 }
 
-static void fill_hit(const Scene *s, const MaterialBinding *bind, const lrt_ray *ray,
+void pt_fill_hit(const Scene *s, const MaterialBinding *bind, const lrt_ray *ray,
                      const lrt_hit *hit, HitInfo *hi) {
     uint32_t pid = hit->prim_id;
     float u = hit->u, v = hit->v, w = 1.0f - u - v;
@@ -42,7 +33,7 @@ static void fill_hit(const Scene *s, const MaterialBinding *bind, const lrt_ray 
     v3 p0 = v3_make(P[0], P[1], P[2]), p1 = v3_make(P[3], P[4], P[5]), p2 = v3_make(P[6], P[7], P[8]);
     v3 e1 = v3_sub(p1, p0), e2 = v3_sub(p2, p0);
     hi->Ng = v3_normalize(v3_cross(e1, e2));
-    hi->P = ray_point(ray, hit->t);
+    hi->P = pt_ray_point(ray, hit->t);
 
     /* UV tangent (Lengyel) for normal mapping */
     float du1 = UV[2] - UV[0], dv1 = UV[3] - UV[1];
@@ -59,7 +50,7 @@ static void fill_hit(const Scene *s, const MaterialBinding *bind, const lrt_ray 
     hi->surface_node = (geom >= 0 && geom < bind->ngeom) ? bind->geom_to_surface[geom] : -1;
 }
 
-static lrt_ray make_ray(v3 org, v3 dir, v3 ng, float tmax) {
+lrt_ray pt_make_ray(v3 org, v3 dir, v3 ng, float tmax) {
     lrt_ray r;
     float s = (v3_dot(dir, ng) < 0.0f) ? -1.0f : 1.0f;
     v3 o = v3_add(org, v3_scale(ng, s * 1e-4f));
@@ -69,7 +60,7 @@ static lrt_ray make_ray(v3 org, v3 dir, v3 ng, float tmax) {
     return r;
 }
 
-static float mis_power(float a, float b) { float a2 = a * a; return a2 / (a2 + b * b); }
+float pt_mis_power(float a, float b) { float a2 = a * a; return a2 / (a2 + b * b); }
 
 /* Optional random-walk subsurface scattering. Returns 1 if the walk exited the
  * medium (P/N updated, throughput scaled by albedo per scatter); 0 if absorbed. */
@@ -83,16 +74,16 @@ static int sss_walk(const Scene *s, v3 *P, v3 N, const OpenPBRParams *p, pcg32 *
     v3 dir = v3_neg(v3_normalize(N)); /* enter the surface */
     for (int step = 0; step < 256; step++) {
         float dist = -logf(1.0f - pcg32_f(rng)) / sigma_t;
-        lrt_ray r = make_ray(cur, dir, v3_neg(dir), dist);
+        lrt_ray r = pt_make_ray(cur, dir, v3_neg(dir), dist);
         lrt_hit h;
         if (lrt_tri_intersect1(s->bvh, &r, &h)) {
             float tsurf = h.t;
             if (dist < tsurf) {
-                cur = ray_point(&r, dist);
+                cur = pt_ray_point(&r, dist);
                 dir = sample_uniform_sphere(pcg32_f(rng), pcg32_f(rng));
                 *throughput = v3_mul(*throughput, albedo);
             } else {
-                *P = ray_point(&r, tsurf);
+                *P = pt_ray_point(&r, tsurf);
                 return 1; /* exited */
             }
         } else {
@@ -126,7 +117,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
             if (!(depth == 0 && hide_env_bg)) {
                 v3 Le = env_eval(env, dir);
                 float w = 1.0f;
-                if (!specular_bounce) { float pe = env_pdf(env, dir); w = mis_power(prev_pdf, pe); }
+                if (!specular_bounce) { float pe = env_pdf(env, dir); w = pt_mis_power(prev_pdf, pe); }
                 radiance = v3_add(radiance, v3_mul(throughput, v3_scale(Le, w)));
             }
             break;
@@ -148,7 +139,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
         }
 
         HitInfo hi;
-        fill_hit(s, bind, &ray, &hit, &hi);
+        pt_fill_hit(s, bind, &ray, &hit, &hi);
         v3 wo = v3_neg(dir);
         ctx.V = wo; /* surface-to-view direction for MaterialX nodes and EDFs */
 
@@ -177,9 +168,9 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
                 v3 f = bsdf_eval(&params, Nsh, wo, wi_l, &pdf_b);
                 float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_l));
                 if (pdf_b > 0.0f && (f.x + f.y + f.z) > 0.0f) {
-                    lrt_ray sr = make_ray(hi.P, wi_l, hi.Ng, 1e30f);
+                    lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
                     if (!lrt_tri_occluded1(s->bvh, &sr)) {
-                        float w = mis_power(pdf_l, pdf_b);
+                        float w = pt_mis_power(pdf_l, pdf_b);
                         radiance = v3_add(radiance, v3_mul(v3_mul(throughput, f),
                                                            v3_scale(L, ndl * w / pdf_l)));
                     }
@@ -194,7 +185,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
             v3 f = bsdf_eval(&params, Nsh, wo, wi_s, &pdf_b);
             float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_s));
             if ((f.x + f.y + f.z) > 0.0f && ndl > 0.0f) {
-                lrt_ray sr = make_ray(hi.P, wi_s, hi.Ng, 1e30f);
+                lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
                 if (!lrt_tri_occluded1(s->bvh, &sr))
                     radiance = v3_add(radiance, v3_mul(v3_mul(throughput, f),
                                                        v3_scale(sun->radiance, ndl)));
@@ -231,7 +222,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
             else            { in_medium = 0; }
         }
 
-        ray = make_ray(hi.P, bs.wi, hi.Ng, 1e30f);
+        ray = pt_make_ray(hi.P, bs.wi, hi.Ng, 1e30f);
     }
     return radiance;
 }

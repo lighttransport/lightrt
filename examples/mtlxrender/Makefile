@@ -26,7 +26,7 @@ BUILD = build$(if $(VK),-vk,)
 
 # our first-party sources (full warnings). raytracer_vk.c is empty unless
 # MTLX_HAVE_VK is defined, so it is always listed.
-APP_SRC = main.c pathtrace.c pathtrace_wf.c raytracer.c raytracer_vk.c \
+APP_SRC = main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c pathtrace_wf.c raytracer.c raytracer_vk.c \
           bsdf.c env.c framebuffer.c color.c \
           gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c \
           material_bind.c texture.c verified_float.c verified_math.c verified_eval.c verified_bounds.c verified_ranges.c verified_fixed.c verified_normal.c verified_direction.c verified_single_power.c verified_local_geometry.c verified_vndf.c passive_film.c
@@ -162,8 +162,10 @@ check: node_truth mtlxrender
 	./node_truth
 	./golden.sh check
 
+# -MMD -MP: each first-party object records the headers it includes (build/*.d), so editing a
+# header such as skin.h or skin_tables.inc rebuilds every object that uses it.
 $(BUILD)/%.o: %.c | $(BUILD)
-	$(CC) $(CFLAGS) $(WARN) -c $< -o $@
+	$(CC) $(CFLAGS) $(WARN) -MMD -MP -c $< -o $@
 
 # pattern rules for the (few) third-party sources in various dirs
 $(BUILD)/tp_%.o: %.c | $(BUILD)
@@ -218,3 +220,5 @@ $(BUILD)/verified_single_power.o: verified_single_power.h verified_anisotropic_s
 $(BUILD)/verified_local_geometry.o: verified_transmission_horizon_program.h verified_reflection_horizon_program.h verified_world_program.h verified_direction.h verified_single_power.h verified_float.h verified_outgoing_program.h verified_normal_float_program.h verified_ranges.h
 
 $(BUILD)/verified_vndf.o: verified_vndf.h verified_direction.h verified_float.h verified_math.h verified_normal.h
+
+-include $(wildcard $(BUILD)/*.d)

@@ -14,6 +14,10 @@ struct RenderSettings {
   uint32_t height = 600;
   uint32_t spp = 1;
   uint32_t mblur_samples = 1;
+  // Hair-to-hair indirect bounces under the environment map (0: direct light only, as before). A hair
+  // BSDF sample blocked by another fiber continues through it with the same hair BSDF, environment
+  // sampling and MIS, up to this many fiber vertices.
+  uint32_t hair_bounces = 0;
 };
 
 struct CameraView {

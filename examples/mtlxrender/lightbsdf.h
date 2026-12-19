@@ -401,8 +401,8 @@ LB_FN int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
  * of out[] that comes from the cosine lobes. glass_on = 0 leaves out the rough
  * glass that the walk samples. Thick glass under the walk has no evaluated
  * transmission. */
-LB_FN float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_out[3],
-                                  int glass_on) {
+LB_FN float lb_eval_terms_mode(const LbState *s, LbV wi, float out[3], float diffuse_out[3],
+                                  int glass_on, int reciprocal) {
     const LbParams *p = &s->p;
     LbV v = s->v;
     float cw = lb_clamp01(p->coat_weight);
@@ -420,13 +420,34 @@ LB_FN float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_
         float coat = cw * lb_schlick(s->f0c, voh) * lb_mask(s->ac, v, wi.x, wi.y, wi.z) * dc;
         float f = lb_fresnel(s->eta, voh);
         float glass = (glass_on ? f * g : 0.0f) + (p->thin_walled ? s->w.white_through * s->back * lam : 0.0f);
+        /* The EXT-003 reference uses one-sided attenuation. In the reciprocal
+         * mode each elastic reflection term takes the smaller of its two
+         * layer budgets. Keep the sampling probabilities view-conditioned. */
+        LbWeights in_w = s->w;
+        float back = s->back;
+        if (reciprocal) {
+            in_w = lb_weights(p, wi.z);
+            if (p->thin_walled) back = lb_fresnel(s->eta, wi.z);
+        }
         for (int i = 0; i < 3; ++i) {
             float bc = lb_clamp01(p->base_color[i]);
             float cos_part = s->w.diffuse[i] * lam + s->w.metal_comp[i] * lam;
             float spec = (1.0f - m) * (1.0f - tw) * lb_schlick(s->f0s, voh) * g +
                          m * lb_schlick(bc, voh) * g;
-            out[i] = coat + s->w.coat_through[i] * (spec + (1.0f - m) * tw * glass + cos_part);
-            if (diffuse_out) diffuse_out[i] = s->w.coat_through[i] * cos_part;
+            if (reciprocal) {
+                float co = s->w.coat_through[i], ci = in_w.coat_through[i];
+                float diffuse = fminf(co * s->w.diffuse[i], ci * in_w.diffuse[i]);
+                float metal = fminf(co * s->w.metal_comp[i], ci * in_w.metal_comp[i]);
+                float thin = p->thin_walled ? fminf(co * s->w.white_through * s->back,
+                                                    ci * in_w.white_through * back) : 0.0f;
+                float beneath = spec + (glass_on ? (1.0f - m) * tw * f * g : 0.0f);
+                out[i] = coat + fminf(co, ci) * beneath +
+                         (diffuse + metal + (1.0f - m) * tw * thin) * lam;
+                if (diffuse_out) diffuse_out[i] = (diffuse + metal) * lam;
+            } else {
+                out[i] = coat + s->w.coat_through[i] * (spec + (1.0f - m) * tw * glass + cos_part);
+                if (diffuse_out) diffuse_out[i] = s->w.coat_through[i] * cos_part;
+            }
         }
         pdf = s->prob[LB_COAT] * dc + s->prob[LB_SPEC] * d + (glass_on ? s->prob[LB_GLASS] * f * d : 0.0f) +
               s->prob[LB_UP] * lam;
@@ -470,6 +491,10 @@ LB_FN float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_
     return pdf;
 }
 
+LB_FN float lb_eval_terms(const LbState *s, LbV wi, float out[3], float diffuse_out[3], int glass_on) {
+    return lb_eval_terms_mode(s, wi, out, diffuse_out, glass_on, 0);
+}
+
 LB_FN float lb_eval_local(const LbState *s, LbV wi, float out[3], float diffuse_out[3]) {
     return lb_eval_terms(s, wi, out, diffuse_out, 1);
 }
@@ -492,7 +517,7 @@ typedef struct {
 
 /* r0 picks the lobe, (r1, r2) the direction, r3 reflection or refraction;
  * seed drives the walk. Returns 0 for an absorbed sample. */
-LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, float r3,
+LB_FN int lb_sample_mode(const LbParams *p, int reciprocal, LbV wo, float r0, float r1, float r2, float r3,
                             uint32_t seed, LbSample *out) {
     LbState s;
     if (!lb_prepare(p, wo, &s)) return 0;
@@ -514,7 +539,10 @@ LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, flo
             float t = 1.0f;
             if (p->transmission_depth <= 0.0f)
                 for (int c = 0; c < k.crossings; ++c) t *= lb_clamp01(p->transmission_color[i]);
-            out->weight[i] = s.w.coat_through[i] * (1.0f - m) * tw * t / s.prob[LB_GLASS];
+            float pass = s.w.coat_through[i];
+            if (reciprocal && l.z > 0.0f)
+                pass = fminf(pass, lb_weights(p, l.z).coat_through[i]);
+            out->weight[i] = pass * (1.0f - m) * tw * t / s.prob[LB_GLASS];
         }
         out->transmitted = l.z < 0.0f;
         out->delta = !(k.bounces == 1 && l.z > 0.0f);
@@ -547,7 +575,7 @@ LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, flo
     }
     wi = lb_normalize(wi);
     float val[3];
-    float pdf = lb_eval_terms(&s, wi, val, 0, !s.walk);
+    float pdf = lb_eval_terms_mode(&s, wi, val, 0, !s.walk, reciprocal);
     if (!(pdf > 0.0f)) return 0;
     for (int i = 0; i < 3; ++i) out->weight[i] = val[i] / pdf;
     /* light sampling weighs against the full mixture, walk included */
@@ -560,6 +588,11 @@ LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, flo
     if (s.inside) wi.z = -wi.z;
     out->wi = wi;
     return 1;
+}
+
+LB_FN int lb_sample(const LbParams *p, LbV wo, float r0, float r1, float r2, float r3,
+                    uint32_t seed, LbSample *out) {
+    return lb_sample_mode(p, 0, wo, r0, r1, r2, r3, seed, out);
 }
 
 #endif /* MTLXRENDER_LIGHTBSDF_H_ */

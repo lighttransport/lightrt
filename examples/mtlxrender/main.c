@@ -130,8 +130,16 @@ static void usage(const char *prog) {
         "  --sun-az <deg>         sun azimuth (default 130)\n"
         "  --sun-el <deg>         sun elevation (default 45)\n"
         "  --sun-intensity <f>    sun radiance scale (default 3)\n"
+        "  --spectral             spectral path tracer: hero wavelength sets, spectral LightBSDF\n"
+        "                         for every material (EXT-004); output stays linear sRGB\n"
+        "  --wavelength-sampling M  importance (default, light spectrum x CMF) | uniform\n"
+        "  --spectral-budget <dE> CIEDE2000 budget of fitted spectra (default 0.5; abs error 0.02)\n"
+        "  --spectral-stats       print the form (cosine-8 / knot curve) of every spectral input\n"
+        "  --light-spectrum S     spectrum of env and sun: D65 (default), D50, A, E, F1, F2, F7, F11,\n"
+        "                         blackbody:<kelvin>\n"
         "  --exposure <f>         PNG tonemap exposure (default 1)\n"
-        "  --sss-walk             enable random-walk subsurface scattering\n"
+        "  --hair-tubes <r>       light_hair_bsdf geometry is tubes of radius r (h from the normal); default ribbons\n"
+        "  --sss-walk             enable random-walk subsurface scattering (with --spectral: skin diffusion by the model exit radius)\n"
         "  --hq                   high-quality SBVH build\n"
         "  --cam-yaw <deg> --cam-pitch <deg> --cam-dist <f>   orbit camera\n"
         "  --cam-eye x,y,z --cam-target x,y,z --cam-fov <deg>  explicit look-at\n"
@@ -152,6 +160,7 @@ int main(int argc, char **argv) {
     const char *gltf_path = NULL, *obj_path = NULL, *mtlx_path = NULL;
     const char *out_path = "chess.exr", *png_path = NULL, *env_path = NULL;
     const char *srgb_path = NULL; /* plain linear->sRGB PNG (no ACES) for verify harness */
+    float hair_tube_radius = 0.0f;
     int W = 800, H = 600, spp = 64, bounces = 8, threads = 0, hq = 0, sss_walk = 0, sky = 0;
     int pixel_filter_tent = 0;
     int hide_env_bg = 0; /* black background, env still lights (for verify harness) */
@@ -166,6 +175,10 @@ int main(int argc, char **argv) {
     v3 sun_color = {1.0f, 0.95f, 0.85f};
     const char *backend = "cpu"; /* cpu (tiled) | vk (GPU-traced wavefront) */
     int gpu_validate = 0;
+    int spectral_on = 0, wl_importance = 1;
+    const char *light_spectrum = "D65";
+    float spectral_budget = 0.0f;
+    int spectral_stats = 0;
     int ms_dielectric_on = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -219,8 +232,19 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--sun-az")) sun_az = (float)atof(NEXT);
         else if (!strcmp(a, "--sun-el")) sun_el = (float)atof(NEXT);
         else if (!strcmp(a, "--sun-intensity")) sun_intensity = (float)atof(NEXT);
+        else if (!strcmp(a, "--spectral")) spectral_on = 1;
+        else if (!strcmp(a, "--wavelength-sampling")) {
+            const char *m = NEXT;
+            if (!strcmp(m, "importance")) wl_importance = 1;
+            else if (!strcmp(m, "uniform")) wl_importance = 0;
+            else { fprintf(stderr, "--wavelength-sampling: importance or uniform\n"); return 1; }
+        }
+        else if (!strcmp(a, "--light-spectrum")) light_spectrum = NEXT;
+        else if (!strcmp(a, "--spectral-budget")) spectral_budget = (float)atof(NEXT);
+        else if (!strcmp(a, "--spectral-stats")) spectral_stats = 1;
         else if (!strcmp(a, "--exposure")) exposure = (float)atof(NEXT);
         else if (!strcmp(a, "--sss-walk")) sss_walk = 1;
+        else if (!strcmp(a, "--hair-tubes")) hair_tube_radius = (float)atof(NEXT);
         else if (!strcmp(a, "--hq")) hq = 1;
         else if (!strcmp(a, "--cam-yaw")) cam_yaw = (float)atof(NEXT);
         else if (!strcmp(a, "--cam-pitch")) cam_pitch = (float)atof(NEXT);
@@ -304,6 +328,7 @@ int main(int argc, char **argv) {
     cfg.width = W; cfg.height = H; cfg.spp = spp; cfg.max_bounces = bounces;
     cfg.nthreads = threads > 0 ? threads : (int)cpu_count();
     cfg.sss_walk = sss_walk; cfg.seed = 12345u;
+    cfg.hair_tube_radius = hair_tube_radius;
     cfg.hide_env_bg = hide_env_bg;
     cfg.pixel_filter_tent = pixel_filter_tent;
 
@@ -315,6 +340,20 @@ int main(int argc, char **argv) {
         cfg.sun.radiance = v3_scale(sun_color, sun_intensity);
     }
 
+    if (spectral_on) {
+        cfg.spectral.mode = wl_importance ? 2 : 1;
+        cfg.spectral.budget_de = spectral_budget;
+        cfg.spectral.stats = spectral_stats;
+        cfg.spectral.base_dir = base_dir;
+        if (spectral_parse_light(light_spectrum, &cfg.spectral.light, &cfg.spectral.kelvin)) {
+            fprintf(stderr, "--light-spectrum: unknown spectrum '%s'\n", light_spectrum);
+            return 1;
+        }
+        if (strcmp(backend, "cpu") || gpu_validate) {
+            fprintf(stderr, "--spectral runs on the tiled CPU backend only\n");
+            return 1;
+        }
+    }
     fprintf(stderr, "render %dx%d spp=%d bounces=%d threads=%d backend=%s\n",
             W, H, spp, bounces, cfg.nthreads, gpu_validate ? "gpu-validate" : backend);
 
@@ -372,6 +411,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "backend vk: built without Vulkan (use VK=1); using CPU\n");
         render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
 #endif
+    } else if (spectral_on) {
+        render_spectral(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+        if (cfg.spectral.collapsed_paths)
+            fprintf(stderr, "spectral: %ld paths collapsed to one wavelength (dispersion)\n",
+                    cfg.spectral.collapsed_paths);
     } else {
         render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
     }
