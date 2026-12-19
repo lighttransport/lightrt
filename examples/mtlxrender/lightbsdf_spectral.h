@@ -102,15 +102,20 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
 }
 
 /* Strip certificates bound Schlick black by 1/(1+4 alpha) for any alpha in [1/64, 1]. White is
- * bounded by one. Fade the extra pass out over the certified overlap. pass is the layer's own
- * unweighted pass (1 - its albedo bound), returned unchanged outside the strip. */
+ * bounded by one. For alpha < 5/64 the certified extension covers mu in [1/16384, 11/128] and
+ * takes the larger of the previous guard pass and the direct strip pass; larger alpha fades the
+ * extra pass out over the original overlap [1/16384, 1/32]. pass is the layer's own unweighted
+ * pass (1 - its albedo bound), returned unchanged outside the certified strip. */
 SP_FN float lbs_strip_pass(float a, float f0, float mu, float pass) {
-    if (mu >= 1.0f/32.0f || mu < 1.0f/16384.0f) return pass;
+    if (mu < 1.0f/16384.0f) return pass;
     float x = 4.0f * a;
     float strip = (1.0f - f0) * (x / (1.0f + x));
-    if (mu <= 1.0f/64.0f) return strip;
+    int ext = a < 5.0f/64.0f && mu <= 11.0f/128.0f;
+    if (!ext && mu >= 1.0f/32.0f) return pass;
+    if (!ext && mu <= 1.0f/64.0f) return strip;
     float raw = f0 * lb_a_raw(a, mu) + (1.0f - f0) * lb_b_raw(a, mu);
     float previous = fmaxf(0.0f, 1.0f - fmaxf(9.0f - 512.0f * mu, raw));
+    if (ext) return fmaxf(previous, strip);
     return fmaxf(previous, fminf(2.0f - 64.0f * mu, strip));
 }
 
@@ -144,7 +149,8 @@ SP_FN float lbs_coat_skin_through(const LbState *s, float mu, int i) {
     float cw = lb_clamp01(s->p.coat_weight);
     float tint = 1.0f - cw * (1.0f - lb_clamp01(s->p.coat_color[i]));
     float u = lb_albedo_upper(s->ac, s->f0c, mu);
-    if (mu >= 1.0f/32.0f || mu < 1.0f/16384.0f)   /* bit-identical to lb_weights' coat_through */
+    float strip_ext = s->ac < 5.0f/64.0f && mu <= 11.0f/128.0f;
+    if (mu < 1.0f/16384.0f || (!strip_ext && mu >= 1.0f/32.0f))   /* as lb_weights' coat_through */
         return tint * fmaxf(0.0f, 1.0f - cw * u);
     return tint * ((1.0f - cw) + cw * lbs_strip_pass(s->ac, s->f0c, mu, fmaxf(0.0f, 1.0f - u)));
 }
