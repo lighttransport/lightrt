@@ -101,12 +101,16 @@ SP_FN float lbs_diffuse_cos(const LbState *s, LbV wi, int i) {
     return fminf(s->w.coat_through[i] * s->w.diffuse[i], w.coat_through[i] * w.diffuse[i]) * (wi.z / LB_PI);
 }
 
-/* Keep full reflection below the certified cosine floor. Fade the guard
- * over 1/512 above it. The original weights still define the removed term. */
+/* Strip certificates bound Schlick black by 1/(1+4 alpha). White is
+ * bounded by one. Fade the extra pass out over the certified overlap. */
 SP_FN float lbs_skin_pass(const LbState *s, float mu, float pass) {
-    if (mu >= 1.0f/32.0f || mu <= 1.0f/64.0f) return pass;
+    if (mu >= 1.0f/32.0f || mu < 1.0f/16384.0f) return pass;
+    float x = 4.0f * s->a;
+    float strip = (1.0f - s->f0s) * (x / (1.0f + x));
+    if (mu <= 1.0f/64.0f) return strip;
     float raw = s->f0s * lb_a_raw(s->a, mu) + (1.0f - s->f0s) * lb_b_raw(s->a, mu);
-    return fmaxf(0.0f, 1.0f - fmaxf(9.0f - 512.0f * mu, raw));
+    float previous = fmaxf(0.0f, 1.0f - fmaxf(9.0f - 512.0f * mu, raw));
+    return fmaxf(previous, fminf(2.0f - 64.0f * mu, strip));
 }
 
 /* Replace only the skin share of the reciprocally attenuated diffuse term.

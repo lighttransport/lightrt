@@ -81,11 +81,16 @@ vec3 lbs_diffuse_cos(LbState s, vec3 wi) {
   return min(s.w.coat_through * s.w.diffuse, iw.coat_through * iw.diffuse) * (wi.z / LB_PI);
 }
 
-// Same certified floor and narrow skin transition as lbs_skin_pass on the host.
+/* Strip certificates bound Schlick black by 1/(1+4 alpha). White is
+ * bounded by one. Fade the extra pass out over the certified overlap. */
 float lbs_skin_pass(LbState s, float mu, float pass) {
-  if (mu >= 1.0/32.0 || mu <= 1.0/64.0) return pass;
+  if (mu >= 1.0/32.0 || mu < 1.0/16384.0) return pass;
+  float x = 4.0 * s.a;
+  float strip = (1.0 - s.f0s) * (x / (1.0 + x));
+  if (mu <= 1.0/64.0) return strip;
   float raw = s.f0s * lb_a_raw(s.a, mu) + (1.0 - s.f0s) * lb_b_raw(s.a, mu);
-  return max(0.0, 1.0 - max(9.0 - 512.0 * mu, raw));
+  float previous = max(0.0, 1.0 - max(9.0 - 512.0 * mu, raw));
+  return max(previous, min(2.0 - 64.0 * mu, strip));
 }
 // What the skin angular factor removes from the cosine lobe (lightbsdf_spectral.h lbs_skin_ang_loss).
 vec3 lbs_skin_ang_loss(LbsParams p, LbState s, vec3 wi, vec3 nm) {
