@@ -3,9 +3,9 @@
 struct LbsSkin { float weight, melanin, eumelanin, epidermis, blood, oxygen; };
 float lbs_skin_c01(float x) { return x > 0.0 ? (x < 1.0 ? x : 1.0) : 0.0; }
 float lbs_skin_blood(float nm, float sat) {
-  float t = (nm - 380.0) * 0.2;
-  t = t < 0.0 ? 0.0 : (t > 79.999 ? 79.999 : t);
-  int i = int(t); float f = t - float(i);
+  float d = min(400.0, max(0.0, nm - 380.0));
+  int i = min(int(d / 5.0), 79);
+  float f = (d - 5.0 * float(i)) / 5.0;
   float o2 = LBS_SKIN_HBO2[i] * (1.0 - f) + LBS_SKIN_HBO2[i + 1] * f;
   float hb = LBS_SKIN_HB[i] * (1.0 - f) + LBS_SKIN_HB[i + 1] * f;
   return sat * o2 + (1.0 - sat) * hb;

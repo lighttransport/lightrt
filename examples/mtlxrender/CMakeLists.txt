@@ -167,6 +167,14 @@ add_test(NAME spectral_checker_tydra_light COMMAND spectral_checker --spdtex
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral/1.DS.exr --light blackbody:2700)
 add_executable(lightbsdf_bind tests/lightbsdf_bind.c tests/texture_stub.c
     bsdf.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c)
+add_executable(skin_exhaustive tests/skin_exhaustive.c)
+target_include_directories(skin_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if(NOT MSVC)
+    target_compile_options(skin_exhaustive PRIVATE -ffp-contract=off)
+    target_link_libraries(skin_exhaustive PRIVATE m)
+endif()
+add_test(NAME skin_exhaustive COMMAND skin_exhaustive)
+
 foreach(t lightbsdf_response lightbsdf_furnace lightbsdf_kernel_test lightbsdf_spectral_test lightbsdf_skin_test lightbsdf_bind)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(${t} PRIVATE _POSIX_C_SOURCE=200809L)

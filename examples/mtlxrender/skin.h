@@ -34,21 +34,23 @@ SP_FN void lbs_skin_defaults(LbsSkin *s) {
 
 /* blood absorption [cm^-1] at nm and saturation sat (linear table interpolation) */
 SP_FN float lbs_skin_blood(float nm, float sat) {
-    float t = (nm - 380.0f) * 0.2f;
-    t = t < 0.0f ? 0.0f : (t > 79.999f ? 79.999f : t);
-    int i = (int)t; float f = t - (float)i;
+    /* d = nm - 380 and d - 5 i are exact in float, so f is (d - 5 i) / 5 rounded once (skin_exhaustive.c) */
+    float d = fminf(400.0f, fmaxf(0.0f, nm - 380.0f));
+    int i = (int)(d / 5.0f); if (i > 79) i = 79;
+    float f = (d - 5.0f * (float)i) / 5.0f;
     float o2 = LBS_SKIN_HBO2[i] * (1.0f - f) + LBS_SKIN_HBO2[i + 1] * f;
     float hb = LBS_SKIN_HB[i] * (1.0f - f) + LBS_SKIN_HB[i + 1] * f;
     return sat * o2 + (1.0f - sat) * hb;
 }
 
-/* packaging factor (1 - exp(-x)) / x of blood in vessels, x = mu VD; series below 0.01 (same in skin.glsl) */
+/* packaging factor (1 - exp(-x)) / x of blood in vessels, x = mu VD (skin.glsl: series below 0.01, no expm1) */
 SP_FN float lbs_skin_pack(float x) {
-    return x < 0.01f ? 1.0f - 0.5f * x + x * x * (1.0f / 6.0f) : (1.0f - expf(-x)) / x;
+    return x > 0.0f ? -expm1f(-x) / x : 1.0f; /* expm1f: no cancellation near 0 */
 }
 
-/* epidermal optical depth tau and dermal diffusion variable v at wavelength nm; parameters clamped */
-SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
+/* epidermal optical depth tau, dermal diffusion variable v and dermal extinction mu_a + mu_s' [cm^-1]
+ * at wavelength nm; parameters clamped */
+SP_FN void lbs_skin_tve(const LbsSkin *s, float nm, float *tau, float *v, float *ext) {
     float fm = fmaxf(0.002f, fminf(0.40f, s->melanin)), eu = lbs_skin_c01(s->eumelanin);
     float de = fmaxf(10.0f, fminf(150.0f, s->epidermis)) * 1e-4f; /* cm */
     float fb = fmaxf(0.002f, fminf(0.08f, s->blood)), sat = fmaxf(0.5f, fminf(1.0f, s->oxygen));
@@ -63,6 +65,13 @@ SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
     float musp_d = c[6] * powf(nm / 500.0f, -1.3f);
     *tau = c[0] * de * mua_e;
     *v = sqrtf(mua_d / (mua_d + musp_d));
+    *ext = mua_d + musp_d;
+}
+
+/* epidermal optical depth tau and dermal diffusion variable v at wavelength nm; parameters clamped */
+SP_FN void lbs_skin_tv(const LbsSkin *s, float nm, float *tau, float *v) {
+    float ext;
+    lbs_skin_tve(s, nm, tau, v, &ext);
 }
 
 /* the rational closed form in (tau, v): Lean MtlxSpec.LightBsdfSkin.albedo with fittedCoef */
@@ -72,6 +81,28 @@ SP_FN float lbs_skin_albedo_tv(float tau, float v) {
     float rd = c[1] * (1.0f - v) / (1.0f + c[2] * v + c[3] * v * v);
     float t2 = te * te, w = (1.0f - v) * (1.0f - v);
     return lbs_skin_c01(t2 * rd + c[4] * (1.0f - t2) * w);
+}
+
+/* Mean exit radius [mm] of the light the skin returns at wavelength nm (normal incidence), fitted to the
+ * layered MC (lightusd-assets skin/scripts/fit_radius.py, reports/fit_radius.md: median relative error 0.11,
+ * 0.07 weighted by the returned light): a mix of the dermal light, share D = Te^2 Rd / rho, with radius
+ * ell (c0 / v + c1), ell = 1 / (mu_a + mu_s') the dermal transport length, and the epidermal back-scatter,
+ * radius c2 d_e. */
+#define LBS_SKIN_RAD_C0 0.241871f
+#define LBS_SKIN_RAD_C1 1.43322f
+#define LBS_SKIN_RAD_C2 0.372709f
+SP_FN float lbs_skin_radius_mm(const LbsSkin *s, float nm) {
+    const float *c = LBS_SKIN_COEF;
+    float tau, v, ext;
+    lbs_skin_tve(s, nm, &tau, &v, &ext);
+    float te = 1.0f / (1.0f + tau + 0.5f * tau * tau + tau * tau * tau * (1.0f / 6.0f));
+    float t2 = te * te;
+    float derm = t2 * c[1] * (1.0f - v) / (1.0f + c[2] * v + c[3] * v * v);
+    float epi = c[4] * (1.0f - t2) * (1.0f - v) * (1.0f - v);
+    float D = derm + epi > 0.0f ? derm / (derm + epi) : 1.0f;
+    float de = fmaxf(10.0f, fminf(150.0f, s->epidermis)) * 1e-4f; /* cm */
+    float r_cm = D * (LBS_SKIN_RAD_C0 / fmaxf(v, 1e-4f) + LBS_SKIN_RAD_C1) / ext + (1.0f - D) * LBS_SKIN_RAD_C2 * de;
+    return 10.0f * r_cm;
 }
 
 /* albedo in [0, 1] at wavelength nm */

@@ -138,7 +138,7 @@ static void usage(const char *prog) {
         "  --light-spectrum S     spectrum of env and sun: D65 (default), D50, A, E, F1, F2, F7, F11,\n"
         "                         blackbody:<kelvin>\n"
         "  --exposure <f>         PNG tonemap exposure (default 1)\n"
-        "  --sss-walk             enable random-walk subsurface scattering\n"
+        "  --sss-walk             enable random-walk subsurface scattering (with --spectral: skin diffusion by the model exit radius)\n"
         "  --hq                   high-quality SBVH build\n"
         "  --cam-yaw <deg> --cam-pitch <deg> --cam-dist <f>   orbit camera\n"
         "  --cam-eye x,y,z --cam-target x,y,z --cam-fov <deg>  explicit look-at\n"

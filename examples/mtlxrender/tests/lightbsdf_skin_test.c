@@ -153,8 +153,29 @@ static void t_angular(void) {
     }
 }
 
+/* exit radius: the value of the fitted form at the defaults (lightusd-assets skin/scripts/render_diffusion.py
+ * computes 0.922 mm at 650 nm, melanin 0.03), finite and positive over the parameter box, longer in red */
+static void t_radius(void) {
+    LbsSkin s;
+    lbs_skin_defaults(&s); s.melanin = 0.03f;
+    float r = lbs_skin_radius_mm(&s, 650.0f);
+    CHECK(fabsf(r - 0.9216f) < 2e-3f, "radius at defaults %g mm", r);
+    unsigned seed = 7u;
+    for (int k = 0; k < 20000; ++k) {
+        seed = seed * 1664525u + 1013904223u; s.melanin = 0.002f + 0.398f * (float)(seed >> 8) / 16777216.0f;
+        seed = seed * 1664525u + 1013904223u; s.epidermis = 10.0f + 140.0f * (float)(seed >> 8) / 16777216.0f;
+        seed = seed * 1664525u + 1013904223u; s.blood = 0.002f + 0.078f * (float)(seed >> 8) / 16777216.0f;
+        seed = seed * 1664525u + 1013904223u; s.oxygen = 0.5f + 0.5f * (float)(seed >> 8) / 16777216.0f;
+        seed = seed * 1664525u + 1013904223u; float nm = 380.0f + 400.0f * (float)(seed >> 8) / 16777216.0f;
+        float q = lbs_skin_radius_mm(&s, nm);
+        CHECK(isfinite(q) && q > 0.0f && q < 20.0f, "radius %g at nm %g", q, nm);
+        CHECK(lbs_skin_radius_mm(&s, 700.0f) > lbs_skin_radius_mm(&s, 450.0f), "red radius not longer");
+        if (fails > 5) return;
+    }
+}
+
 int main(void) {
-    t_vs_mc(); t_range_and_monotone(); t_weight(); t_angular();
+    t_vs_mc(); t_range_and_monotone(); t_weight(); t_angular(); t_radius();
     printf("%d failures\n", fails);
     return fails != 0;
 }

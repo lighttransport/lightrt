@@ -39,6 +39,7 @@ typedef struct {
     float emis_tab[400];  /* emission shape, luminance 1 */
     SpecTex *tex[4];      /* spectral textures of the four colours, or NULL */
     int has_tex;
+    float skin_upm;       /* scene units per millimetre, for the skin exit radius */
 } SpecNode;
 
 typedef struct {
@@ -166,6 +167,7 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
         l->skin.epidermis = in_float(n, "skin_epidermis_thickness", l->skin.epidermis);
         l->skin.blood = in_float(n, "skin_blood_fraction", l->skin.blood);
         l->skin.oxygen = in_float(n, "skin_oxygenation", l->skin.oxygen);
+        sn->skin_upm = in_float(n, "skin_units_per_mm", 0.001f);
         l->coat_weight = in_float(n, "coat_weight", 0.0f);
         l->coat_roughness = in_float(n, "coat_roughness", 0.0f);
         l->coat_ior = in_float(n, "coat_ior", 1.6f);
@@ -285,6 +287,58 @@ static void rgb_light(const void *c, const float nm[3], float out[3]) {
     lift(r->tab, r->rgb, nm, out);
 }
 
+/* ---- skin diffusion (--sss-walk) ----
+ * The light the skin returns leaves at a distance from where it entered: the mean exit radius at each
+ * wavelength comes from the model (lbs_skin_radius_mm). With --sss-walk, the subsurface share of the direct
+ * light at a skin hit P is gathered at an entry point P' near P: r from the radial profile
+ * p_s(r) = r / s^2 e^(-r/s) (mean 2 s = the model radius), one lane's s chosen uniformly and the lanes
+ * weighted by the balance heuristic p_i(r) / mean_j p_j(r) (one-sample MIS over the lanes; each p_i
+ * integrates to 1, so on a flat surface no energy is gained or lost), angle uniform, P' found by a probe
+ * along -N on the same material. The rest of the BSDF (specular, coat, base diffuse, fluorescence) stays
+ * at P, and so do the continuation and the BSDF-sampled share of environment light. */
+typedef struct { v3 P, Ng, Ns; float w[3]; } SkinEntry;
+
+static int skin_entry(const Job *j, const HitInfo *hi, const SpecNode *sn, const SpecSurface *sf,
+                      const float nm[3], int lanes, pcg32 *rng, SkinEntry *e) {
+    if (!(sf->lp.skin.weight > 0.0f) || !(sf->lp.subsurface_weight > 0.0f) || !(sn->skin_upm > 0.0f)) return 0;
+    float s[3];
+    for (int i = 0; i < lanes; ++i) s[i] = 0.5f * sn->skin_upm * lbs_skin_radius_mm(&sf->lp.skin, nm[i]);
+    int k = lanes > 1 ? (int)(pcg32_f(rng) * (float)lanes) : 0;
+    if (k >= lanes) k = lanes - 1;
+    float r = -s[k] * logf(fmaxf(1e-12f, (1.0f - pcg32_f(rng)) * (1.0f - pcg32_f(rng))));
+    float phi = 6.2831853f * pcg32_f(rng);
+    float pr[3], mean = 0.0f;
+    for (int i = 0; i < lanes; ++i) { pr[i] = expf(-r / s[i]) / (s[i] * s[i]); mean += pr[i] / (float)lanes; }
+    if (!(mean > 0.0f)) return 0;
+    v3 N = v3_normalize(hi->Ng), t, b;
+    onb(N, &t, &b);
+    v3 Pd = v3_add(hi->P, v3_add(v3_scale(t, r * cosf(phi)), v3_scale(b, r * sinf(phi))));
+    lrt_ray pr_ray;
+    v3 o = v3_add(Pd, v3_scale(N, r + 1e-4f));
+    pr_ray.org[0] = o.x; pr_ray.org[1] = o.y; pr_ray.org[2] = o.z;
+    pr_ray.dir[0] = -N.x; pr_ray.dir[1] = -N.y; pr_ray.dir[2] = -N.z;
+    pr_ray.tmin = 0.0f; pr_ray.tmax = 2.0f * r + 2e-4f;
+    lrt_hit h;
+    if (!lrt_tri_intersect1(j->s->bvh, &pr_ray, &h)) return 0;
+    HitInfo hp;
+    pt_fill_hit(j->s, j->bind, &pr_ray, &h, &hp);
+    if (hp.surface_node != hi->surface_node) return 0;
+    e->P = hp.P;
+    e->Ng = v3_dot(hp.Ng, N) < 0.0f ? v3_neg(hp.Ng) : hp.Ng;
+    e->Ns = v3_dot(hp.Ns, N) < 0.0f ? v3_neg(hp.Ns) : hp.Ns;
+    for (int i = 0; i < 3; ++i) e->w[i] = i < lanes ? pr[i] / mean : 0.0f;
+    return 1;
+}
+
+/* The subsurface share of the BSDF value: f(sf) minus f with the subsurface colour (and skin) zeroed. */
+static void skin_split(const SpecSurface *sf, SpecSurface *noss) {
+    *noss = *sf;
+    noss->lp.skin.weight = 0.0f;
+    memset(noss->lp.subsurface_color, 0, sizeof noss->lp.subsurface_color);
+    noss->use_var[SPEC_SUBSURFACE] = 0;
+    noss->any_var = noss->use_var[0] || noss->use_var[1] || noss->use_var[2] || noss->use_var[3];
+}
+
 static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float pdfw[3], pcg32 *rng,
                      MtlxValue *memo, char *memo_done, int *collapsed_out) {
     const RenderConfig *cfg = j->cfg;
@@ -367,6 +421,13 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         }
         v3 Nsh = params.normal;
 
+        /* skin diffusion: entry point of the subsurface share of the direct light */
+        SkinEntry se;
+        SpecSurface noss;
+        int skin_d = cfg->sss_walk && sn &&
+                     skin_entry(j, &hi, sn, sf, nm, collapsed || lbs_dispersive(&sf->lp) ? 1 : 3, rng, &se);
+        if (skin_d) skin_split(sf, &noss);
+
         /* ---- NEE against the environment ---- */
         {
             v3 wi_l; float pdf_l;
@@ -376,13 +437,24 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 float pdf_b = spec_eval(sf, Nsh, wo, wi_l, nm, f);
                 float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_l));
                 if (pdf_b > 0.0f && (f[0] + f[1] + f[2]) > 0.0f) {
-                    lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
-                    if (!lrt_tri_occluded1(s->bvh, &sr)) {
-                        float L[3], w = pt_mis_power(pdf_l, pdf_b);
-                        lift(sh->env_tab, Lrgb, nm, L);
-                        for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * ndl * w / pdf_l;
+                    float L[3], w = pt_mis_power(pdf_l, pdf_b);
+                    lift(sh->env_tab, Lrgb, nm, L);
+                    float fp[3] = {f[0], f[1], f[2]};
+                    if (skin_d) { /* the subsurface share is gathered at the entry point */
+                        float f0[3], fe[3], fe0[3];
+                        spec_eval(&noss, Nsh, wo, wi_l, nm, f0);
+                        spec_eval(sf, se.Ns, wo, wi_l, nm, fe);
+                        spec_eval(&noss, se.Ns, wo, wi_l, nm, fe0);
+                        float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_l));
+                        lrt_ray er = pt_make_ray(se.P, wi_l, se.Ng, 1e30f);
+                        if (v3_dot(wi_l, se.Ng) > 0.0f && !lrt_tri_occluded1(s->bvh, &er))
+                            for (int i = 0; i < 3; ++i)
+                                radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle * w / pdf_l;
+                        for (int i = 0; i < 3; ++i) fp[i] = f0[i];
                     }
-
+                    lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
+                    if (!lrt_tri_occluded1(s->bvh, &sr))
+                        for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * fp[i] * L[i] * ndl * w / pdf_l;
                 }
             }
         }
@@ -414,6 +486,19 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             float f[3];
             spec_eval(sf, Nsh, wo, wi_s, nm, f);
             float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_s));
+            if (skin_d) { /* the subsurface share is gathered at the entry point */
+                float fe[3], fe0[3];
+                spec_eval(&noss, Nsh, wo, wi_s, nm, f);
+                spec_eval(sf, se.Ns, wo, wi_s, nm, fe);
+                spec_eval(&noss, se.Ns, wo, wi_s, nm, fe0);
+                float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_s));
+                lrt_ray er = pt_make_ray(se.P, wi_s, se.Ng, 1e30f);
+                if (v3_dot(wi_s, se.Ng) > 0.0f && !lrt_tri_occluded1(s->bvh, &er)) {
+                    float L[3];
+                    lift(sh->env_tab, cfg->sun.radiance, nm, L);
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle;
+                }
+            }
             if ((f[0] + f[1] + f[2]) > 0.0f && ndl > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
                 if (!lrt_tri_occluded1(s->bvh, &sr)) {
