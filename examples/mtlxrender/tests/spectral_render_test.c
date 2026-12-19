@@ -69,6 +69,46 @@ static void write_mtlx_spectral(const char *path, const char *inputs) {
     fclose(f);
 }
 
+/* A sphere plus a large wall at z = 6 facing -z (behind the camera at z = 4). */
+static void write_sphere_wall(const char *path) {
+    FILE *f = fopen(path, "w");
+    fprintf(f, "o ball\nusemtl mball\n");
+    const int nu = 48, nv = 24;
+    for (int j = 0; j <= nv; ++j)
+        for (int i = 0; i <= nu; ++i) {
+            double th = M_PI * j / nv, ph = 2.0 * M_PI * i / nu;
+            double x = sin(th) * cos(ph), y = cos(th), z = sin(th) * sin(ph);
+            fprintf(f, "v %f %f %f\nvn %f %f %f\nvt %f %f\n", x, y, z, x, y, z, (double)i / nu, (double)j / nv);
+        }
+    for (int j = 0; j < nv; ++j)
+        for (int i = 0; i < nu; ++i) {
+            int a = j * (nu + 1) + i + 1, b = a + 1, c = a + nu + 1, d = c + 1;
+            fprintf(f, "f %d/%d/%d %d/%d/%d %d/%d/%d\nf %d/%d/%d %d/%d/%d %d/%d/%d\n", a, a, a, c, c, c, b, b, b,
+                    b, b, b, c, c, c, d, d, d);
+        }
+    fprintf(f, "o wall\nusemtl mwall\n");
+    const double h = 40.0, z = 6.0;
+    const double p[4][3] = {{-h, -h, z}, {h, -h, z}, {h, h, z}, {-h, h, z}};
+    for (int i = 0; i < 4; ++i)
+        fprintf(f, "v %f %f %f\nvn 0 0 -1\nvt 0 0\n", p[i][0], p[i][1], p[i][2]);
+    int a = (nu + 1) * (nv + 1) + 1;
+    fprintf(f, "f %d/%d/%d %d/%d/%d %d/%d/%d\n", a, a, a, a + 2, a + 2, a + 2, a + 1, a + 1, a + 1);
+    fprintf(f, "f %d/%d/%d %d/%d/%d %d/%d/%d\n", a, a, a, a + 3, a + 3, a + 3, a + 2, a + 2, a + 2);
+    fclose(f);
+}
+
+static void write_mtlx_pair(const char *path, const char *ball_inputs, const char *wall_inputs) {
+    FILE *f = fopen(path, "w");
+    fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
+               "<lightbsdf_spectral_surface name=\"ball_s\" type=\"surfaceshader\">%s</lightbsdf_spectral_surface>"
+               "<surfacematerial name=\"ball\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"ball_s\"/></surfacematerial>"
+               "<lightbsdf_spectral_surface name=\"wall_s\" type=\"surfaceshader\">%s</lightbsdf_spectral_surface>"
+               "<surfacematerial name=\"wall\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"wall_s\"/></surfacematerial>"
+               "<look name=\"l\"><materialassign geom=\"ball\" material=\"ball\"/><materialassign geom=\"wall\" material=\"wall\"/></look>"
+               "</materialx>", ball_inputs, wall_inputs);
+    fclose(f);
+}
+
 static void write_mtlx(const char *path, const char *base_color) {
     FILE *f = fopen(path, "w");
     fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
@@ -105,6 +145,23 @@ static int world_open_doc(World *w, const char *dir, const char *color, const ch
     w->env = env_constant(v3_splat(1.0f));
     return 0;
 }
+static int world_open_pair(World *w, const char *dir, const char *ball_inputs, const char *wall_inputs, v3 env_color) {
+    char obj[600], mtlx[600];
+    snprintf(w->dir, sizeof w->dir, "%s", dir);
+    snprintf(obj, sizeof obj, "%s/pair.obj", dir);
+    snprintf(mtlx, sizeof mtlx, "%s/pair.mtlx", dir);
+    write_sphere_wall(obj);
+    write_mtlx_pair(mtlx, ball_inputs, wall_inputs);
+    if (scene_load_obj(obj, &w->scene, 0)) return 1;
+    w->doc = mtlx_load(mtlx);
+    if (!w->doc) return 1;
+    w->bind = material_bind(&w->scene, w->doc);
+    w->tex = texcache_create(dir);
+    texcache_preload(w->tex, w->doc);
+    w->cam = camera_lookat(v3_make(0, 0, 4), v3_make(0, 0, 0), v3_make(0, 1, 0), 30.0f * (3.14159265f / 180.0f), 1.0f);
+    w->env = env_constant(env_color);
+    return 0;
+}
 static int world_open(World *w, const char *dir, const char *color) { return world_open_doc(w, dir, color, NULL); }
 static void world_close(World *w) {
     env_free(w->env); texcache_free(w->tex); material_binding_free(&w->bind); mtlx_free(w->doc);
@@ -133,10 +190,11 @@ static v3 centre_mean(const Framebuffer *fb, int spp) {
     return v3_scale(s, 1.0f / (float)n);
 }
 
-static v3 render_mean(World *w, int spectral, int mode, int light, float kelvin, int spp, unsigned seed,
-                      void (*hook)(void *, int, const OpenPBRParams *, struct SpecSurface *), void *user,
-                      Framebuffer *keep) {
+static v3 render_mean_opts(World *w, int spectral, int mode, int light, float kelvin, int spp, unsigned seed,
+                           void (*hook)(void *, int, const OpenPBRParams *, struct SpecSurface *), void *user,
+                           int sss_walk, Framebuffer *keep) {
     RenderConfig c = base_cfg(spp, seed);
+    c.sss_walk = sss_walk;
     Framebuffer fb;
     fb_init(&fb, RES, RES);
     if (spectral) {
@@ -149,6 +207,11 @@ static v3 render_mean(World *w, int spectral, int mode, int light, float kelvin,
     v3 m = centre_mean(&fb, spp);
     if (keep) *keep = fb; else fb_free(&fb);
     return m;
+}
+static v3 render_mean(World *w, int spectral, int mode, int light, float kelvin, int spp, unsigned seed,
+                      void (*hook)(void *, int, const OpenPBRParams *, struct SpecSurface *), void *user,
+                      Framebuffer *keep) {
+    return render_mean_opts(w, spectral, mode, light, kelvin, spp, seed, hook, user, 0, keep);
 }
 
 /* ---- notch filter surface -------------------------------------------------------------- */
@@ -474,6 +537,105 @@ int main(int argc, char **argv) {
         printf("spectral texture 3.BS (image node): render (%.4f %.4f %.4f) truth (%.4f %.4f %.4f) err %.4f\n", c.x, c.y, c.z, want.x, want.y, want.z, rel(c, want));
         CHECK(rel(c, want) < 0.03, "texture colour off by %.4f", rel(c, want));
     }
+    /* 12. indirect diffusion through a BSDF-sampled path: a pure-skin sphere is lit only by an
+     * emissive wall behind the camera (environment black), so every contribution comes from
+     * BSDF sampling. With subsurface_weight = skin_weight = 1 the non-skin share is zero, so
+     * the relocation branch carries the whole image; its level matches the non-walk reference
+     * within noise (the radial profile has unit mass). */
+    {
+        static const char *const skin =
+            "<input name=\"base_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"subsurface_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"skin_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"skin_units_per_mm\" type=\"float\" value=\"0.1\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_roughness\" type=\"float\" value=\"0.3\"/>"
+            "<input name=\"skin_melanin\" type=\"float\" value=\"0.03\"/>";
+        static const char *const light =
+            "<input name=\"base_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"emission_luminance\" type=\"float\" value=\"1\"/>"
+            "<input name=\"emission_color\" type=\"spectrum8\" value=\"1\"/>";
+        World ww;
+        if (world_open_pair(&ww, dir, skin, light, v3_splat(0.0f))) return 1;
+        v3 no = render_mean_opts(&ww, 1, 2, SC_E, 0, 128, 41, NULL, NULL, 0, NULL);
+        v3 walk = render_mean_opts(&ww, 1, 2, SC_E, 0, 128, 41, NULL, NULL, 1, NULL);
+        printf("indirect diffusion (mesh light, pure skin): no walk (%.4f %.4f %.4f)  walk (%.4f %.4f %.4f)  rel %.4f\n",
+               no.x, no.y, no.z, walk.x, walk.y, walk.z, rel(walk, no));
+        CHECK(v3_is_finite(walk) && luminance(walk) > 0.05f, "indirect diffusion skin render is dark");
+        CHECK(rel(walk, no) < 0.04, "indirect diffusion changed energy by %.4f", rel(walk, no));
+        world_close(&ww);
+    }
+
+    /* 13. indirect fluorescence and reflective wall: a white wall behind the camera blocks the
+     * +z hemisphere of the environment, so direct fluorescence NEE loses those directions and
+     * the wavelength-changing BSDF branch must reach the wall. Flat fluorescence must match the
+     * plain reflectance (no double count or loss); the blue-to-red dye must lower blue and raise
+     * red in the wall scene as well. */
+    {
+        static const char *const wall =
+            "<input name=\"base_color\" type=\"spectrum8\" value=\"1\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_roughness\" type=\"float\" value=\"1\"/>";
+        static const char *const base =
+            "<input name=\"base_color\" type=\"spectrum8\" value=\"0.8\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_roughness\" type=\"float\" value=\"1\"/>";
+        char flat[2048], dye[2048];
+        snprintf(flat, sizeof flat, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"1\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum8\" value=\"0.5\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum8\" value=\"1\"/>", base);
+        snprintf(dye, sizeof dye, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"0.9\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum_curve\" value=\"380:0.9:l 480:0.9:l 520:0:l 780:0\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum_curve\" value=\"380:0:l 600:0:l 620:1:l 660:1:l 700:0:l 780:0\"/>", base);
+        World wp, wf, wd;
+        if (world_open_pair(&wp, dir, base, wall, v3_splat(1.0f)) ||
+            world_open_pair(&wf, dir, flat, wall, v3_splat(1.0f)) ||
+            world_open_pair(&wd, dir, dye, wall, v3_splat(1.0f))) return 1;
+        v3 plain = render_mean(&wp, 1, 2, SC_E, 0, 128, 43, NULL, NULL, NULL);
+        v3 flu = render_mean(&wf, 1, 2, SC_E, 0, 128, 43, NULL, NULL, NULL);
+        v3 plainD = render_mean(&wp, 1, 2, SC_D65, 0, 128, 43, NULL, NULL, NULL);
+        v3 dyeD = render_mean(&wd, 1, 2, SC_D65, 0, 128, 43, NULL, NULL, NULL);
+        printf("indirect fluorescence (white wall): plain (%.4f %.4f %.4f)  flat (%.4f %.4f %.4f)  rel %.4f\n",
+               plain.x, plain.y, plain.z, flu.x, flu.y, flu.z, rel(flu, plain));
+        printf("  dye through wall under D65: plain (%.4f %.4f %.4f)  dye (%.4f %.4f %.4f)\n",
+               plainD.x, plainD.y, plainD.z, dyeD.x, dyeD.y, dyeD.z);
+        CHECK(rel(flu, plain) < 0.05, "indirect fluorescence energy off by %.4f", rel(flu, plain));
+        CHECK(dyeD.z < 0.9f * plainD.z && dyeD.x > 1.05f * plainD.x,
+              "indirect dye should lower blue and raise red (%.4f %.4f)", dyeD.z / plainD.z, dyeD.x / plainD.x);
+        world_close(&wp); world_close(&wf); world_close(&wd);
+    }
+
+    /* 14. indirect fluorescence from an emissive mesh: environment black, the wall emits only
+     * blue, and the sphere is a blue-absorbing red-emitting dye. Direct light sampling is black,
+     * so any red output must come from the wavelength-changing BSDF branch reaching the mesh. */
+    {
+        static const char *const plain =
+            "<input name=\"base_color\" type=\"spectrum8\" value=\"0.8\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_roughness\" type=\"float\" value=\"1\"/>";
+        char dye[2048];
+        snprintf(dye, sizeof dye, "%s<input name=\"fluorescence_yield\" type=\"float\" value=\"0.9\"/>"
+                 "<input name=\"fluorescence_excitation\" type=\"spectrum_curve\" value=\"380:0.9:l 480:0.9:l 520:0:l 780:0\"/>"
+                 "<input name=\"fluorescence_emission\" type=\"spectrum_curve\" value=\"380:0:l 600:0:l 620:1:l 660:1:l 700:0:l 780:0\"/>", plain);
+        static const char *const blue_light =
+            "<input name=\"base_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"specular_weight\" type=\"float\" value=\"0\"/>"
+            "<input name=\"emission_luminance\" type=\"float\" value=\"1\"/>"
+            "<input name=\"emission_color\" type=\"spectrum_curve\" value=\"380:0.8:l 470:0.8:l 500:0.05:l 520:0.05:l 530:1:l 580:1:l 590:0:l 780:0\"/>";
+        World wp, wd;
+        if (world_open_pair(&wp, dir, plain, blue_light, v3_splat(0.0f)) ||
+            world_open_pair(&wd, dir, dye, blue_light, v3_splat(0.0f))) return 1;
+        v3 p0 = render_mean(&wp, 1, 2, SC_E, 0, 128, 47, NULL, NULL, NULL);
+        v3 d0 = render_mean(&wd, 1, 2, SC_E, 0, 128, 47, NULL, NULL, NULL);
+        printf("indirect fluorescence (blue mesh light): plain (%.4f %.4f %.4f)  red dye (%.4f %.4f %.4f)\n",
+               p0.x, p0.y, p0.z, d0.x, d0.y, d0.z);
+        CHECK(v3_is_finite(d0) && d0.x > 0.02f && d0.x > 2.5f * p0.x,
+              "blue light should excite red fluorescence indirectly (%.4f vs plain %.4f)", d0.x, p0.x);
+        CHECK(d0.z < p0.z, "blue absorption should lower blue (%.4f vs %.4f)", d0.z, p0.z);
+        world_close(&wp); world_close(&wd);
+    }
+
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }
