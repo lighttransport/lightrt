@@ -24,8 +24,12 @@
  * default) takes the 10th percentile of the fitted blood, so that the
  * attenuation stays at most 1 for 90 % of the texels.
  *
+ * --inline also prints the first texel's spectra as inline
+ * sss_boundary_transmittance_spectral and sss_boundary_reflectance_spectral
+ * lines (380..780 nm, 5 nm), the exact equivalent for a constant input map.
+ *
  * usage: skin_maps in.ppm out_dir [--scale 1] [--blood-ref 0] [--oxygen 0.75]
- *        [--eumelanin 0.9] [--epidermis 60]
+ *        [--eumelanin 0.9] [--epidermis 60] [--inline]
  */
 #include <math.h>
 #include <stdio.h>
@@ -98,21 +102,32 @@ static int cmp_float(const void *a, const void *b) {
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: skin_maps in.ppm out_dir [--scale s] [--blood-ref b] "
-                        "[--oxygen o] [--eumelanin e] [--epidermis um]\n");
+                        "[--oxygen o] [--eumelanin e] [--epidermis um] [--inline]\n");
         return 2;
     }
     double scale = 1.0, blood_ref = 0.0;
+    int inl = 0;
     LbsSkin base;
     lbs_skin_defaults(&base);
     base.weight = 1.0f;
-    for (int i = 3; i + 1 < argc; i += 2) {
-        double v = atof(argv[i + 1]);
-        if (!strcmp(argv[i], "--scale")) scale = v;
-        else if (!strcmp(argv[i], "--blood-ref")) blood_ref = v;
-        else if (!strcmp(argv[i], "--oxygen")) base.oxygen = (float)v;
-        else if (!strcmp(argv[i], "--eumelanin")) base.eumelanin = (float)v;
-        else if (!strcmp(argv[i], "--epidermis")) base.epidermis = (float)v;
-        else { fprintf(stderr, "skin_maps: unknown option %s\n", argv[i]); return 2; }
+    for (int i = 3; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--inline")) { inl = 1; continue; }
+        if (strcmp(a, "--scale") && strcmp(a, "--blood-ref") && strcmp(a, "--oxygen") &&
+            strcmp(a, "--eumelanin") && strcmp(a, "--epidermis")) {
+            fprintf(stderr, "skin_maps: unknown option %s\n", a);
+            return 2;
+        }
+        if (i + 1 >= argc) {
+            fprintf(stderr, "skin_maps: option %s needs a value\n", a);
+            return 2;
+        }
+        double v = atof(argv[++i]);
+        if (!strcmp(a, "--scale")) scale = v;
+        else if (!strcmp(a, "--blood-ref")) blood_ref = v;
+        else if (!strcmp(a, "--oxygen")) base.oxygen = (float)v;
+        else if (!strcmp(a, "--eumelanin")) base.eumelanin = (float)v;
+        else if (!strcmp(a, "--epidermis")) base.epidermis = (float)v;
     }
     int w, h;
     float *img = read_ppm(argv[1], &w, &h);
@@ -224,8 +239,18 @@ int main(int argc, char **argv) {
         printf(" %.6g", 100.0 * ext * (1.0 - (double)v * v));
     }
     printf("\nmap_sss_boundary_transmittance_spectral skin_bt.exr\n"
-           "map_sss_boundary_reflectance_spectral skin_br.exr\n"
-           "Ni 1.4\nsss_g 0\n");
+           "map_sss_boundary_reflectance_spectral skin_br.exr\n");
+    if (inl) {
+        const char *key[2] = {"sss_boundary_transmittance_spectral",
+                              "sss_boundary_reflectance_spectral"};
+        const float *val[2] = {pt, pr};
+        for (int q = 0; q < 2; q++) {
+            printf("%s 380 5", key[q]);
+            for (int k = 0; k < NB; k++) printf(" %.9g", val[q][(size_t)k * n + 0]);
+            printf("\n");
+        }
+    }
+    printf("Ni 1.4\nsss_g 0\n");
     free(img); free(fa); free(fb); free(fbl); free(pt); free(pr);
     return 0;
 }

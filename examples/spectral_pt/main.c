@@ -4,7 +4,7 @@
  *   spectral_pt scene.obj [--cam scene.cam] [--backend cpu|cuda|vk]
  *               [--spp N] [--w W] [--h H] [--depth D] [--seed S]
  *               [--exposure E] [--out prefix] [--check-uniform]
- *   spectral_pt --diff a.exr b.exr
+ *   spectral_pt --diff a.exr b.exr [tol]
  *
  * Integrator: hero-wavelength sampling (SPT_NLAMBDA wavelengths per path,
  * uniform on 380-780 nm), Lambertian BSDF, next-event estimation on emissive
@@ -295,7 +295,7 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
     return rel < tol;
 }
 
-static int diff_exr(const char *a, const char *b) {
+static int diff_exr(const char *a, const char *b, double tol) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
     memset(&B, 0, sizeof B);
@@ -329,11 +329,22 @@ static int diff_exr(const char *a, const char *b) {
            badpix, npix, 100.0 * (double)badpix / (double)npix);
     exr_spectral_image_free(&A);
     exr_spectral_image_free(&B);
-    return rel < 1e-2 ? 0 : 1;
+    return rel < tol ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && strcmp(argv[1], "--diff") == 0) return diff_exr(argv[2], argv[3]);
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
+        double tol = 1e-2;
+        if (argc == 5) {
+            char *end = NULL;
+            tol = strtod(argv[4], &end);
+            if (end == argv[4] || *end != '\0' || !(tol > 0.0)) {
+                fprintf(stderr, "diff: invalid tolerance %s\n", argv[4]);
+                return 2;
+            }
+        }
+        return diff_exr(argv[2], argv[3], tol);
+    }
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0;
     const char *envfile = NULL;
@@ -365,7 +376,7 @@ int main(int argc, char **argv) {
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
                 "       [--out prefix] [--check-uniform|--check-sunsky|--check-sss] [--env file.env]\n"
                 "       [--auto-exposure]\n"
-                "       spectral_pt --diff a.exr b.exr\n");
+                "       spectral_pt --diff a.exr b.exr [tol]\n");
         return 2;
     }
     char cambuf[4096];

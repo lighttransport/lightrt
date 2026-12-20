@@ -81,4 +81,27 @@ if [ -x "$SKIN_MTL" ]; then
 else
     echo "skip: subsurface check (make skin)"
 fi
+# 5. mapped skin boundary layer: a constant 8x8 boundary map and the
+#    equivalent inline spectra must render the same image on every backend
+#    (rel RMSE < 1e-6)
+SKIN_MAPS="$(dirname "$BIN")/skin_maps"
+[ -x "$SKIN_MAPS" ] || SKIN_MAPS="$HERE/build/skin_maps"
+if [ -x "$SKIN_MAPS" ]; then
+    python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/sss_map" --check-map \
+        --skin-maps "$SKIN_MAPS"
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/sss_map/mapped/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            "$BIN" "$OUT/sss_map/mapped/skin.obj" --w 64 --h 64 --spp 16 --depth 4096 \
+                --backend "$be" --out "$OUT/map_$be"
+            "$BIN" "$OUT/sss_map/inline/skin.obj" --w 64 --h 64 --spp 16 --depth 4096 \
+                --backend "$be" --out "$OUT/inline_$be"
+            "$BIN" --diff "$OUT/map_$be.exr" "$OUT/inline_$be.exr" 1e-6
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: mapped boundary check (make skin)"
+fi
 echo "all checks passed"
