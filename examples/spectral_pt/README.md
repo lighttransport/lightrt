@@ -44,8 +44,10 @@ With `cuda` and `vk` the path state, rays, hits and accumulators stay in
 device memory for the whole render (device-local on Vulkan); only the final
 accumulators are read back. `spt_vk.c` includes `lightrt_c_vk.c`, as LightRT's
 own Vulkan tests do, to use its buffer and pipeline helpers and its
-`trace_bvh` pipeline. Each pass (raygen plus four dispatches per bounce,
-separated by compute barriers) is one command buffer and one submit.
+`trace_bvh` pipeline. The whole render (per pass, raygen plus four dispatches
+per bounce, separated by compute barriers) is one command buffer and one
+submit. On a GPU that also drives a display, a long render can exceed the
+driver's watchdog; render fewer samples per run there.
 The SPIR-V is committed (`vk/spt_shade.spv.h`); after editing the shader run
 `vk/compile.sh` (needs `glslc`).
 
@@ -124,3 +126,9 @@ model the buffers a compute shader reads and writes through descriptors, and a
 build with every barrier between dispatches removed reports nothing. With it,
 that build reports 20 hazards (read-after-write and write-after-read) and the
 real one none.
+
+One gap remains: this layer version reports no hazard between two consecutive
+dispatches of the same pipeline, not even a write-after-write. The barrier
+between passes (resolve, then the next pass's raygen, both `spt_shade`) is
+therefore not checked by validation; it is needed because raygen overwrites
+the path state that resolve reads.

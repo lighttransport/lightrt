@@ -228,18 +228,20 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     sp.tan_w = kh->k.cam.tan_w;
     const uint32_t G = (N + 63u) / 64u;
 
-    /* One command buffer and one submit per pass: raygen, then per bounce
-     * trace -> shade -> occlusion trace -> resolve, separated by
-     * compute-to-compute barriers. (One pass per submit, not the whole render,
-     * keeps each submit short enough for the driver's GPU watchdog.) */
+    /* The whole render is one command buffer and one submit: per pass,
+     * raygen, then per bounce trace -> shade -> occlusion trace -> resolve,
+     * every dispatch after the first behind a compute-to-compute barrier.
+     * Push constants are captured at record time, so sp/tp can change between
+     * records. A long render is one long submit: on a GPU that also drives a
+     * display, the driver's watchdog may reset it. */
+    VkCommandBuffer cb = ok ? vk_cmd_begin(e) : VK_NULL_HANDLE;
+    ok = ok && cb != VK_NULL_HANDLE;
     for (int pass = 0; ok && pass < spp; pass++) {
-        VkCommandBuffer cb = vk_cmd_begin(e);
-        if (cb == VK_NULL_HANDLE) { ok = 0; break; }
         sp.pass = (uint32_t)pass;
         sp.depth = 0;
         sp.write_pm = pass == 0;
         sp.mode = 0;
-        record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 0);
+        record(cb, &v->shade, set_shade, &sp, sizeof sp, G, pass > 0);
         for (int d = 0; d < depth; d++) {
             sp.depth = (uint32_t)d;
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
@@ -249,8 +251,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
             sp.mode = 2;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
         }
-        ok = vk_cmd_end_submit(e, cb);
     }
+    if (ok) ok = vk_cmd_end_submit(e, cb);
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
     ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
          read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&
