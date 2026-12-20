@@ -1,0 +1,77 @@
+/*
+ * spt.h - spectral_pt: a small spectral path tracer for OBJ/MTL/EXR scenes.
+ *
+ * Materials come from the spectral MTL extension of tinyobjloader
+ * (Kd_spectral / map_Kd_spectral / Ke_spectral / map_Ke_spectral,
+ * doc/spectral-mtl.md): Lambertian reflectors and one-sided Lambertian
+ * emitters. Spectra are resampled to SPT_NB bins on 380-780 nm (5 nm), the
+ * grid of the CIE tables in ../mtlxrender/spectral_tables.inc.
+ */
+#ifndef SPECTRAL_PT_SPT_H_
+#define SPECTRAL_PT_SPT_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "lightrt_c_tri.h"
+
+#define SPT_NB 81
+#define SPT_LAMBDA0 380.0f
+#define SPT_DLAMBDA 5.0f
+#define SPT_LAMBDA1 780.0f
+#define SPT_NLAMBDA 4 /* hero wavelength + 3 rotations */
+
+/* A spectral texture: w*h texels of SPT_NB bins, [y][x][bin]; 1x1 = constant. */
+typedef struct SptTexture {
+    int w, h;
+    float *data;
+} SptTexture;
+
+typedef struct SptMaterial {
+    char name[128];
+    SptTexture kd;      /* reflectance */
+    SptTexture ke;      /* spectral radiance, already scaled; data NULL if none */
+    int emissive;
+} SptMaterial;
+
+typedef struct SptScene {
+    size_t ntris;
+    float *verts;       /* 9 floats per triangle */
+    float *uvs;         /* 6 floats per triangle (0 if absent) */
+    uint32_t *mat;      /* material per triangle */
+    SptMaterial *mats;
+    size_t nmats;
+    lrt_tri_scene *bvh;
+    /* emitters: triangles with an emissive material, sampled by power */
+    uint32_t *light_tris;
+    float *light_cdf;   /* nlights entries, last == 1 */
+    float *light_pmf;   /* probability of choosing light i */
+    size_t nlights;
+    float *tri_light_index; /* ntris: index into light arrays, -1 if none */
+} SptScene;
+
+typedef struct SptCamera {
+    float eye[3], target[3], up[3], fov_deg;
+} SptCamera;
+
+int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen);
+void spt_scene_free(SptScene *s);
+int spt_camera_load(const char *path, SptCamera *cam);
+
+/* Evaluates a spectral texture at uv for wavelength nm (linear in lambda,
+ * nearest texel). */
+float spt_tex_eval(const SptTexture *t, float u, float v, float nm);
+
+/* Ray-query backend: CPU (lrt_tri_*1N), CUDA (resident scene) or Vulkan. */
+typedef struct SptTracer SptTracer;
+struct SptTracer {
+    void (*closest)(SptTracer *, const lrt_ray *, lrt_hit *, uint32_t);
+    void (*occluded)(SptTracer *, const lrt_ray *, uint8_t *, uint32_t);
+    void (*destroy)(SptTracer *);
+    const char *name;
+};
+SptTracer *spt_tracer_cpu(const SptScene *s);
+SptTracer *spt_tracer_cuda(const SptScene *s); /* NULL if not built/no device */
+SptTracer *spt_tracer_vk(const SptScene *s);   /* NULL if not built/no device */
+
+#endif

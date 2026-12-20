@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Write the ColorChecker spectral test scene: .obj + .mtl + spectral .exr only.
+
+The scene uses the spectral MTL extension of tinyobjloader
+(doc/spectral-mtl.md): each of the 24 patches references a 1x1 reflective
+spectral EXR with `map_Kd_spectral`, and the area light carries an inline CIE
+illuminant in `Ke_spectral`. Classic `Kd`/`Ke` RGB values are kept as the
+fallback for readers that do not know the extension.
+
+Inputs (not vendored here):
+  --tinyexr    a tinyexr checkout (data/colorchecker_spectral/*.exr)
+  --physlight  lightusd-assets/physlight (CIE illuminant CSV tables, CC BY-SA 4.0)
+
+Example:
+  python3 make_colorchecker_scene.py --tinyexr ~/work/tinyexr \
+      --physlight ~/work/lightusd-assets/physlight --out build/colorchecker
+"""
+import argparse
+import csv
+import math
+import pathlib
+import shutil
+
+PATCHES = [
+    "1.DS", "2.LS", "3.BS", "4.FA", "5.BF", "6.BG",
+    "7.OR", "8.PB", "9.MR", "10.PP", "11.YG", "12.OY",
+    "13.BL", "14.GR", "15.RD", "16.YL", "17.MG", "18.CY",
+    "19.WH", "20.N8", "21.N6", "22.N5", "23.N3", "24.BK",
+]
+# sRGB (D65) fallback values for classic readers, ColorChecker 2005 averages.
+PATCH_RGB = [
+    (0.400, 0.350, 0.336), (0.713, 0.586, 0.524), (0.248, 0.356, 0.450),
+    (0.212, 0.300, 0.183), (0.345, 0.351, 0.543), (0.321, 0.630, 0.538),
+    (0.778, 0.402, 0.164), (0.187, 0.245, 0.508), (0.683, 0.231, 0.267),
+    (0.205, 0.106, 0.240), (0.545, 0.666, 0.228), (0.873, 0.552, 0.135),
+    (0.068, 0.132, 0.396), (0.233, 0.499, 0.209), (0.584, 0.114, 0.133),
+    (0.901, 0.761, 0.099), (0.711, 0.234, 0.447), (0.000, 0.385, 0.509),
+    (0.951, 0.951, 0.939), (0.758, 0.765, 0.765), (0.565, 0.570, 0.573),
+    (0.376, 0.378, 0.379), (0.207, 0.209, 0.212), (0.081, 0.081, 0.084),
+]
+LED_COLUMNS = ["LED-B1", "LED-B2", "LED-B3", "LED-B4", "LED-B5",
+               "LED-BH1", "LED-RGB1", "LED-V1", "LED-V2"]
+
+
+def cie_dir(physlight):
+    return physlight / "src/docs/tex/figures_src/data/cie"
+
+
+def read_table(path):
+    rows = []
+    with open(path, newline="") as f:
+        for r in csv.reader(f):
+            if r and r[0].strip():
+                rows.append([float(x) if x.strip() else 0.0 for x in r])
+    return rows
+
+
+def illuminant(physlight, name):
+    """Returns (start_nm, step_nm, values) for D65, FL1..FL12 or LED-*."""
+    d = cie_dir(physlight)
+    if name == "D65":
+        comp = read_table(d / "CIE_illum_Dxx_comp.csv")
+        x, y = 0.31271, 0.32902
+        m = 0.0241 + 0.2562 * x - 0.7341 * y
+        m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m
+        m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m
+        rows = [(r[0], r[1] + m1 * r[2] + m2 * r[3]) for r in comp]
+    elif name.startswith("FL"):
+        col = int(name[2:])
+        rows = [(r[0], r[col]) for r in read_table(d / "CIE_illum_FLs.csv")]
+    elif name in LED_COLUMNS:
+        col = LED_COLUMNS.index(name) + 1
+        rows = [(r[0], r[col]) for r in read_table(d / "CIE_illum_LEDs.csv")]
+    else:
+        raise SystemExit(f"unknown illuminant {name}")
+    rows = [(w, v) for w, v in rows if 380 <= w <= 780]
+    step = rows[1][0] - rows[0][0]
+    for (a, _), (b, _) in zip(rows, rows[1:]):
+        if abs((b - a) - step) > 1e-9:
+            raise SystemExit(f"{name}: non-uniform wavelength grid")
+    peak = max(v for _, v in rows)
+    return rows[0][0], step, [max(v, 0.0) / peak for _, v in rows]
+
+
+def fmt(v):
+    return f"{v:.6g}"
+
+
+class Obj:
+    def __init__(self):
+        self.v, self.vt, self.lines = [], [], []
+
+    def quad(self, mtl, p0, p1, p2, p3):
+        """Counter-clockwise corners seen from the front (normal side)."""
+        base = len(self.v) + 1
+        tbase = len(self.vt) + 1
+        self.v += [p0, p1, p2, p3]
+        self.vt += [(0, 0), (1, 0), (1, 1), (0, 1)]
+        self.lines.append(f"usemtl {mtl}")
+        idx = " ".join(f"{base + i}/{tbase + i}" for i in range(4))
+        self.lines.append(f"f {idx}")
+
+    def write(self, path, mtllib, header):
+        with open(path, "w") as f:
+            f.write(header)
+            f.write(f"mtllib {mtllib}\n")
+            for p in self.v:
+                f.write("v " + " ".join(fmt(c) for c in p) + "\n")
+            for t in self.vt:
+                f.write("vt " + " ".join(fmt(c) for c in t) + "\n")
+            f.write("\n".join(self.lines) + "\n")
+
+
+def flat_quad_z(obj, mtl, cx, cy, z, w, h):
+    obj.quad(mtl, (cx - w / 2, cy - h / 2, z), (cx + w / 2, cy - h / 2, z),
+             (cx + w / 2, cy + h / 2, z), (cx - w / 2, cy + h / 2, z))
+
+
+def sub(a, b): return tuple(x - y for x, y in zip(a, b))
+def add(a, b): return tuple(x + y for x, y in zip(a, b))
+def mul(a, s): return tuple(x * s for x in a)
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+def norm(a):
+    l = math.sqrt(sum(x * x for x in a))
+    return tuple(x / l for x in a)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tinyexr", type=pathlib.Path, required=True)
+    ap.add_argument("--physlight", type=pathlib.Path, required=True)
+    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--illuminant", default="D65",
+                    help="D65, FL1..FL12 or LED-B1..LED-V2 (default D65)")
+    ap.add_argument("--light-scale", type=float, default=10.0,
+                    help="Ke_spectral_scale: peak spectral radiance (default 10)")
+    ap.add_argument("--uniform-light", action="store_true",
+                    help="replace the area light by an emissive dome (analytic check)")
+    args = ap.parse_args()
+
+    src = args.tinyexr / "data/colorchecker_spectral"
+    out = args.out
+    (out / "colorchecker").mkdir(parents=True, exist_ok=True)
+    for p in PATCHES:
+        shutil.copyfile(src / f"{p}.exr", out / "colorchecker" / f"{p}.exr")
+    for name in ("README.md",):
+        shutil.copyfile(src / name, out / "colorchecker" / name)
+
+    start, step, values = illuminant(args.physlight, args.illuminant)
+
+    obj = Obj()
+    mtl = []
+    # 6 x 4 patches, 0.9 m squares on a 1.0 m pitch, chart in z = 0 facing +z.
+    for i, p in enumerate(PATCHES):
+        row, col = divmod(i, 6)
+        cx, cy = -2.5 + col, 1.5 - row
+        name = "patch_" + p.replace(".", "_")
+        flat_quad_z(obj, name, cx, cy, 0.0, 0.9, 0.9)
+        r, g, b = PATCH_RGB[i]
+        mtl += [f"newmtl {name}", f"Kd {fmt(r)} {fmt(g)} {fmt(b)}",
+                f"map_Kd_spectral colorchecker/{p}.exr", ""]
+    flat_quad_z(obj, "frame", 0.0, 0.0, -0.01, 6.4, 4.4)
+    mtl += ["newmtl frame", "Kd 0.03 0.03 0.03",
+            "Kd_spectral 380 400 0.03 0.03", ""]
+    flat_quad_z(obj, "backdrop", 0.0, 0.0, -0.5, 30.0, 30.0)
+    mtl += ["newmtl backdrop", "Kd 0.5 0.5 0.5",
+            "Kd_spectral 380 400 0.5 0.5", ""]
+
+    ke = f"Ke_spectral {fmt(start)} {fmt(step)} " + " ".join(fmt(v) for v in values)
+    if args.uniform_light:
+        # A large emissive plane facing the chart, filling the hemisphere seen
+        # by the patches up to ~atan(100/0.01): irradiance ~= pi * L.
+        flat = 1000.0
+        obj.quad("lamp", (-flat, -flat, 4.0), (-flat, flat, 4.0),
+                 (flat, flat, 4.0), (flat, -flat, 4.0))
+    else:
+        # 3 m x 3 m quad above the camera, aimed at the chart centre.
+        c = (0.0, 4.0, 6.0)
+        n = norm(sub((0.0, 0.0, 0.0), c))
+        u = norm(cross((1.0, 0.0, 0.0), n))
+        u = mul(u, -1.0) if u[1] < 0 else u
+        r = norm(cross(n, u))
+        h = 1.5
+        corners = [add(c, add(mul(r, sx * h), mul(u, sy * h)))
+                   for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        # counter-clockwise when seen from the side the normal n points to
+        if sum(a * b for a, b in zip(cross(sub(corners[1], corners[0]),
+                                           sub(corners[2], corners[0])), n)) < 0:
+            corners.reverse()
+        obj.quad("lamp", *corners)
+    mtl += ["newmtl lamp", "Kd 0 0 0", "Ke 1 1 1", ke,
+            f"Ke_spectral_scale {fmt(args.light_scale)}", ""]
+
+    header = ("# ColorChecker spectral scene (generated by make_colorchecker_scene.py)\n"
+              f"# illuminant: CIE {args.illuminant}, peak-normalized, CC BY-SA 4.0 (CIE)\n")
+    obj.write(out / "colorchecker.obj", "colorchecker.mtl", header)
+    with open(out / "colorchecker.mtl", "w") as f:
+        f.write(header.replace("(generated", "materials (generated"))
+        f.write("\n".join(mtl))
+    with open(out / "colorchecker.cam", "w") as f:
+        # the uniform emitter sits at z = 4, so its camera goes below it
+        eye, fov = ("0 0 3.5", 76) if args.uniform_light else ("0 0 9", 32)
+        f.write("# eye, target, up, vertical fov (degrees)\n"
+                f"eye {eye}\ntarget 0 0 0\nup 0 1 0\nfov {fov}\n")
+    print(f"wrote {out}/colorchecker.{{obj,mtl,cam}} with {len(PATCHES)} patch EXRs "
+          f"(illuminant {args.illuminant})")
+
+
+if __name__ == "__main__":
+    main()
