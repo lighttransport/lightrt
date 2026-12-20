@@ -127,10 +127,11 @@ def norm(a):
     return tuple(x / l for x in a)
 
 
-def add_mesh(obj, path, height):
+def add_mesh(obj, path, height, rot_y=0.0, beside=False):
     """Appends the triangles/polygons of an OBJ (positions only) with material
-    'mesh', scaled to `height` and standing on the chart's lower edge, 1.2 m
-    in front of it."""
+    'mesh', scaled to `height`, turned `rot_y` degrees about +Y and standing on
+    the ground at the chart's lower edge: 1.2 m in front of the chart, or with
+    `beside`, 0.5 m to the right of its frame, centred on the chart's plane."""
     verts, faces = [], []
     with open(path) as f:
         for line in f:
@@ -142,17 +143,24 @@ def add_mesh(obj, path, height):
                     i = int(tok.split("/")[0])
                     idx.append(i - 1 if i > 0 else len(verts) + i)
                 faces.append(idx)
+    c, sn = math.cos(math.radians(rot_y)), math.sin(math.radians(rot_y))
+    verts = [(x * c + z * sn, y, -x * sn + z * c) for x, y, z in verts]
     lo = [min(v[k] for v in verts) for k in range(3)]
     hi = [max(v[k] for v in verts) for k in range(3)]
     s = height / (hi[1] - lo[1])
     cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+    ox, oz = 0.0, 1.2
+    if beside:  # left edge 0.5 m right of the 6.4 m frame
+        ox, oz = 3.2 + 0.5 + (hi[0] - lo[0]) * s / 2, 0.0
     base = len(obj.v) + 1
     for x, y, z in verts:
-        obj.v.append(((x - cx) * s, (y - lo[1]) * s - 2.4, (z - cz) * s + 1.2))
+        obj.v.append(((x - cx) * s + ox, (y - lo[1]) * s - 2.4, (z - cz) * s + oz))
     obj.lines.append("usemtl mesh")
     for idx in faces:
         obj.lines.append("f " + " ".join(str(base + i) for i in idx))
     print(f"mesh {path.name}: {len(verts)} vertices, {len(faces)} faces")
+    w, d = (hi[0] - lo[0]) * s, (hi[2] - lo[2]) * s
+    return (ox - w / 2, -2.4, oz - d / 2), (ox + w / 2, -2.4 + height, oz + d / 2)
 
 
 def main():
@@ -173,6 +181,12 @@ def main():
                     help="height of --mesh in metres (default 2.0)")
     ap.add_argument("--mesh-patch", default="7.OR",
                     help="ColorChecker patch whose reflectance the mesh uses (default 7.OR)")
+    ap.add_argument("--mesh-rotate-y", type=float, default=0.0,
+                    help="turn --mesh about +Y by this many degrees")
+    ap.add_argument("--mesh-beside", action="store_true",
+                    help="stand --mesh to the right of the chart instead of in front")
+    ap.add_argument("--pitch", type=float, default=30.0,
+                    help="with --sunsky: camera pitch below horizontal, degrees")
     ap.add_argument("--sunsky", action="store_true",
                     help="outdoor: no lamp or backdrop, a 400 m ground plane (albedo "
                          "--ground-albedo) and a camera pitched 30 deg down; light it "
@@ -218,8 +232,10 @@ def main():
         mtl += ["newmtl backdrop", "Kd 0.5 0.5 0.5",
                 "Kd_spectral 380 400 0.5 0.5", ""]
 
+    mesh_box = None
     if args.mesh and not args.ground_only:
-        add_mesh(obj, args.mesh, args.mesh_height)
+        mesh_box = add_mesh(obj, args.mesh, args.mesh_height, args.mesh_rotate_y,
+                            args.mesh_beside)
         mtl += ["newmtl mesh", "Kd 0.7 0.35 0.1",
                 f"map_Kd_spectral colorchecker/{args.mesh_patch}.exr", ""]
 
@@ -266,9 +282,20 @@ def main():
         elif args.sunsky:
             # 30 deg pitch: eye 12 m from the target, 30 deg above it; the top
             # of a 60 deg field of view then sits on the horizon
-            d, p = 12.0, math.radians(30.0)
-            target = "0 -0.6 0"
-            eye, fov = f"0 {fmt(-0.6 + d * math.sin(p))} {fmt(d * math.cos(p))}", 60
+            # frame the chart (6.4 x 4.4 m frame, standing on y = -2.4) and the
+            # mesh from `--pitch` degrees above, 16:9, 40 deg vertical fov;
+            # the default 30 deg keeps the original 12 m / 60 deg view
+            p = math.radians(args.pitch)
+            if mesh_box is None or not args.mesh_beside:
+                d, ty, tx, fov = 12.0, -0.6, 0.0, 60
+            else:
+                x0, x1 = -3.2, max(3.2, mesh_box[1][0])
+                y0, y1 = -2.4, max(2.2, mesh_box[1][1])
+                tx, ty, fov = (x0 + x1) / 2, (y0 + y1) / 2, 40
+                tv = math.tan(math.radians(fov) / 2)
+                d = 1.15 * max((x1 - x0) / 2 / (tv * 16 / 9), (y1 - y0) / 2 / tv) + 2.0
+            target = f"{fmt(tx)} {fmt(ty)} 0"
+            eye = f"{fmt(tx)} {fmt(ty + d * math.sin(p))} {fmt(d * math.cos(p))}"
         elif args.uniform_light:
             eye, fov = "0 0 3.5", 76
         else:
