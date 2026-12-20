@@ -4,8 +4,10 @@
 #   TINYEXR_DIR=... PHYSLIGHT_DIR=... ./run_checks.sh [build-dir-with-binary]
 #
 # 1. analytic: uniform emitter, patch radiance == rho * Le (rel RMS < 2 %)
-# 2. backends: CPU vs CUDA / Vulkan with the same seed (rel RMSE < 1e-2);
-#    a backend that is not built or has no device is reported and skipped.
+#    on the CPU and on each GPU shading backend (cuda, vk)
+# 2. backends: CPU vs cuda, vk, cuda-trace, vk-trace with the same seed
+#    (rel RMSE < 1e-2); a backend that is not built or has no device is
+#    reported and skipped.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="${1:-$HERE/build}/spectral_pt"
@@ -19,9 +21,18 @@ python3 "$GEN" --tinyexr "$TINYEXR_DIR" --physlight "$PHYSLIGHT_DIR" --out "$OUT
     --uniform-light --light-scale 1
 
 "$BIN" "$OUT/uniform/colorchecker.obj" --spp 64 --out "$OUT/uniform_cpu" --check-uniform
+for be in cuda vk; do
+    if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 4 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        "$BIN" "$OUT/uniform/colorchecker.obj" --spp 64 --backend "$be" \
+            --out "$OUT/uniform_$be" --check-uniform
+    else
+        echo "skip: backend $be"
+    fi
+done
 
 "$BIN" "$OUT/area/colorchecker.obj" --spp 8 --backend cpu --out "$OUT/area_cpu"
-for be in cuda vk; do
+for be in cuda vk cuda-trace vk-trace; do
     if "$BIN" "$OUT/area/colorchecker.obj" --spp 8 --backend "$be" --out "$OUT/area_$be"; then
         "$BIN" --diff "$OUT/area_cpu.exr" "$OUT/area_$be.exr"
     else

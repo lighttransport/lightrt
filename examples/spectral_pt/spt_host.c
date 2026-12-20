@@ -1,0 +1,149 @@
+/* spt_host.c - flattened kernel scene + the host-shading renderer. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "spt.h"
+
+/* SP_CMF[81][3] (380..780 nm, 5 nm), from mtlxrender. */
+#include "../mtlxrender/spectral_tables.inc"
+
+int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
+                    uint32_t h, uint32_t seed, SptKHost *o) {
+    memset(o, 0, sizeof *o);
+    o->ntris = s->ntris;
+    o->nmats = s->nmats;
+    o->nlights = s->nlights;
+    size_t ntex = 0;
+    for (size_t i = 0; i < s->nmats; i++) {
+        const SptMaterial *m = &s->mats[i];
+        if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
+        if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
+    }
+    o->ntex = ntex ? ntex : 1;
+    o->mats = (SptMatK *)calloc(s->nmats, sizeof(SptMatK));
+    o->tex = (float *)calloc(o->ntex, sizeof(float));
+    if (!o->mats || !o->tex) { spt_khost_free(o); return 0; }
+    size_t off = 0;
+    for (size_t i = 0; i < s->nmats; i++) {
+        const SptMaterial *m = &s->mats[i];
+        SptMatK *d = &o->mats[i];
+        if (m->kd.data) {
+            size_t n = (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
+            memcpy(o->tex + off, m->kd.data, n * sizeof(float));
+            d->kd_off = (uint32_t)off; d->kd_w = (uint32_t)m->kd.w; d->kd_h = (uint32_t)m->kd.h;
+            off += n;
+        }
+        if (m->ke.data) {
+            size_t n = (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
+            memcpy(o->tex + off, m->ke.data, n * sizeof(float));
+            d->ke_off = (uint32_t)off; d->ke_w = (uint32_t)m->ke.w; d->ke_h = (uint32_t)m->ke.h;
+            off += n;
+        }
+        d->emissive = (uint32_t)m->emissive;
+    }
+    for (int i = 0; i < SPT_NB; i++)
+        for (int c = 0; c < 3; c++) o->cmf[i * 3 + c] = SP_CMF[i][c];
+
+    SptKScene *k = &o->k;
+    k->verts = s->verts;
+    k->uvs = s->uvs;
+    k->mat = s->mat;
+    k->mats = o->mats;
+    k->tex = o->tex;
+    k->light_tris = s->light_tris;
+    k->light_cdf = s->light_cdf;
+    k->light_pmf = s->light_pmf;
+    k->tri_light = s->tri_light_index;
+    k->cmf = o->cmf;
+    k->nlights = (uint32_t)s->nlights;
+    k->w = w;
+    k->h = h;
+    k->seed = seed;
+    float scale = 0.0f;
+    for (size_t i = 0; i < s->ntris * 9; i++) scale = fmaxf(scale, fabsf(s->verts[i]));
+    k->eps = 1e-5f * (scale > 1.0f ? scale : 1.0f);
+
+    SptCamK *c = &k->cam;
+    memcpy(c->eye, cam->eye, sizeof c->eye);
+    for (int i = 0; i < 3; i++) c->fwd[i] = cam->target[i] - cam->eye[i];
+    spt_normalize(c->fwd);
+    spt_cross(c->right, c->fwd, cam->up);
+    spt_normalize(c->right);
+    spt_cross(c->up, c->right, c->fwd);
+    c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
+    c->tan_w = c->tan_h * (float)w / (float)h;
+    return 1;
+}
+
+void spt_khost_free(SptKHost *k) {
+    free(k->mats);
+    free(k->tex);
+    memset(k, 0, sizeof *k);
+}
+
+/* ---- host shading over a tracer ------------------------------------------ */
+typedef struct {
+    SptRenderer base;
+    SptTracer *tr;
+} HostRenderer;
+
+_Static_assert(sizeof(SptRay) == sizeof(lrt_ray), "SptRay must match lrt_ray");
+_Static_assert(sizeof(SptHit) == sizeof(lrt_hit), "SptHit must match lrt_hit");
+
+static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
+                       float *xyz, float *bands, int32_t *prim_mat) {
+    SptTracer *tr = ((HostRenderer *)rr)->tr;
+    const SptKScene *k = &kh->k;
+    const uint32_t N = k->w * k->h;
+    SptPath *P = (SptPath *)calloc(N, sizeof(SptPath));
+    SptShadow *S = (SptShadow *)calloc(N, sizeof(SptShadow));
+    SptRay *rays = (SptRay *)malloc(N * sizeof(SptRay));
+    SptRay *srays = (SptRay *)malloc(N * sizeof(SptRay));
+    SptHit *hits = (SptHit *)malloc(N * sizeof(SptHit));
+    uint8_t *occ = (uint8_t *)malloc(N);
+    int ok = P && S && rays && srays && hits && occ;
+    for (int pass = 0; ok && pass < spp; pass++) {
+#pragma omp parallel for
+        for (long i = 0; i < (long)N; i++) spt_k_raygen(k, (uint32_t)i, (uint32_t)pass, P, rays);
+        for (int d = 0; d < depth; d++) {
+            tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
+            int32_t *pm = pass == 0 ? prim_mat : NULL;
+#pragma omp parallel for
+            for (long i = 0; i < (long)N; i++)
+                spt_k_shade(k, (uint32_t)i, (uint32_t)pass, (uint32_t)d, P, rays, hits,
+                            srays, S, xyz, bands, pm);
+            tr->occluded(tr, (const lrt_ray *)srays, occ, N);
+#pragma omp parallel for
+            for (long i = 0; i < (long)N; i++)
+                spt_k_resolve(k, (uint32_t)i, P, S, occ[i], xyz, bands);
+        }
+    }
+    free(P); free(S); free(rays); free(srays); free(hits); free(occ);
+    return ok;
+}
+
+static void host_destroy(SptRenderer *r) {
+    HostRenderer *h = (HostRenderer *)r;
+    if (h->tr) h->tr->destroy(h->tr);
+    free(h);
+}
+
+SptRenderer *spt_renderer_host(SptTracer *tr) {
+    if (!tr) return NULL;
+    HostRenderer *h = (HostRenderer *)calloc(1, sizeof *h);
+    if (!h) { tr->destroy(tr); return NULL; }
+    h->base.render = host_render;
+    h->base.destroy = host_destroy;
+    h->base.name = tr->name;
+    h->tr = tr;
+    return &h->base;
+}
+
+#ifndef SPT_HAVE_CUDA
+SptRenderer *spt_renderer_cuda(const SptScene *s) { (void)s; return NULL; }
+#endif
+#ifndef SPT_HAVE_VK
+SptRenderer *spt_renderer_vk(const SptScene *s) { (void)s; return NULL; }
+#endif

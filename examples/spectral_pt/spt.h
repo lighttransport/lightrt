@@ -14,12 +14,7 @@
 #include <stdint.h>
 
 #include "lightrt_c_tri.h"
-
-#define SPT_NB 81
-#define SPT_LAMBDA0 380.0f
-#define SPT_DLAMBDA 5.0f
-#define SPT_LAMBDA1 780.0f
-#define SPT_NLAMBDA 4 /* hero wavelength + 3 rotations */
+#include "spt_kernel.h"
 
 /* A spectral texture: w*h texels of SPT_NB bins, [y][x][bin]; 1x1 = constant. */
 typedef struct SptTexture {
@@ -73,5 +68,32 @@ struct SptTracer {
 SptTracer *spt_tracer_cpu(const SptScene *s);
 SptTracer *spt_tracer_cuda(const SptScene *s); /* NULL if not built/no device */
 SptTracer *spt_tracer_vk(const SptScene *s);   /* NULL if not built/no device */
+
+/* Flattened scene for the shading kernels (spt_kernel.h). Owns mats/tex. */
+typedef struct SptKHost {
+    SptKScene k;
+    SptMatK *mats;
+    float *tex;
+    float cmf[SPT_NB * 3];
+    size_t ntris, nmats, ntex, nlights;
+} SptKHost;
+
+int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
+                    uint32_t h, uint32_t seed, SptKHost *out);
+void spt_khost_free(SptKHost *k);
+
+/* Full renderer: all shading + traversal for spp passes. Accumulators are
+ * per-pixel sums (xyz: 3, bands: SPT_NBANDS floats); prim_mat may be NULL. */
+typedef struct SptRenderer SptRenderer;
+struct SptRenderer {
+    int (*render)(SptRenderer *, const SptKHost *, int spp, int depth, float *xyz,
+                  float *bands, int32_t *prim_mat);
+    void (*destroy)(SptRenderer *);
+    const char *name;
+};
+/* Host shading over any tracer (cpu, cuda-trace, vk-trace); takes ownership. */
+SptRenderer *spt_renderer_host(SptTracer *tr);
+SptRenderer *spt_renderer_cuda(const SptScene *s); /* NULL if not built/no device */
+SptRenderer *spt_renderer_vk(const SptScene *s);   /* NULL if not built/no device */
 
 #endif

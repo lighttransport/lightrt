@@ -1,0 +1,275 @@
+#version 460
+//
+// spt_shade.comp - spectral_pt shading on Vulkan: a line-for-line GLSL port of
+// spt_kernel.h (keep the two in step). pc.mode selects the kernel:
+//   0 raygen   camera ray + path init
+//   1 shade    emission (MIS), NEE shadow ray, cosine bounce, roulette
+//   2 resolve  add unoccluded NEE (occlusion = closest hit of the shadow ray)
+// Traversal between the stages is LightRT's trace_bvh.comp on the same buffers.
+//
+layout(local_size_x = 64) in;
+
+const uint NB = 81u;
+const float LAMBDA0 = 380.0;
+const float DLAMBDA = 5.0;
+const float LAMBDA1 = 780.0;
+const uint NL = 4u;
+const uint NBANDS = 80u;
+const float PI = 3.14159265358979;
+const uint NO_HIT = 0xFFFFFFFFu;
+
+struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint pad0; uint pad1; };
+struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
+
+// Scene data, packed: SF holds every float array, SU every uint array; the
+// first 10 words of SU are the start offsets (see spt_vk.c, SceneHeader).
+layout(std430, binding = 0) readonly buffer SceneF { float SF[]; };
+layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
+#define verts(i)      SF[SU[0] + (i)]
+#define uvs(i)        SF[SU[1] + (i)]
+#define tex(i)        SF[SU[2] + (i)]
+#define light_cdf(i)  SF[SU[3] + (i)]
+#define light_pmf(i)  SF[SU[4] + (i)]
+#define tri_light(i)  SF[SU[5] + (i)]
+#define cmf(i)        SF[SU[6] + (i)]
+#define mat(i)        SU[SU[7] + (i)]
+#define mats(i)       SU[SU[8] + (i)]   // 8 words / material
+#define light_tris(i) SU[SU[9] + (i)]
+layout(std430, binding = 2) buffer Paths { Path P[]; };
+layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
+layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
+layout(std430, binding = 5) buffer SRays { float srays[]; };
+layout(std430, binding = 6) buffer Shadows { Shadow S[]; };
+layout(std430, binding = 7) readonly buffer OccHits { uint occ[]; }; // 4 words / hit
+layout(std430, binding = 8) buffer Xyz { float xyz[]; };
+layout(std430, binding = 9) buffer Bands { float bands[]; };
+layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
+
+layout(push_constant) uniform PC {
+    uint mode, pass, depth, w, h, seed, nlights, write_pm;
+    float eps;
+    float eye_x, eye_y, eye_z, fwd_x, fwd_y, fwd_z;
+    float right_x, right_y, right_z, up_x, up_y, up_z;
+    float tan_h, tan_w;
+} pc;
+
+uint hash4(uint a, uint b, uint c, uint d) {
+    uint h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u;
+    h ^= (c + 0x165667B1u) * 0xC2B2AE3Du;
+    h ^= (d + 0x27D4EB2Fu) * 0x9E3779B1u;
+    h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+    return h;
+}
+float rnd(uint pix, uint pass_, uint depth, uint dim) {
+    return float(hash4(pix, pass_ ^ (pc.seed << 16), depth, dim) >> 8) * (1.0 / 16777216.0);
+}
+
+float tex_eval(uint off, uint w, uint h, float u, float v, float nm) {
+    if (w == 0u) return 0.0;
+    uint x = 0u, y = 0u;
+    if (w > 1u || h > 1u) {
+        u -= floor(u);
+        v -= floor(v);
+        int xi = int(u * float(w)), yi = int((1.0 - v) * float(h));
+        x = uint(clamp(xi, 0, int(w) - 1));
+        y = uint(clamp(yi, 0, int(h) - 1));
+    }
+    uint s = off + (y * w + x) * NB;
+    float f = (nm - LAMBDA0) / DLAMBDA;
+    if (f < 0.0 || f > float(NB - 1u)) return 0.0;
+    int i = int(f);
+    if (i >= int(NB) - 1) return tex(s + NB - 1u);
+    float a = f - float(i);
+    return tex(s + uint(i)) * (1.0 - a) + tex(s + uint(i) + 1u) * a;
+}
+
+vec3 cmf_eval(float nm) {
+    float f = (nm - LAMBDA0) / DLAMBDA;
+    int i = int(f);
+    if (f < 0.0 || i >= int(NB)) return vec3(0.0);
+    if (i >= int(NB) - 1) { i = int(NB) - 2; f = float(NB - 1u); }
+    float t = f - float(i);
+    uint k = uint(i) * 3u;
+    return vec3(cmf(k), cmf(k + 1u), cmf(k + 2u)) * (1.0 - t) +
+           vec3(cmf(k + 3u), cmf(k + 4u), cmf(k + 5u)) * t;
+}
+
+void accum(uint i, vec4 lam, vec4 L) {
+    const float w = (LAMBDA1 - LAMBDA0) / float(NL);
+    for (uint j = 0u; j < NL; j++) {
+        if (!(L[j] > 0.0)) continue;
+        vec3 c = cmf_eval(lam[j]);
+        xyz[i * 3u] += L[j] * c.x * w;
+        xyz[i * 3u + 1u] += L[j] * c.y * w;
+        xyz[i * 3u + 2u] += L[j] * c.z * w;
+        int b = int((lam[j] - LAMBDA0) / 5.0);
+        if (b >= 0 && b < int(NBANDS)) bands[i * NBANDS + uint(b)] += L[j] * w / 5.0;
+    }
+}
+
+struct Surf { vec3 p; vec3 ng; vec2 uv; float area; };
+
+vec3 vtx(uint tri, uint k) {
+    uint o = tri * 9u + k * 3u;
+    return vec3(verts(o), verts(o + 1u), verts(o + 2u));
+}
+
+Surf surf(uint tri, float b1, float b2) {
+    Surf o;
+    vec3 v0 = vtx(tri, 0u), v1 = vtx(tri, 1u), v2 = vtx(tri, 2u);
+    uint t = tri * 6u;
+    float b0 = 1.0 - b1 - b2;
+    o.p = b0 * v0 + b1 * v1 + b2 * v2;
+    o.uv = vec2(b0 * uvs(t) + b1 * uvs(t + 2u) + b2 * uvs(t + 4u),
+                b0 * uvs(t + 1u) + b1 * uvs(t + 3u) + b2 * uvs(t + 5u));
+    o.ng = cross(v1 - v0, v2 - v0);
+    o.area = 0.5 * sqrt(dot(o.ng, o.ng));
+    return o;
+}
+
+vec3 safe_normalize(vec3 a) {
+    float l = sqrt(dot(a, a));
+    return l > 0.0 ? a / l : a;
+}
+
+void set_ray(inout float r[8], vec3 o, vec3 d, float tmin, float tmax) {
+    r[0] = o.x; r[1] = o.y; r[2] = o.z; r[3] = tmin;
+    r[4] = d.x; r[5] = d.y; r[6] = d.z; r[7] = tmax;
+}
+void store_ray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) rays[i * 8u + k] = r[k]; }
+void store_sray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) srays[i * 8u + k] = r[k]; }
+void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
+
+void raygen(uint i) {
+    uint px = i % pc.w, py = i / pc.w;
+    P[i].alive = 1u;
+    P[i].pdf_bsdf = 0.0;
+    float hero = rnd(i, pc.pass, 0u, 0u);
+    for (uint j = 0u; j < NL; j++) {
+        P[i].T[j] = 1.0;
+        float x = hero + float(j) / float(NL);
+        P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+    }
+    float sx = (float(px) + rnd(i, pc.pass, 0u, 1u)) / float(pc.w);
+    float sy = (float(py) + rnd(i, pc.pass, 0u, 2u)) / float(pc.h);
+    float a = (2.0 * sx - 1.0) * pc.tan_w, b = (1.0 - 2.0 * sy) * pc.tan_h;
+    vec3 fwd = vec3(pc.fwd_x, pc.fwd_y, pc.fwd_z);
+    vec3 right = vec3(pc.right_x, pc.right_y, pc.right_z);
+    vec3 up = vec3(pc.up_x, pc.up_y, pc.up_z);
+    float r[8];
+    set_ray(r, vec3(pc.eye_x, pc.eye_y, pc.eye_z), safe_normalize(fwd + a * right + b * up),
+            0.0, 1e30);
+    store_ray(i, r);
+}
+
+void shade(uint i) {
+    S[i].valid = 0u;
+    float sr[8];
+    set_ray(sr, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, -1.0);
+    store_sray(i, sr);
+    if (P[i].alive == 0u) return;
+    uint prim = hits[i * 4u + 3u];
+    if (prim == NO_HIT) { P[i].alive = 0u; inert_ray(i); return; }
+    float ht = uintBitsToFloat(hits[i * 4u]);
+    float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
+    vec3 rdir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
+    uint tri = prim;
+    uint mi = mat(tri), mb = mi * 8u;
+    if (pc.depth == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
+    Surf sp = surf(tri, hu, hv);
+    vec3 ng = safe_normalize(sp.ng);
+    float cos_front = -dot(ng, rdir);
+    vec4 T = P[i].T, lam = P[i].lam;
+
+    if (mats(mb + 6u) != 0u && cos_front > 0.0) {
+        float w = 1.0;
+        float pb = P[i].pdf_bsdf;
+        if (pb > 0.0) {
+            uint li = uint(tri_light(tri));
+            float pl = light_pmf(li) / sp.area * ht * ht / cos_front;
+            w = pb * pb / (pb * pb + pl * pl);
+        }
+        vec4 L;
+        for (uint j = 0u; j < NL; j++)
+            L[j] = w * T[j] * tex_eval(mats(mb + 3u), mats(mb + 4u), mats(mb + 5u), sp.uv.x, sp.uv.y, lam[j]);
+        accum(i, lam, L);
+    }
+
+    vec3 n = cos_front < 0.0 ? -ng : ng;
+    vec4 kd;
+    float kmax = 0.0;
+    for (uint j = 0u; j < NL; j++) {
+        kd[j] = min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, lam[j]), 0.0), 1.0);
+        kmax = max(kmax, kd[j]);
+    }
+    if (kmax <= 0.0) { P[i].alive = 0u; inert_ray(i); return; }
+    vec3 org = sp.p + n * pc.eps;
+    uint d1 = pc.depth + 1u;
+
+    if (pc.nlights > 0u) {
+        float u0 = rnd(i, pc.pass, d1, 0u), u1 = rnd(i, pc.pass, d1, 1u), u2 = rnd(i, pc.pass, d1, 2u);
+        uint lo = 0u, hi = pc.nlights - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (light_cdf(mid) < u0) lo = mid + 1u; else hi = mid;
+        }
+        uint lt = light_tris(lo);
+        float su = sqrt(u1);
+        Surf lp = surf(lt, u2 * su, 1.0 - su);
+        vec3 d = lp.p - org;
+        float dist2 = dot(d, d), dist = sqrt(dist2);
+        vec3 wi = d / dist;
+        vec3 lng = safe_normalize(lp.ng);
+        float cos_s = dot(n, wi), cos_l = -dot(lng, wi);
+        if (cos_s > 0.0 && cos_l > 0.0) {
+            uint lb = mat(lt) * 8u;
+            float pl = light_pmf(lo) / lp.area * dist2 / cos_l;
+            float pbs = cos_s / PI;
+            float w = pl * pl / (pl * pl + pbs * pbs);
+            vec4 L;
+            for (uint j = 0u; j < NL; j++)
+                L[j] = w * T[j] * kd[j] / PI *
+                       tex_eval(mats(lb + 3u), mats(lb + 4u), mats(lb + 5u), lp.uv.x, lp.uv.y, lam[j]) *
+                       cos_s / pl;
+            S[i].L = L;
+            S[i].valid = 1u;
+            set_ray(sr, org, wi, 0.0, dist * (1.0 - 1e-4));
+            store_sray(i, sr);
+        }
+    }
+
+    float r1 = rnd(i, pc.pass, d1, 3u), r2 = rnd(i, pc.pass, d1, 4u);
+    vec3 a = abs(n.x) > 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tx = safe_normalize(cross(a, n));
+    vec3 ty = cross(n, tx);
+    float rr = sqrt(r1), phi = 2.0 * PI * r2;
+    float lx = rr * cos(phi), ly = rr * sin(phi), lz = sqrt(max(0.0, 1.0 - r1));
+    float nr[8];
+    set_ray(nr, org, lx * tx + ly * ty + lz * n, 0.0, 1e30);
+    store_ray(i, nr);
+    float pdf = lz / PI;
+    P[i].pdf_bsdf = pdf;
+    T *= kd;
+    uint alive = 1u;
+    if (pc.depth >= 2u) {
+        float q = min(max(max(T.x, T.y), max(T.z, T.w)), 0.95);
+        if (rnd(i, pc.pass, d1, 5u) >= q) alive = 0u;
+        else T /= q;
+    }
+    if (pdf <= 0.0) alive = 0u;
+    P[i].T = T;
+    P[i].alive = alive;
+    if (alive == 0u) inert_ray(i);
+}
+
+void resolve(uint i) {
+    if (S[i].valid != 0u && occ[i * 4u + 3u] == NO_HIT) accum(i, P[i].lam, S[i].L);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.w * pc.h) return;
+    if (pc.mode == 0u) raygen(i);
+    else if (pc.mode == 1u) shade(i);
+    else resolve(i);
+}

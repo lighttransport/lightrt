@@ -22,19 +22,31 @@ Ke_spectral_scale 10
 - Lambertian reflectors (two-sided), one-sided Lambertian emitters.
 - Next-event estimation on emissive triangles (chosen by area × mean radiance)
   with power-heuristic MIS against BSDF sampling; Russian roulette from depth 3.
-- Wavefront: each bounce sends one batch of closest-hit rays and one batch of
-  shadow rays to a ray-query backend. Shading runs on the host and uses a
-  counter-based RNG, so every backend renders the same paths.
+- Wavefront: per bounce, a closest-hit batch, a shading pass, a shadow-ray
+  batch and a resolve pass. One path per pixel per pass, so accumulation needs
+  no atomics, and a counter-based RNG gives every backend the same paths.
+
+The shading kernels are written once in `spt_kernel.h` (C11, also compiled
+by nvcc) and ported line for line to GLSL in `vk/spt_shade.comp`; keep the two
+in step.
 
 Backends (`--backend`):
 
-| Backend | Traversal | Notes |
-| --- | --- | --- |
-| `cpu`  | `lrt_tri_intersect1N` / `occluded1N`, OpenMP | default |
-| `cuda` | `lrt_cuda_scene_trace` / `occluded`, resident scene | `make CUDA=1` |
-| `vk`   | `lrt_vk_trace_scene` | `make VK=1`; re-uploads the BVH per batch (slow) |
+| Backend | Shading | Traversal | Build |
+| --- | --- | --- | --- |
+| `cpu`        | host (OpenMP) | `lrt_tri_intersect1N` / `occluded1N` | default |
+| `cuda`       | CUDA (`spt_cuda.cu`) | `lrt_cuda_scene_{trace,occluded}_device` | `make CUDA=1` |
+| `vk`         | Vulkan (`vk/spt_shade.comp`) | LightRT `trace_bvh.comp` on the same buffers | `make VK=1` |
+| `cuda-trace` | host | `lrt_cuda_scene_trace` (resident scene) | `make CUDA=1` |
+| `vk-trace`   | host | `lrt_vk_trace_scene` (re-uploads the BVH per batch, slow) | `make VK=1` |
 
-Shading on the GPU (a CUDA / Vulkan shading kernel) is not done yet.
+With `cuda` and `vk` the path state, rays, hits and accumulators stay in
+device memory for the whole render (device-local on Vulkan); only the final
+accumulators are read back. `spt_vk.c` includes `lightrt_c_vk.c`, as LightRT's
+own Vulkan tests do, to use its buffer and pipeline helpers and its
+`trace_bvh` pipeline. Each Vulkan dispatch is still its own submit and wait.
+The SPIR-V is committed (`vk/spt_shade.spv.h`); after editing the shader run
+`vk/compile.sh` (needs `glslc`).
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`
@@ -80,6 +92,16 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
    compares the mean rendered band radiance over each patch's interior pixels
    with that prediction (pass: relative RMS < 2 % for all 24 patches). At 64 spp
    the worst patch is 1.2 %, at 256 spp 0.6 %: the error is Monte Carlo noise.
-2. `--diff`: CPU against CUDA and Vulkan at the same seed. On an RTX 3070,
-   CUDA is bit-identical to the CPU; Vulkan differs on 2 of 256 000 pixels
-   (relative RMSE 3.4e-4), where fp32 traversal flips a hit at an edge.
+2. `--diff`: CPU against each GPU backend at the same seed. On an RTX 3070
+   (ColorChecker area-light scene, 640×400, 16 spp, depth 8):
+
+   | Backend | Time | rel RMSE vs CPU | Pixels differing > 1e-3 |
+   | --- | --- | --- | --- |
+   | `cpu` (4 threads) | 2.1 s | – | – |
+   | `cuda` | 1.3 s | 3.2e-9 | 0 |
+   | `vk` | 2.2 s | 2.2e-3 | 28 of 256 000 |
+
+   CUDA shading is built with `--fmad=false` and matches the host up to float
+   summation order. Vulkan differs where the GPU's `sin`/`cos`/`sqrt` move a
+   bounce direction enough to change a hit. All three give the same 1.2 %
+   worst patch on the uniform-light check at 64 spp.

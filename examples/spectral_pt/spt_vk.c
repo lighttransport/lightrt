@@ -1,0 +1,274 @@
+/* spt_vk.c - spectral_pt fully on the GPU with Vulkan.
+ *
+ * Shading is vk/spt_shade.comp (a GLSL port of spt_kernel.h); traversal is
+ * LightRT's trace_bvh.comp, dispatched here on the same resident buffers:
+ * path state, rays, hits and accumulators never leave the GPU until the end.
+ * Like LightRT's own Vulkan tests, this TU includes lightrt_c_vk.c to reach
+ * its buffer/pipeline helpers (so lightrt_c_vk.c is not linked separately). */
+#ifdef SPT_HAVE_VK
+
+#include "lightrt_c_vk.c"
+
+#include "spt.h"
+#include "vk/spt_shade.spv.h"
+
+#define SHADE_BINDINGS 11
+
+typedef struct ShadePush {
+    uint32_t mode, pass, depth, w, h, seed, nlights, write_pm;
+    float eps;
+    float eye[3], fwd[3], right[3], up[3];
+    float tan_h, tan_w;
+} ShadePush;
+_Static_assert(sizeof(ShadePush) == 92, "push layout must match spt_shade.comp");
+
+typedef struct {
+    SptRenderer base;
+    lrt_vk_engine *e;
+    const SptScene *s;
+    vk_pipeline shade;
+    char name[160];
+} VkRenderer;
+
+/* Packs the kernel scene: floats into SF, uints into SU (10-word offset header). */
+static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
+                      size_t *nu) {
+    size_t nl = kh->nlights ? kh->nlights : 1;
+    size_t fsz[7] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
+                     (size_t)SPT_NB * 3};
+    const float *fsrc[7] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
+                            kh->k.light_pmf, kh->k.tri_light, kh->cmf};
+    size_t usz[3] = {kh->ntris, kh->nmats * 8, nl};
+    const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
+    *nf = 0;
+    for (int i = 0; i < 7; i++) *nf += fsz[i];
+    *nu = 10;
+    for (int i = 0; i < 3; i++) *nu += usz[i];
+    *pf = (float *)malloc(*nf * sizeof(float));
+    *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
+    if (!*pf || !*pu) return 0;
+    size_t of = 0, ou = 10;
+    for (int i = 0; i < 7; i++) {
+        (*pu)[i] = (uint32_t)of;
+        if (kh->nlights == 0 && (i == 3 || i == 4)) memset(*pf + of, 0, sizeof(float));
+        else memcpy(*pf + of, fsrc[i], fsz[i] * sizeof(float));
+        of += fsz[i];
+    }
+    for (int i = 0; i < 3; i++) {
+        (*pu)[7 + i] = (uint32_t)ou;
+        if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;
+        else memcpy(*pu + ou, usrc[i], usz[i] * sizeof(uint32_t));
+        ou += usz[i];
+    }
+    return 1;
+}
+
+/* Copies a device-local buffer back through a host-visible staging buffer. */
+static int read_device(lrt_vk_engine *e, const vk_buffer *src, void *dst, size_t bytes) {
+    vk_buffer stage;
+    if (!vk_buffer_create_ex(e, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, 0, &stage)) return 0;
+    VkCommandBuffer cb = vk_cmd_begin(e);
+    int ok = cb != VK_NULL_HANDLE;
+    if (ok) {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof mb);
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkBufferCopy region;
+        memset(&region, 0, sizeof region);
+        region.size = bytes;
+        vkCmdCopyBuffer(cb, src->buf, stage.buf, 1, &region);
+        ok = vk_cmd_end_submit(e, cb) && vk_buffer_read(e, &stage, dst, bytes);
+    }
+    vk_buffer_destroy(e, &stage);
+    return ok;
+}
+
+static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
+                     float *bands, int32_t *prim_mat) {
+    VkRenderer *v = (VkRenderer *)rr;
+    lrt_vk_engine *e = v->e;
+    const uint32_t N = kh->k.w * kh->k.h;
+    int ok = 1;
+
+    /* BVH as LRTS, exactly as lrt_vk_trace_scene uploads it */
+    void *blob = NULL;
+    size_t blob_n = 0;
+    if (lrt_tri_scene_save_to_memory(v->s->bvh, &blob, &blob_n) != LRT_RESULT_OK) {
+        fprintf(stderr, "vk: scene not serializable\n");
+        return 0;
+    }
+    const vk_lrts_header *h = (const vk_lrts_header *)blob;
+    lrt_tri_stats st;
+    lrt_tri_scene_stats(v->s->bvh, &st);
+    uint32_t stack = trace_stack_for(st.max_depth, h->layout);
+    vk_pipeline *trace = (h->prim_kind == 0u && stack) ? trace_get_pipeline(e, h->layout, stack) : NULL;
+    if (!trace) {
+        fprintf(stderr, "vk: no trace pipeline (%s)\n", lrt_vk_engine_last_error(e));
+        free(blob);
+        return 0;
+    }
+    const void *wv = NULL;
+    uint32_t nwv = 0;
+    if (h->aux_size >= 8u && h->aux_offset + h->aux_size <= blob_n) {
+        const uint32_t *ah = (const uint32_t *)((const char *)blob + h->aux_offset);
+        if (ah[0] == 0u && ah[1] > 0u && 8u + (uint64_t)ah[1] * 36u <= h->aux_size) {
+            wv = ah + 2;
+            nwv = ah[1];
+        }
+    }
+    static const uint32_t zero = 0;
+
+    float *sf = NULL;
+    uint32_t *su = NULL;
+    size_t nf = 0, nu = 0;
+    ok = pack_scene(kh, &sf, &nf, &su, &nu);
+
+    enum { B_NODES, B_BLOCKS, B_WV, B_SF, B_SU, B_PATHS, B_RAYS, B_HITS, B_SRAYS,
+           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_COUNT };
+    vk_buffer b[B_COUNT];
+    memset(b, 0, sizeof b);
+    size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
+    size_t blocks_bytes = (size_t)h->block_count * h->block_stride;
+    VkDeviceSize sizes[B_COUNT] = {
+        nodes_bytes, blocks_bytes, nwv ? (VkDeviceSize)nwv * 36u : 4u,
+        nf * sizeof(float), nu * sizeof(uint32_t),
+        (VkDeviceSize)N * sizeof(SptPath), (VkDeviceSize)N * sizeof(SptRay),
+        (VkDeviceSize)N * sizeof(SptHit), (VkDeviceSize)N * sizeof(SptRay),
+        (VkDeviceSize)N * sizeof(SptShadow), (VkDeviceSize)N * sizeof(SptHit),
+        (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
+        (VkDeviceSize)N * sizeof(int32_t)};
+    /* Everything lives in device-local memory: the wavefront state is read and
+     * written at every bounce, and through host-visible memory each of those
+     * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
+    const void *src[B_COUNT] = {(const char *)blob + h->node_offset,
+                                (const char *)blob + h->block_offset,
+                                nwv ? wv : (const void *)&zero, sf, su};
+    for (int i = 0; ok && i < B_COUNT; i++) {
+        if (src[i]) ok = vk_buffer_create_device_filled(e, sizes[i], src[i], (size_t)sizes[i], &b[i]);
+        else ok = vk_buffer_create_ex(e, sizes[i],
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      0, 0, &b[i]);
+    }
+    if (ok) { /* zero accumulators, prim_mat = -1 */
+        VkCommandBuffer cb = vk_cmd_begin(e);
+        ok = cb != VK_NULL_HANDLE;
+        if (ok) {
+            vkCmdFillBuffer(cb, b[B_XYZ].buf, 0, VK_WHOLE_SIZE, 0u);
+            vkCmdFillBuffer(cb, b[B_BANDS].buf, 0, VK_WHOLE_SIZE, 0u);
+            vkCmdFillBuffer(cb, b[B_PM].buf, 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
+            VkMemoryBarrier mb;
+            memset(&mb, 0, sizeof mb);
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            ok = vk_cmd_end_submit(e, cb);
+        }
+    }
+
+    VkDescriptorPool pools[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet set_trace = VK_NULL_HANDLE, set_occ = VK_NULL_HANDLE, set_shade = VK_NULL_HANDLE;
+    if (ok) {
+        vk_buffer tb[5] = {b[B_NODES], b[B_BLOCKS], b[B_RAYS], b[B_HITS], b[B_WV]};
+        vk_buffer ob[5] = {b[B_NODES], b[B_BLOCKS], b[B_SRAYS], b[B_OCC], b[B_WV]};
+        vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
+                                        b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
+                                        b[B_BANDS], b[B_PM]};
+        ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
+             vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
+             vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade);
+    }
+
+    trace_push tp;
+    memset(&tp, 0, sizeof tp);
+    tp.root = h->root;
+    tp.node_count = h->node_count;
+    tp.block_count = h->block_count;
+    tp.ray_count = N;
+    tp.prim_kind = h->prim_kind;
+    tp.nwverts = nwv;
+    ShadePush sp;
+    memset(&sp, 0, sizeof sp);
+    sp.w = kh->k.w;
+    sp.h = kh->k.h;
+    sp.seed = kh->k.seed;
+    sp.nlights = kh->k.nlights;
+    sp.eps = kh->k.eps;
+    memcpy(sp.eye, kh->k.cam.eye, sizeof sp.eye);
+    memcpy(sp.fwd, kh->k.cam.fwd, sizeof sp.fwd);
+    memcpy(sp.right, kh->k.cam.right, sizeof sp.right);
+    memcpy(sp.up, kh->k.cam.up, sizeof sp.up);
+    sp.tan_h = kh->k.cam.tan_h;
+    sp.tan_w = kh->k.cam.tan_w;
+    const uint32_t G = (N + 63u) / 64u;
+
+    for (int pass = 0; ok && pass < spp; pass++) {
+        sp.pass = (uint32_t)pass;
+        sp.mode = 0;
+        ok = vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
+        for (int d = 0; ok && d < depth; d++) {
+            sp.depth = (uint32_t)d;
+            sp.write_pm = pass == 0;
+            ok = vk_dispatch(e, trace, set_trace, &tp, sizeof tp, G);
+            sp.mode = 1;
+            ok = ok && vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
+            ok = ok && vk_dispatch(e, trace, set_occ, &tp, sizeof tp, G);
+            sp.mode = 2;
+            ok = ok && vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
+        }
+    }
+    if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
+    ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
+         read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&
+         (!prim_mat || read_device(e, &b[B_PM], prim_mat, N * sizeof(int32_t)));
+
+    for (int i = 0; i < 3; i++)
+        if (pools[i]) vkDestroyDescriptorPool(e->device, pools[i], NULL);
+    for (int i = 0; i < B_COUNT; i++) vk_buffer_destroy(e, &b[i]);
+    free(sf);
+    free(su);
+    free(blob);
+    return ok;
+}
+
+static void vk_rdestroy(SptRenderer *rr) {
+    VkRenderer *v = (VkRenderer *)rr;
+    vk_pipeline_destroy(v->e, &v->shade);
+    lrt_vk_engine_destroy(v->e);
+    free(v);
+}
+
+SptRenderer *spt_renderer_vk(const SptScene *s) {
+    lrt_vk_engine_options opt;
+    memset(&opt, 0, sizeof opt);
+    opt.device_index = -1;
+    opt.prefer_discrete = 1;
+    lrt_result err = LRT_RESULT_OK;
+    lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
+    if (!e) return NULL;
+    VkRenderer *v = (VkRenderer *)calloc(1, sizeof *v);
+    if (!v || !vk_pipeline_build(e, spt_shade_spv, sizeof spt_shade_spv, SHADE_BINDINGS, NULL,
+                                 (uint32_t)sizeof(ShadePush), NULL, &v->shade)) {
+        if (v) fprintf(stderr, "vk: shade pipeline: %s\n", lrt_vk_engine_last_error(e));
+        free(v);
+        lrt_vk_engine_destroy(e);
+        return NULL;
+    }
+    v->shade.valid = 1;
+    v->base.render = vk_render;
+    v->base.destroy = vk_rdestroy;
+    snprintf(v->name, sizeof v->name, "%s, Vulkan shading", lrt_vk_engine_device_name(e));
+    v->base.name = v->name;
+    v->e = e;
+    v->s = s;
+    return &v->base;
+}
+
+#endif /* SPT_HAVE_VK */
