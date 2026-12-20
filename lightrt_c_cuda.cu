@@ -3220,10 +3220,9 @@ extern "C" int lrt_cuda_raygen_camera(lrt_cuda_engine *e, lrt_cuda_dbuffer *rays
     return 0;
 }
 
-extern "C" int lrt_cuda_scene_trace_device(lrt_cuda_engine *e, lrt_cuda_scene *s,
-                                          const lrt_cuda_dbuffer *rays,
-                                          uint32_t n, lrt_cuda_dbuffer *hits,
-                                          lrt_result *err) {
+static int trace_device_launch(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                               const lrt_cuda_dbuffer *rays, uint32_t n,
+                               lrt_cuda_dbuffer *hits, lrt_result *err) {
     if (!e || !s || !rays || !hits || n == 0 ||
         rays->size < (size_t)n * sizeof(lrt_ray) ||
         hits->size < (size_t)n * sizeof(lrt_hit)) {
@@ -3237,12 +3236,27 @@ extern "C" int lrt_cuda_scene_trace_device(lrt_cuda_engine *e, lrt_cuda_scene *s
         if (err) *err = LRT_RESULT_NOT_BUILT;
         return -1;
     }
-    if ((hr = cudaStreamSynchronize(e->stream)) != cudaSuccess) {
+    if (err) *err = LRT_RESULT_OK;
+    return 0;
+}
+
+extern "C" int lrt_cuda_scene_trace_device_async(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                                                const lrt_cuda_dbuffer *rays, uint32_t n,
+                                                lrt_cuda_dbuffer *hits, lrt_result *err) {
+    return trace_device_launch(e, s, rays, n, hits, err);
+}
+
+extern "C" int lrt_cuda_scene_trace_device(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                                          const lrt_cuda_dbuffer *rays,
+                                          uint32_t n, lrt_cuda_dbuffer *hits,
+                                          lrt_result *err) {
+    if (trace_device_launch(e, s, rays, n, hits, err) != 0) return -1;
+    cudaError_t hr = cudaStreamSynchronize(e->stream);
+    if (hr != cudaSuccess) {
         hip_set_err_hip(e, "cudaStreamSynchronize", hr);
         if (err) *err = LRT_RESULT_NOT_BUILT;
         return -1;
     }
-    if (err) *err = LRT_RESULT_OK;
     return 0;
 }
 
@@ -3281,12 +3295,9 @@ extern "C" int lrt_cuda_scene_trace_normals_device(
     return 0;
 }
 
-extern "C" int lrt_cuda_scene_occluded_device(lrt_cuda_engine *e,
-                                             lrt_cuda_scene *s,
-                                             const lrt_cuda_dbuffer *rays,
-                                             uint32_t n,
-                                             lrt_cuda_dbuffer *occluded,
-                                             lrt_result *err) {
+static int occluded_device_launch(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                                  const lrt_cuda_dbuffer *rays, uint32_t n,
+                                  lrt_cuda_dbuffer *occluded, lrt_result *err) {
     if (!e || !s || !rays || !occluded || n == 0 ||
         rays->size < (size_t)n * sizeof(lrt_ray) ||
         occluded->size < (size_t)n) {
@@ -3300,12 +3311,29 @@ extern "C" int lrt_cuda_scene_occluded_device(lrt_cuda_engine *e,
         if (err) *err = LRT_RESULT_NOT_BUILT;
         return -1;
     }
-    if ((hr = cudaStreamSynchronize(e->stream)) != cudaSuccess) {
+    if (err) *err = LRT_RESULT_OK;
+    return 0;
+}
+
+extern "C" int lrt_cuda_scene_occluded_device_async(
+    lrt_cuda_engine *e, lrt_cuda_scene *s, const lrt_cuda_dbuffer *rays,
+    uint32_t n, lrt_cuda_dbuffer *occluded, lrt_result *err) {
+    return occluded_device_launch(e, s, rays, n, occluded, err);
+}
+
+extern "C" int lrt_cuda_scene_occluded_device(lrt_cuda_engine *e,
+                                             lrt_cuda_scene *s,
+                                             const lrt_cuda_dbuffer *rays,
+                                             uint32_t n,
+                                             lrt_cuda_dbuffer *occluded,
+                                             lrt_result *err) {
+    if (occluded_device_launch(e, s, rays, n, occluded, err) != 0) return -1;
+    cudaError_t hr = cudaStreamSynchronize(e->stream);
+    if (hr != cudaSuccess) {
         hip_set_err_hip(e, "cudaStreamSynchronize", hr);
         if (err) *err = LRT_RESULT_NOT_BUILT;
         return -1;
     }
-    if (err) *err = LRT_RESULT_OK;
     return 0;
 }
 

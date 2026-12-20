@@ -256,6 +256,15 @@ int lrt_cuda_scene_trace_device(lrt_cuda_engine *e, lrt_cuda_scene *s,
 int lrt_cuda_scene_occluded_device(lrt_cuda_engine *e, lrt_cuda_scene *s,
                                   const lrt_cuda_dbuffer *rays, uint32_t n,
                                   lrt_cuda_dbuffer *occluded, lrt_result *err);
+/* As above, but only enqueue on the engine stream: no host synchronisation.
+ * Issue stream-ordered work or synchronise the stream before reading hits or
+ * occluded from the host. */
+int lrt_cuda_scene_trace_device_async(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                                     const lrt_cuda_dbuffer *rays, uint32_t n,
+                                     lrt_cuda_dbuffer *hits, lrt_result *err);
+int lrt_cuda_scene_occluded_device_async(lrt_cuda_engine *e, lrt_cuda_scene *s,
+                                        const lrt_cuda_dbuffer *rays, uint32_t n,
+                                        lrt_cuda_dbuffer *occluded, lrt_result *err);
 
 /* As lrt_cuda_scene_trace_device but also fills `normals` (3 floats/ray) with the
  * on-device surface/curve geometric normal — the fully-resident shading path

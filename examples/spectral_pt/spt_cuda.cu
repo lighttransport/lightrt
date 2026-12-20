@@ -14,6 +14,7 @@
 extern "C" {
 #include "spt.h"
 #include "lightrt_c_cuda.h"
+void *lrt_cuda_engine_stream_(const lrt_cuda_engine *e);
 }
 
 namespace {
@@ -59,6 +60,7 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
 int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
                 float *bands, int32_t *prim_mat) {
     CudaRenderer *c = (CudaRenderer *)rr;
+    cudaStream_t st = (cudaStream_t)lrt_cuda_engine_stream_(c->e);
     const uint32_t N = kh->k.w * kh->k.h;
     SptKScene d = kh->k; /* device copy: same scalars, device pointers */
     float *nrm = 0;
@@ -73,7 +75,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     lrt_cuda_dbuffer *b_rays = 0, *b_srays = 0, *b_hits = 0, *b_occ = 0;
     lrt_result err = LRT_RESULT_OK;
     size_t nl = kh->nlights ? kh->nlights : 1;
-    bool ok = upload(&verts, kh->k.verts, kh->ntris * 9) &&
+    bool ok = st != 0 &&
+              upload(&verts, kh->k.verts, kh->ntris * 9) &&
               upload(&uvs, kh->k.uvs, kh->ntris * 6) &&
               upload(&nrm, kh->k.nrm, kh->ntris * 9) &&
               upload(&mat, kh->k.mat, kh->ntris) &&
@@ -111,24 +114,25 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
 
     d.spp = (uint32_t)spp;
     d.max_depth = (uint32_t)depth;
-    k_raygen<<<G, B>>>(d, P, rays);
-    ok = ok && ok_(cudaDeviceSynchronize(), "raygen");
+    k_raygen<<<G, B, 0, st>>>(d, P, rays);
+    ok = ok && ok_(cudaGetLastError(), "raygen");
     /* Iterate until every pixel has traced all its samples (path regeneration).
-     * Kernels and LightRT's device traces run in order on the default stream;
-     * every 32nd resolve counts the pixels still tracing, and only then does
-     * the host wait and read the count. */
+     * Kernels and LightRT's async device traces run in order on the engine
+     * stream; every 32nd resolve counts the pixels still tracing, and only
+     * then does the host wait and read the count. */
     for (uint64_t it = 0; ok; it++) {
         const bool count = it % 32u == 31u;
-        ok = lrt_cuda_scene_trace_device(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
+        ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
-        k_shade<<<G, B>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
-        ok = lrt_cuda_scene_occluded_device(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
-             (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int)), "count"));
+        k_shade<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
+             (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));
         if (!ok) break;
-        k_resolve<<<G, B>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
+        k_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
         if (!count) continue;
         unsigned int n_alive = 0;
-        ok = ok_(cudaMemcpy(&n_alive, dalive, sizeof n_alive, cudaMemcpyDeviceToHost), "count") &&
+        ok = ok_(cudaMemcpyAsync(&n_alive, dalive, sizeof n_alive, cudaMemcpyDeviceToHost, st), "count") &&
+             ok_(cudaStreamSynchronize(st), "count") &&
              ok_(cudaGetLastError(), "kernels");
         if (n_alive == 0) break;
     }

@@ -279,8 +279,10 @@ path.
 Times on an RTX 3070 shared with another GPU process (head, 320×240, 16 spp):
 CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 
-- **CUDA:** LightRT's device trace synchronises at every call, about 2.5 ms
-  each, which limits CUDA at small image sizes.
+- **CUDA:** LightRT's device trace now has async entry points; spectral_pt
+  enqueues all kernels and traces on the engine stream and synchronises only
+  every 32nd resolve to read the active-pixel count (a 16×16 skin slab at
+  2 spp, depth 4096 drops from 1.6 s to 0.36 s).
 - **Vulkan:** 1280×960 at 512 spp takes 170 s.
 - **Fireflies:** some remain, mostly from paths that reach the torch after
   specular reflection.
