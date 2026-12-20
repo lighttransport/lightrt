@@ -81,8 +81,26 @@ if [ -x "$SKIN_MTL" ]; then
 else
     echo "skip: subsurface check (make skin)"
 fi
-# 5. mapped skin boundary layer: a varying 8x8 boundary map and the sampled
-#    texels' inline spectra must render the same image on every backend
+# 5. skin medium: a 40 cm skin slab under a constant sky must return
+#    F(0) + the skin model's closed-form albedo (rel RMS < 10 %)
+if [ -x "$SKIN_MTL" ]; then
+    python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/sss_skin" --check \
+        --skin-mtl "$SKIN_MTL"
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/sss_skin/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            "$BIN" "$OUT/sss_skin/skin.obj" --w 96 --h 96 --spp 128 --depth 4096 \
+                --backend "$be" --out "$OUT/sss_skin_$be" --check-sss
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: skin-medium check (make skin)"
+fi
+# 6. mapped skin boundary layer: a varying 8x8 boundary map and the sampled
+#    texels' inline spectra must render the same image on every backend, and
+#    so must a diffuse quad with interpolated UVs over the whole texture
 #    (rel RMSE < 1e-6)
 SKIN_MAPS="$(dirname "$BIN")/skin_maps"
 [ -x "$SKIN_MAPS" ] || SKIN_MAPS="$HERE/build/skin_maps"
@@ -97,6 +115,11 @@ if [ -x "$SKIN_MAPS" ]; then
             "$BIN" "$OUT/sss_map/inline/skin.obj" --w 64 --h 64 --spp 16 --depth 4096 \
                 --backend "$be" --out "$OUT/inline_$be"
             "$BIN" --diff "$OUT/map_$be.exr" "$OUT/inline_$be.exr" 1e-6
+            "$BIN" "$OUT/sss_map/uv_mapped/skin.obj" --w 64 --h 64 --spp 16 \
+                --depth 4096 --backend "$be" --out "$OUT/uv_map_$be"
+            "$BIN" "$OUT/sss_map/uv_inline/skin.obj" --w 64 --h 64 --spp 16 \
+                --depth 4096 --backend "$be" --out "$OUT/uv_inline_$be"
+            "$BIN" --diff "$OUT/uv_map_$be.exr" "$OUT/uv_inline_$be.exr" 1e-6
         else
             echo "skip: backend $be"
         fi

@@ -181,7 +181,9 @@ lines, the exact equivalent of the map for a constant input. `make_skin_scene.py
 --check-map` writes an 8×8 varying boundary map scene (`mapped/`) with four
 slabs, and an identical scene whose four materials carry the inline spectra of
 the four sampled texels (`inline/`). Both runs fix `--blood-ref 0.02` so the
-medium and boundary spectra are identical.
+medium and boundary spectra are identical. It also writes a diffuse quad whose
+face interpolates UVs across the whole texture (`uv_mapped/`) and the same quad
+split into per-texel materials (`uv_inline/`).
 
 The scan splits its UVs at seams, so the generator keeps one UV per triangle
 corner and subdivides them linearly. A dark line where the neck's UV island
@@ -266,9 +268,10 @@ Checks (`--check-sss` on a 40 cm slab under a constant sky, seen straight down):
 | Scene | Reference | Result (96×96, 128 spp) |
 | --- | --- | --- |
 | `--check-exact`: index-matched isotropic medium, albedo 0.5–0.995 across the spectrum | exact, 1 − H(1)√(1 − a) (Chandrasekhar's H-function) | 0.57 % RMS on CPU, CUDA and Vulkan; 1.1 % at 32 spp, so noise |
-| `--check`: the skin medium | the skin model's closed-form albedo, a fit to Monte Carlo with other optics (g = 0.8, scattering epidermis) | 6.9 % RMS (256 spp): 380–600 nm up to 10 % darker, 620–700 nm 5–7 % brighter (informational, tolerance 10 %) |
+| `--check`: the skin medium | the skin model's closed-form albedo, a fit to Monte Carlo with other optics (g = 0.8, scattering epidermis) | 6.6 % RMS at 128 spp (6.9 % at 256 spp): 380–600 nm up to 10 % darker, 620–700 nm 5–7 % brighter (tolerance 10 %) |
 
-`run_checks.sh` runs the exact check. One problem was found and fixed while
+`run_checks.sh` runs the exact check, the skin-medium check (10 % tolerance)
+and the mapped-boundary/UV checks. One problem was found and fixed while
 building this: a walk that started `eps` below the surface lost 2–3 % of the
 reflectance. Inside a medium, the offset is now at most 1/1000 of the mean free
 path.
@@ -316,14 +319,20 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 4. `--check-sss` on `--check-exact`: the index-matched isotropic slab above,
    compared with Chandrasekhar's exact 1 − H(1)√(1 − a) (rel RMS < 1 %; 0.57 %
    at 96×96, 128 spp on CPU, CUDA and Vulkan).
-5. Mapped skin boundary layer: `make_skin_scene.py --check-map` writes a
-   varying 8×8 boundary map scene with four slabs sampling four distinct texels,
-   and an identical scene whose four materials carry those texels' inline
-   boundary spectra (both runs fix `--blood-ref 0.02`). `run_checks.sh` renders
-   both at 64×64, 16 spp, depth 4096 on each available backend and compares
-   them with `--diff ... 1e-6`. The images are identical (rel RMSE 0 on CPU,
-   CUDA and Vulkan); a wrong texel lookup, UV flip or per-material boundary
-   mismatch fails the check.
+5. `--check-sss` on `--check`: the 40 cm skin slab (Ni 1.4), compared with
+   F(0) + the skin model's closed-form albedo (rel RMS < 10 %; 6.6 % at 96×96,
+   128 spp on CPU, CUDA and Vulkan).
+6. Mapped skin boundary layer and UV interpolation: `make_skin_scene.py
+   --check-map` writes a varying 8×8 boundary map scene with four slabs
+   sampling four distinct texels, and an identical scene whose four materials
+   carry those texels' inline boundary spectra (both runs fix `--blood-ref
+   0.02`). It also writes a diffuse quad whose single face interpolates UVs
+   across all 8×8 texels (`uv_mapped/`) and the same quad split into per-texel
+   materials (`uv_inline/`). `run_checks.sh` renders both pairs at 64×64, 16
+   spp, depth 4096 on each available backend and compares each with `--diff
+   ... 1e-6`. Both pairs are identical (rel RMSE 0 on CPU, CUDA and Vulkan); a
+   wrong texel lookup, UV flip or per-material boundary mismatch fails the
+   check.
 
 ## Vulkan validation
 

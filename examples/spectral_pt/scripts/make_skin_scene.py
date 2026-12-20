@@ -17,8 +17,9 @@ Scenes:
   --check-exact  the same slab of an index-matched isotropic medium whose
             single-scattering albedo runs from 0.5 (380 nm) to 0.995 (780 nm):
             exact reference 1 - H(1) sqrt(1 - a)
-  --check-map  four slabs sampling an 8x8 varying boundary map, and the same
-            slabs with the sampled texels' inline spectra; images must match
+  --check-map  four slabs sampling an 8x8 boundary map plus a diffuse quad with
+            interpolated UVs over the whole texture, each against an inline
+            per-texel material scene; images must match
 
 usage: make_skin_scene.py --out DIR [--check] [--check-map]
        [--skin-mtl build/skin_mtl] [--skin-maps build/skin_maps]
@@ -30,21 +31,36 @@ import argparse
 import json
 import math
 import pathlib
+import shutil
 import struct
 import subprocess
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 
-# --check-map: four distinct texels of an 8x8 boundary map, one per slab.
-# (texel x, texel y, RGB colour, slab centre x, slab centre z)
+# --check-map: an 8x8 boundary map.  Four slabs sample four distinct texels
+# (mapped/ vs inline/), and a diffuse quad maps the whole texture across
+# interpolated UVs (uv_mapped/ vs uv_inline/, a grid of per-texel materials).
+# The palette pattern breaks under UV flips or transposes.
+CHECK_MAP_PALETTE = (
+    (180, 140, 120),
+    (220, 175, 150),
+    (120, 85, 70),
+    (160, 110, 100),
+    (200, 150, 130),
+    (100, 70, 60),
+    (145, 100, 85),
+    (240, 200, 180),
+)
+# (texel x, texel y, slab centre x, slab centre z)
 CHECK_MAP_REGIONS = (
-    (1, 1, (180, 140, 120), -0.017, -0.017),
-    (6, 1, (220, 175, 150), 0.017, -0.017),
-    (1, 6, (120, 85, 70), -0.017, 0.017),
-    (6, 6, (160, 110, 100), 0.017, 0.017),
+    (1, 1, -0.017, -0.017),
+    (6, 1, 0.017, -0.017),
+    (1, 6, -0.017, 0.017),
+    (6, 6, 0.017, 0.017),
 )
 CHECK_MAP_BLOOD_REF = 0.02
+CHECK_MAP_HALF = 0.032  # uv slab half-width; fov-8 view half-width is 0.03496
 
 
 def fmt(v):
@@ -201,9 +217,10 @@ class Obj:
             else:
                 self.lines.append(f"f {base + a}/{tb + a} {base + b}/{tb + b} {base + c}/{tb + c}")
 
-    def quad(self, mtl, p0, p1, p2, p3):
+    def quad(self, mtl, p0, p1, p2, p3, uvs=None):
         """Counter-clockwise corners seen from the front (normal side)."""
-        self.tri_mesh(mtl, [p0, p1, p2, p3], [(0, 0), (1, 0), (1, 1), (0, 1)],
+        self.tri_mesh(mtl, [p0, p1, p2, p3],
+                      uvs or [(0, 0), (1, 0), (1, 1), (0, 1)],
                       [(0, 1, 2), (0, 2, 3)])
 
     def box(self, mtl, lo, hi, uv=None):
@@ -252,16 +269,17 @@ def run_skin_maps(args, ppm, out_dir, inline=False):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
+def check_map_index(x, y):
+    return (x + 3 * y) % len(CHECK_MAP_PALETTE)
+
+
 def check_map_ppm():
-    """8x8 rainbow of skin-like colours; the four sampled texels carry the
-    region colours so a wrong texel lookup changes the rendered boundary."""
+    """8x8 map of the palette in an asymmetric pattern, so a wrong texel
+    lookup or a flipped/swapped UV axis changes the rendered boundary."""
     pix = bytearray()
     for y in range(8):
         for x in range(8):
-            rgb = next((rgb for tx, ty, rgb, _, _ in CHECK_MAP_REGIONS
-                        if (x, y) == (tx, ty)),
-                       (110 + 13 * x, 80 + 11 * y, 65 + 7 * ((x + y) % 8)))
-            pix += bytes(rgb)
+            pix += bytes(CHECK_MAP_PALETTE[check_map_index(x, y)])
     return b"P6\n8 8\n255\n" + bytes(pix)
 
 
@@ -310,8 +328,9 @@ def main():
 
     if args.check_map:
         mapped_dir, inline_dir = out / "mapped", out / "inline"
-        mapped_dir.mkdir(parents=True, exist_ok=True)
-        inline_dir.mkdir(parents=True, exist_ok=True)
+        uv_mapped_dir, uv_inline_dir = out / "uv_mapped", out / "uv_inline"
+        for d in (mapped_dir, inline_dir, uv_mapped_dir, uv_inline_dir):
+            d.mkdir(parents=True, exist_ok=True)
         map_keys = ("map_sss_boundary_transmittance_spectral ",
                     "map_sss_boundary_reflectance_spectral ")
         inline_keys = ("sss_boundary_transmittance_spectral ",
@@ -326,28 +345,57 @@ def main():
                       not l.startswith(inline_keys) and not l.startswith("# ")]
             mtl_mapped = ["newmtl skin"] + [
                 l for l in lines if not l.startswith(inline_keys)] + [""]
-            mtl_inline = []
-            for i, (_, _, rgb, _, _) in enumerate(CHECK_MAP_REGIONS):
-                cppm = td / f"region_{i}.ppm"
+            boundary = {}
+            for i, rgb in enumerate(CHECK_MAP_PALETTE):
+                cppm = td / f"palette_{i}.ppm"
                 cppm.write_bytes(b"P6\n1 1\n255\n" + bytes(rgb))
                 cout = td / f"out_{i}"
                 cout.mkdir()
                 clines = run_skin_maps(args, cppm, cout, inline=True).splitlines()
-                boundary = [l for l in clines if l.startswith(inline_keys)]
-                mtl_inline += [f"newmtl skin_{i}"] + shared + boundary + [""]
+                boundary[i] = [l for l in clines if l.startswith(inline_keys)]
         cam = "eye 0 0.5 0\ntarget 0 0 0\nup 0 0 -1\nfov 8\n"
         env = "env_constant 380 400 1 1\n"
+        # four slabs with constant UVs sampling four distinct map texels
+        mtl_inline = []
+        for i in sorted({check_map_index(tx, ty) for tx, ty, _, _ in CHECK_MAP_REGIONS}):
+            mtl_inline += [f"newmtl skin_{i}"] + shared + boundary[i] + [""]
         obj_mapped, obj_inline = Obj(), Obj()
-        for i, (tx, ty, _, cx, cz) in enumerate(CHECK_MAP_REGIONS):
+        for tx, ty, cx, cz in CHECK_MAP_REGIONS:
             lo = (cx - 0.015, -0.4, cz - 0.015)
             hi = (cx + 0.015, 0.0, cz + 0.015)
             uv = ((tx + 0.5) / 8.0, 1.0 - (ty + 0.5) / 8.0)
             obj_mapped.box("skin", lo, hi, uv=uv)
-            obj_inline.box(f"skin_{i}", lo, hi, uv=uv)
+            obj_inline.box(f"skin_{check_map_index(tx, ty)}", lo, hi, uv=uv)
         write_scene(mapped_dir, obj_mapped, mtl_mapped, cam, env, header,
                     " (mapped boundary check, mapped)")
         write_scene(inline_dir, obj_inline, mtl_inline, cam, env, header,
                     " (mapped boundary check, inline)")
+        # diffuse quad: one face spans all 8x8 texels through interpolated UVs
+        mtl_uv_inline = []
+        for i in range(len(CHECK_MAP_PALETTE)):
+            bt = next(l for l in boundary[i]
+                      if l.startswith("sss_boundary_transmittance_spectral "))
+            mtl_uv_inline += ["newmtl skin_%d" % i, "Kd 0.5 0.5 0.5",
+                              "Kd_spectral " + bt[len("sss_boundary_transmittance_spectral "):],
+                              ""]
+        h = CHECK_MAP_HALF
+        obj_uv_mapped, obj_uv_inline = Obj(), Obj()
+        obj_uv_mapped.quad("skin", (-h, 0, -h), (-h, 0, h), (h, 0, h), (h, 0, -h),
+                           uvs=[(0, 1), (0, 0), (1, 0), (1, 1)])
+        step = 2.0 * h / 8.0
+        for y in range(8):
+            z0, z1 = -h + y * step, -h + (y + 1) * step
+            for x in range(8):
+                x0, x1 = -h + x * step, -h + (x + 1) * step
+                obj_uv_inline.quad(f"skin_{check_map_index(x, y)}",
+                                   (x0, 0, z0), (x0, 0, z1), (x1, 0, z1), (x1, 0, z0))
+        mtl_uv_mapped = ["newmtl skin", "Kd 0.5 0.5 0.5",
+                         "map_Kd_spectral skin_bt.exr", ""]
+        shutil.copy2(mapped_dir / "skin_bt.exr", uv_mapped_dir / "skin_bt.exr")
+        write_scene(uv_mapped_dir, obj_uv_mapped, mtl_uv_mapped, cam, env, header,
+                    " (mapped boundary check, uv mapped)")
+        write_scene(uv_inline_dir, obj_uv_inline, mtl_uv_inline, cam, env, header,
+                    " (mapped boundary check, uv inline)")
         return
 
     skin = subprocess.run(
