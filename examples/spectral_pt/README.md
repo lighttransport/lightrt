@@ -248,7 +248,7 @@ reflectance set). The model gives:
 make skin && skin/fetch_head.sh
 python3 scripts/make_skin_scene.py --out build/skin   # [--backlit] [--melanin 0.05 ...]
 ./build/spectral_pt build/skin/skin.obj --w 1280 --h 960 --spp 512 --depth 4096 \
-    --backend vk --auto-exposure
+    --backend vk --auto-exposure --clamp 0.25
 ```
 
 The head is the "Infinite" 3D head scan by Lee Perry-Smith (CC BY 3.0, based
@@ -269,7 +269,7 @@ Checks (`--check-sss` on a 40 cm slab under a constant sky, seen straight down):
 | Scene | Reference | Result (96×96, 128 spp) |
 | --- | --- | --- |
 | `--check-exact`: index-matched isotropic medium, albedo 0.5–0.995 across the spectrum | exact, 1 − H(1)√(1 − a) (Chandrasekhar's H-function) | 0.57 % RMS on CPU, CUDA and Vulkan; 1.1 % at 32 spp, so noise |
-| `--check`: the skin medium | the skin model's closed-form albedo, a fit to Monte Carlo with other optics (g = 0.8, scattering epidermis) | 6.6 % RMS at 128 spp (6.9 % at 256 spp): 380–600 nm up to 10 % darker, 620–700 nm 5–7 % brighter (tolerance 10 %) |
+| `--check`: the skin medium | the skin model's closed-form albedo, a fit to Monte Carlo with other optics (g = 0.8, scattering epidermis) | 7.2 % RMS at 128 spp (7.1 % at 256 spp): 380–600 nm up to 10 % darker, 620–700 nm 5–7 % brighter (tolerance 10 %) |
 
 `run_checks.sh` runs the exact check, the skin-medium check (10 % tolerance)
 and the mapped-boundary/UV checks. One problem was found and fixed while
@@ -285,8 +285,14 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
   every 32nd resolve to read the active-pixel count (a 16×16 skin slab at
   2 spp, depth 4096 drops from 1.6 s to 0.36 s).
 - **Vulkan:** 1280×960 at 512 spp takes 170 s.
-- **Fireflies:** some remain, mostly from paths that reach the torch after
-  specular reflection.
+- **Fireflies:** the remaining outliers come from paths that bounce off the room,
+  reflect specularly off grazing skin, then hit the torch (a diffuse-specular
+  light caustic); they are unbiased but rare and bright. Fresnel reflection is
+  chosen with probability `q = max(F, 1/4)` and weighted by `F / q` (with
+  `(1 - F) / (1 - q)` on the transmitted side), which lowers the variance of
+  narrow specular endpoints without bias. `--clamp V` caps indirect radiance
+  that arrives through a specular bounce at `V` per band (default off, biased;
+  `0.25` removes the head-scene outliers at 128 spp).
 
 ## Checks
 
@@ -323,7 +329,7 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    compared with Chandrasekhar's exact 1 − H(1)√(1 − a) (rel RMS < 1 %; 0.57 %
    at 96×96, 128 spp on CPU, CUDA and Vulkan).
 5. `--check-sss` on `--check`: the 40 cm skin slab (Ni 1.4), compared with
-   F(0) + the skin model's closed-form albedo (rel RMS < 10 %; 6.6 % at 96×96,
+   F(0) + the skin model's closed-form albedo (rel RMS < 10 %; 7.2 % at 96×96,
    128 spp on CPU, CUDA and Vulkan).
 6. Mapped skin boundary layer and UV interpolation: `make_skin_scene.py
    --check-map` writes a varying 8×8 boundary map scene with four slabs

@@ -55,6 +55,7 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define ENV_N       SU[22]
 #define P_ENV       uintBitsToFloat(SU[23])
 #define P_LIGHT     uintBitsToFloat(SU[24])
+#define CLAMP       uintBitsToFloat(SU[25])
 #define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
@@ -383,6 +384,8 @@ void shade(uint i) {
             }
             vec4 L;
             for (uint j = 0u; j < NL; j++) L[j] = wgt * T[j] * env_eval(rdir, lam[j]);
+            if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
+                for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
             accum(i, lam, L);
         }
         P[i].alive = 0u;
@@ -411,30 +414,38 @@ void shade(uint i) {
         pr = min(pr, 0.95);
         float eta = matf(mb + 11u);
         float nr[8];
-        if (rnd(i, pass_, d1, 9u) < fresnel(ci, 1.0, eta)) {
-            vec3 w2 = rdir + 2.0 * ci * ns;
-            if (dot(w2, no) <= 0.0) w2 = rdir - 2.0 * dot(no, rdir) * no;
-            set_ray(nr, sp.p + no * pc.eps, w2, 0.0, 1e30);
-            store_ray(i, nr);
-            P[i].pdf_bsdf = 0.0;
-        } else if (pr > 0.0 && rnd(i, pass_, d1, 8u) < pr) {
-            exiting = true;
-            n_ex = no;
-            ns_ex = ns;
-            bt = br / pr;
-        } else {
-            float e = 1.0 / eta, ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - ci * ci)));
-            T *= tb / (1.0 - pr);
-            P[i].medium = mi + 1u;
-            vec3 w2 = e * rdir + (e * ci - ct) * ns;
-            if (dot(w2, no) >= 0.0) {
-                float cg = -dot(no, rdir);
-                ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - cg * cg)));
-                w2 = e * rdir + (e * cg - ct) * no;
+        {
+            float F = fresnel(ci, 1.0, eta);
+            float q = F > 0.0 ? max(F, 0.25) : 0.0;
+            if (rnd(i, pass_, d1, 9u) < q) {
+                T *= q > 0.0 ? F / q : 0.0;
+                vec3 w2 = rdir + 2.0 * ci * ns;
+                if (dot(w2, no) <= 0.0) w2 = rdir - 2.0 * dot(no, rdir) * no;
+                set_ray(nr, sp.p + no * pc.eps, w2, 0.0, 1e30);
+                store_ray(i, nr);
+                P[i].pdf_bsdf = 0.0;
+            } else {
+                T *= q < 1.0 ? (1.0 - F) / (1.0 - q) : 0.0;
+                if (pr > 0.0 && rnd(i, pass_, d1, 8u) < pr) {
+                    exiting = true;
+                    n_ex = no;
+                    ns_ex = ns;
+                    bt = br / pr;
+                } else {
+                    float e = 1.0 / eta, ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - ci * ci)));
+                    T *= tb / (1.0 - pr);
+                    P[i].medium = mi + 1u;
+                    vec3 w2 = e * rdir + (e * ci - ct) * ns;
+                    if (dot(w2, no) >= 0.0) {
+                        float cg = -dot(no, rdir);
+                        ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - cg * cg)));
+                        w2 = e * rdir + (e * cg - ct) * no;
+                    }
+                    set_ray(nr, sp.p - no * medium_eps(mb, lam), safe_normalize(w2),
+                            0.0, flight(mb, lam, rnd(i, pass_, d1, 0u), rnd(i, pass_, d1, 7u)));
+                    store_ray(i, nr);
+                }
             }
-            set_ray(nr, sp.p - no * medium_eps(mb, lam), safe_normalize(w2),
-                    0.0, flight(mb, lam, rnd(i, pass_, d1, 0u), rnd(i, pass_, d1, 7u)));
-            store_ray(i, nr);
         }
         if (!exiting) {
             if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 10u), 0.95)) { kill(i, T); return; }
@@ -454,6 +465,8 @@ void shade(uint i) {
         vec4 L;
         for (uint j = 0u; j < NL; j++)
             L[j] = w * T[j] * tex_eval(mats(mb + 3u), mats(mb + 4u), mats(mb + 5u), sp.uv.x, sp.uv.y, lam[j]);
+        if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
+            for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
         accum(i, lam, L);
     }
 

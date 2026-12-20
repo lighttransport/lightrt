@@ -118,6 +118,7 @@ typedef struct SptKScene {
     float p_sun;     /* NEE probabilities: sun, environment map, area lights */
     float p_env;
     float p_light;
+    float clamp;     /* max indirect specular radiance per band; 0 disables */
     uint32_t w, h;
     uint32_t seed;
     uint32_t spp, max_depth;
@@ -492,6 +493,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
             float L[SPT_NLAMBDA];
             for (int j = 0; j < SPT_NLAMBDA; j++)
                 L[j] = wgt * p->T[j] * spt_env(s, rays[i].dir, p->lam[j]);
+            if (s->clamp > 0.0f && depth > 0u && p->pdf_bsdf == 0.0f)
+                for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
             spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
         }
         p->alive = 0u;
@@ -524,36 +527,51 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
             if (br[j] + tb[j] > 0.0f) pr += br[j] / (br[j] + tb[j]) / (float)SPT_NLAMBDA;
         }
         pr = fminf(pr, 0.95f);
-        if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, 1.0f, m->eta)) {
-            for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * ci * ns[c];
-            if (spt_dot(w2, no) <= 0.0f) {
-                float cg = -spt_dot(no, r->dir);
-                for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * cg * no[c];
+        {
+            /* Fresnel reflection is often a bright, narrow endpoint (torch in a
+             * glance). Pick it with probability at least 1/4 and weight by
+             * F/q (and the transmitted side by (1-F)/(1-q)); unbiased, with
+             * far less variance than picking reflection only at probability F. */
+            float F = spt_fresnel(ci, 1.0f, m->eta);
+            float q = F > 0.0f ? fmaxf(F, 0.25f) : 0.0f;
+            if (spt_rnd(i, pass, d1, 9u, s->seed) < q) {
+                float w = q > 0.0f ? F / q : 0.0f;
+                for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= w;
+                for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * ci * ns[c];
+                if (spt_dot(w2, no) <= 0.0f) {
+                    float cg = -spt_dot(no, r->dir);
+                    for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * cg * no[c];
+                }
+                for (int c = 0; c < 3; c++) o[c] = sp.p[c] + no[c] * s->eps;
+                spt_set_ray(r, o, w2, 1e30f);
+                p->pdf_bsdf = 0.0f; /* specular: emission is taken without MIS */
+            } else {
+                float w = q < 1.0f ? (1.0f - F) / (1.0f - q) : 0.0f;
+                for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= w;
+                if (pr > 0.0f && spt_rnd(i, pass, d1, 8u, s->seed) < pr) {
+                    /* scattered back by the boundary layer: a Lambertian of br / pr */
+                    exiting = 1;
+                    for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
+                    for (int j = 0; j < SPT_NLAMBDA; j++) bt[j] = br[j] / pr;
+                } else {
+                    float e = 1.0f / m->eta;
+                    float ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ci * ci)));
+                    float em = spt_medium_eps(s, m, p->lam);
+                    for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * ci - ct) * ns[c];
+                    if (spt_dot(w2, no) >= 0.0f) { /* refract about the geometric normal */
+                        float cg = -spt_dot(no, r->dir);
+                        ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - cg * cg)));
+                        for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * cg - ct) * no[c];
+                    }
+                    for (int c = 0; c < 3; c++) o[c] = sp.p[c] - no[c] * em;
+                    spt_normalize(w2);
+                    for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= tb[j] / (1.0f - pr);
+                    p->medium = s->mat[tri] + 1u;
+                    spt_set_ray(r, o, w2,
+                                spt_flight(s, m, p->lam, spt_rnd(i, pass, d1, 0u, s->seed),
+                                           spt_rnd(i, pass, d1, 7u, s->seed)));
+                }
             }
-            for (int c = 0; c < 3; c++) o[c] = sp.p[c] + no[c] * s->eps;
-            spt_set_ray(r, o, w2, 1e30f);
-            p->pdf_bsdf = 0.0f; /* specular: emission is taken without MIS */
-        } else if (pr > 0.0f && spt_rnd(i, pass, d1, 8u, s->seed) < pr) {
-            /* scattered back by the boundary layer: a Lambertian of br / pr */
-            exiting = 1;
-            for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
-            for (int j = 0; j < SPT_NLAMBDA; j++) bt[j] = br[j] / pr;
-        } else {
-            float e = 1.0f / m->eta, ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ci * ci)));
-            float em = spt_medium_eps(s, m, p->lam);
-            for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * ci - ct) * ns[c];
-            if (spt_dot(w2, no) >= 0.0f) { /* refract about the geometric normal */
-                float cg = -spt_dot(no, r->dir);
-                ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - cg * cg)));
-                for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * cg - ct) * no[c];
-            }
-            for (int c = 0; c < 3; c++) o[c] = sp.p[c] - no[c] * em;
-            spt_normalize(w2);
-            for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= tb[j] / (1.0f - pr);
-            p->medium = s->mat[tri] + 1u;
-            spt_set_ray(r, o, w2,
-                        spt_flight(s, m, p->lam, spt_rnd(i, pass, d1, 0u, s->seed),
-                                   spt_rnd(i, pass, d1, 7u, s->seed)));
         }
         if (!exiting) {
             if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 10u, s->seed), 0.95f)) {
@@ -575,6 +593,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         for (int j = 0; j < SPT_NLAMBDA; j++)
             L[j] = w * p->T[j] *
                    spt_tex(s->tex, m->ke_off, m->ke_w, m->ke_h, sp.uv[0], sp.uv[1], p->lam[j]);
+        if (s->clamp > 0.0f && depth > 0u && p->pdf_bsdf == 0.0f)
+            for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
         spt_accum(s->cmf, pxyz, pbands, p->lam, L);
     }
 

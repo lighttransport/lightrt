@@ -3,7 +3,7 @@
  *
  *   spectral_pt scene.obj [--cam scene.cam] [--backend cpu|cuda|vk]
  *               [--spp N] [--w W] [--h H] [--depth D] [--seed S]
- *               [--exposure E] [--out prefix] [--check-uniform]
+ *               [--exposure E] [--clamp V] [--out prefix] [--check-uniform]
  *   spectral_pt --diff a.exr b.exr [tol]
  *
  * Integrator: hero-wavelength sampling (SPT_NLAMBDA wavelengths per path,
@@ -32,6 +32,7 @@ typedef struct {
     int w, h, spp, depth;
     uint32_t seed;
     float exposure;
+    float clamp;
     SptCamera cam;
 } Opts;
 
@@ -348,7 +349,7 @@ int main(int argc, char **argv) {
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0;
     const char *envfile = NULL;
-    Opts o = {640, 400, 16, 8, 1u, 1.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
+    Opts o = {640, 400, 16, 8, 1u, 1.0f, 0.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         int more = i + 1 < argc;
@@ -360,6 +361,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--depth") && more) o.depth = atoi(argv[++i]);
         else if (!strcmp(a, "--seed") && more) o.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(a, "--exposure") && more) o.exposure = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--clamp") && more) o.clamp = (float)atof(argv[++i]);
         else if (!strcmp(a, "--out") && more) outp = argv[++i];
         else if (!strcmp(a, "--check-uniform")) check = 1;
         else if (!strcmp(a, "--check-sunsky")) check = 2;
@@ -374,8 +376,8 @@ int main(int argc, char **argv) {
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--out prefix] [--check-uniform|--check-sunsky|--check-sss] [--env file.env]\n"
-                "       [--auto-exposure]\n"
+                "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss]\n"
+                "       [--env file.env] [--auto-exposure]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n");
         return 2;
     }
@@ -429,6 +431,7 @@ int main(int argc, char **argv) {
         spt_scene_free(&scene);
         return 1;
     }
+    kh.k.clamp = o.clamp > 0.0f ? o.clamp : 0.0f;
     printf("scene: %zu triangles, %zu materials, %zu emissive triangles; backend %s (%s)\n",
            scene.ntris, scene.nmats, scene.nlights, backend, rr->name);
 

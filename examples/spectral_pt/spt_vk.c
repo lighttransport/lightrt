@@ -31,9 +31,10 @@ typedef struct {
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 25-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * 26-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
  * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
- * normals' SF offset, the env CDF's SF offset, env_n, p_env and p_light. */
+ * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light and
+ * clamp. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
@@ -48,12 +49,12 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
     for (int i = 0; i < 9; i++) *nf += fsz[i];
-    *nu = 25;
+    *nu = 26;
     for (int i = 0; i < 3; i++) *nu += usz[i];
     *pf = (float *)malloc(*nf * sizeof(float));
     *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
     if (!*pf || !*pu) return 0;
-    size_t of = 0, ou = 25;
+    size_t of = 0, ou = 26;
     for (int i = 0; i < 9; i++) {
         int head = i == 7 ? 20 : (i == 8 ? 21 : i);
         (*pu)[head] = (uint32_t)of;
@@ -71,6 +72,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     hd[22] = k->env_n;
     memcpy(&hd[23], &k->p_env, sizeof(float));
     memcpy(&hd[24], &k->p_light, sizeof(float));
+    memcpy(&hd[25], &k->clamp, sizeof(float));
     for (int i = 0; i < 3; i++) {
         (*pu)[7 + i] = (uint32_t)ou;
         if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;
