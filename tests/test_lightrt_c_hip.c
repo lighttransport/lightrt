@@ -293,9 +293,21 @@ static void test_device_pipeline(lrt_hip_engine *e, const float *verts,
         lrt_hip_dbuffer_alloc(e, ntris * 9 * sizeof(float), NULL);
     lrt_hip_dbuffer *drays = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_ray), NULL);
     lrt_hip_dbuffer *dhits = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_hit), NULL);
-    CHECK(dverts && drays && dhits, "dbuffer alloc failed");
-    if (!dverts || !drays || !dhits) return;
+    lrt_hip_dbuffer *dhits2 = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer *docc = lrt_hip_dbuffer_alloc(e, n, NULL);
+    lrt_hip_dbuffer *docc2 = lrt_hip_dbuffer_alloc(e, n, NULL);
+    CHECK(dverts && drays && dhits && dhits2 && docc && docc2,
+          "dbuffer alloc failed");
+    if (!dverts || !drays || !dhits || !dhits2 || !docc || !docc2) return;
+    unsigned char *fill =
+        (unsigned char *)malloc(n * sizeof(lrt_hit));
+    CHECK(fill != NULL, "malloc failed");
+    if (!fill) return;
+    memset(fill, 0xAA, n * sizeof(lrt_hit));
     lrt_hip_dbuffer_upload(e, dverts, verts, ntris * 9 * sizeof(float), NULL);
+    lrt_hip_dbuffer_upload(e, dhits2, fill, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer_upload(e, docc, fill, n, NULL);
+    lrt_hip_dbuffer_upload(e, docc2, fill, n, NULL);
 
     /* GPU build from the device vertex buffer (no H2D/D2H). */
     lrt_hip_scene *gs =
@@ -314,11 +326,40 @@ static void test_device_pipeline(lrt_hip_engine *e, const float *verts,
     int tr = lrt_hip_scene_trace_device(e, gs, drays, n, dhits, NULL);
     CHECK(tr == 0, "trace_device failed: %s", lrt_hip_engine_last_error(e));
 
+    /* Queue async trace and async occlusion, then issue a synchronous
+     * occlusion (which synchronises the stream) before any downloads. */
+    lrt_result aer = LRT_RESULT_OK;
+    int atr = lrt_hip_scene_trace_device_async(e, gs, drays, n, dhits2, &aer);
+    CHECK(atr == 0 && aer == LRT_RESULT_OK,
+          "trace_device_async failed: %s", lrt_hip_engine_last_error(e));
+    int aoc = lrt_hip_scene_occluded_device_async(e, gs, drays, n, docc2, &aer);
+    CHECK(aoc == 0 && aer == LRT_RESULT_OK,
+          "occluded_device_async failed: %s", lrt_hip_engine_last_error(e));
+    int soc = lrt_hip_scene_occluded_device(e, gs, drays, n, docc, &aer);
+    CHECK(soc == 0 && aer == LRT_RESULT_OK,
+          "occluded_device failed: %s", lrt_hip_engine_last_error(e));
+
+    lrt_result syncerr = LRT_RESULT_OK;
+    CHECK(lrt_hip_scene_trace_device_async(e, gs, drays, 0, dhits2, &syncerr) == -1 &&
+              syncerr == LRT_RESULT_INVALID_ARGUMENT,
+          "async trace accepted zero rays");
+    CHECK(lrt_hip_scene_occluded_device_async(e, gs, drays, 0, docc2, &syncerr) == -1 &&
+              syncerr == LRT_RESULT_INVALID_ARGUMENT,
+          "async occluded accepted zero rays");
+
     /* Single download to verify against a CPU re-trace of the same rays. */
     lrt_ray *hrays = (lrt_ray *)malloc(n * sizeof(lrt_ray));
     lrt_hit *hhits = (lrt_hit *)malloc(n * sizeof(lrt_hit));
+    lrt_hit *hhits2 = (lrt_hit *)malloc(n * sizeof(lrt_hit));
+    unsigned char *hocc = (unsigned char *)malloc(n);
+    unsigned char *hocc2 = (unsigned char *)malloc(n);
+    CHECK(hrays && hhits && hhits2 && hocc && hocc2, "malloc failed");
+    if (!hrays || !hhits || !hhits2 || !hocc || !hocc2) return;
     lrt_hip_dbuffer_download(e, drays, hrays, n * sizeof(lrt_ray), NULL);
     lrt_hip_dbuffer_download(e, dhits, hhits, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer_download(e, dhits2, hhits2, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer_download(e, docc, hocc, n, NULL);
+    lrt_hip_dbuffer_download(e, docc2, hocc2, n, NULL);
 
     lrt_tri_build_options opts;
     memset(&opts, 0, sizeof(opts));
@@ -327,6 +368,7 @@ static void test_device_pipeline(lrt_hip_engine *e, const float *verts,
     opts.num_threads = 1;
     lrt_tri_scene *cpu = lrt_tri_scene_build(verts, ntris, &opts, NULL);
     size_t agree = 0, hits = 0;
+    size_t async_hits_bad = 0, async_occ_bad = 0, occ_cpu_agree = 0;
     for (uint32_t i = 0; i < n; i++) {
         lrt_hit c;
         int ch = lrt_tri_intersect1(cpu, &hrays[i], &c);
@@ -338,21 +380,159 @@ static void test_device_pipeline(lrt_hip_engine *e, const float *verts,
             double rel = fabs((double)hhits[i].t - c.t) / (1.0 + fabs(c.t));
             if (rel < 1e-4) agree++;
         }
+        if (hhits2[i].prim_id != hhits[i].prim_id ||
+            (g && fabs((double)hhits2[i].t - (double)hhits[i].t) > 1e-6))
+            async_hits_bad++;
+        if ((hocc2[i] != 0) != (hocc[i] != 0))
+            async_occ_bad++;
+        int co = lrt_tri_occluded1(cpu, &hrays[i]);
+        if ((hocc[i] != 0) == (co != 0))
+            occ_cpu_agree++;
     }
     double frac = (double)agree / (double)n;
+    double occ_frac = (double)occ_cpu_agree / (double)n;
     printf("== GPU-resident pipeline (raygen+build+trace on device) ==\n");
     printf("  %ux%u rays hit_frac=%.3f  device-vs-CPU agree %.4f%%\n", W, H,
            (double)hits / n, frac * 100.0);
+    printf("  async trace mismatches %zu, async occluded mismatches %zu, "
+           "occlusion vs CPU %.4f%%\n",
+           async_hits_bad, async_occ_bad, occ_frac * 100.0);
     CHECK(frac >= 0.999, "device pipeline agreement %.4f%% < 99.9%%",
           frac * 100.0);
+    CHECK(async_hits_bad == 0, "async trace mismatches: %zu", async_hits_bad);
+    CHECK(async_occ_bad == 0, "async occluded mismatches: %zu", async_occ_bad);
+    CHECK(occ_frac >= 0.999, "device occlusion agreement %.4f%% < 99.9%%",
+          occ_frac * 100.0);
 
     free(hrays);
     free(hhits);
+    free(hhits2);
+    free(hocc);
+    free(hocc2);
+    free(fill);
     lrt_tri_scene_free(cpu);
     lrt_hip_scene_free(e, gs);
     lrt_hip_dbuffer_free(e, dverts);
     lrt_hip_dbuffer_free(e, drays);
     lrt_hip_dbuffer_free(e, dhits);
+    lrt_hip_dbuffer_free(e, dhits2);
+    lrt_hip_dbuffer_free(e, docc);
+    lrt_hip_dbuffer_free(e, docc2);
+}
+
+/* Async device trace/occluded must write the same results as the synchronous
+ * wrappers and match the CPU oracle, without requiring the GPU-build path. */
+static void test_device_async(lrt_hip_engine *e, const float *verts,
+                              size_t ntris) {
+    uint32_t n = 16384;
+    lrt_result er = LRT_RESULT_OK;
+    lrt_tri_build_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.quality = LRT_TRI_BUILD_DEFAULT;
+    opts.layout = LRT_TRI_LAYOUT_BVH8;
+    opts.num_threads = 1;
+    lrt_tri_scene *cpu = lrt_tri_scene_build(verts, ntris, &opts, NULL);
+    lrt_hip_scene *gs = cpu ? lrt_hip_scene_upload(e, cpu, &er) : NULL;
+    CHECK(cpu && gs, "scene upload failed: %s", lrt_hip_engine_last_error(e));
+    if (!cpu || !gs) return;
+
+    lrt_hip_dbuffer *drays = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_ray), NULL);
+    lrt_hip_dbuffer *dhits = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer *dhits2 = lrt_hip_dbuffer_alloc(e, n * sizeof(lrt_hit), NULL);
+    lrt_hip_dbuffer *docc = lrt_hip_dbuffer_alloc(e, n, NULL);
+    lrt_hip_dbuffer *docc2 = lrt_hip_dbuffer_alloc(e, n, NULL);
+    CHECK(drays && dhits && dhits2 && docc && docc2, "dbuffer alloc failed");
+    if (!drays || !dhits || !dhits2 || !docc || !docc2) return;
+
+    size_t hit_bytes = (size_t)n * sizeof(lrt_hit);
+    unsigned char *fill = (unsigned char *)malloc(hit_bytes);
+    lrt_ray *rays = (lrt_ray *)malloc(n * sizeof(lrt_ray));
+    lrt_hit *hhits = (lrt_hit *)malloc(hit_bytes);
+    lrt_hit *hhits2 = (lrt_hit *)malloc(hit_bytes);
+    unsigned char *hocc = (unsigned char *)malloc(n);
+    unsigned char *hocc2 = (unsigned char *)malloc(n);
+    CHECK(fill && rays && hhits && hhits2 && hocc && hocc2, "malloc failed");
+    if (!fill || !rays || !hhits || !hhits2 || !hocc || !hocc2) return;
+    memset(fill, 0xAA, hit_bytes);
+    for (uint32_t i = 0; i < n; i++) make_random_ray(&rays[i]);
+    lrt_hip_dbuffer_upload(e, drays, rays, n * sizeof(lrt_ray), NULL);
+    lrt_hip_dbuffer_upload(e, dhits, fill, hit_bytes, NULL);
+    lrt_hip_dbuffer_upload(e, dhits2, fill, hit_bytes, NULL);
+    lrt_hip_dbuffer_upload(e, docc, fill, n, NULL);
+    lrt_hip_dbuffer_upload(e, docc2, fill, n, NULL);
+
+    int atr = lrt_hip_scene_trace_device_async(e, gs, drays, n, dhits2, &er);
+    CHECK(atr == 0 && er == LRT_RESULT_OK,
+          "trace_device_async failed: %s", lrt_hip_engine_last_error(e));
+    int aoc = lrt_hip_scene_occluded_device_async(e, gs, drays, n, docc2, &er);
+    CHECK(aoc == 0 && er == LRT_RESULT_OK,
+          "occluded_device_async failed: %s", lrt_hip_engine_last_error(e));
+    int tr = lrt_hip_scene_trace_device(e, gs, drays, n, dhits, &er);
+    CHECK(tr == 0 && er == LRT_RESULT_OK,
+          "trace_device failed: %s", lrt_hip_engine_last_error(e));
+    int oc = lrt_hip_scene_occluded_device(e, gs, drays, n, docc, &er);
+    CHECK(oc == 0 && er == LRT_RESULT_OK,
+          "occluded_device failed: %s", lrt_hip_engine_last_error(e));
+
+    lrt_result bad = LRT_RESULT_OK;
+    CHECK(lrt_hip_scene_trace_device_async(e, gs, drays, 0, dhits2, &bad) == -1 &&
+              bad == LRT_RESULT_INVALID_ARGUMENT,
+          "async trace accepted zero rays");
+    CHECK(lrt_hip_scene_occluded_device_async(e, gs, drays, 0, docc2, &bad) == -1 &&
+              bad == LRT_RESULT_INVALID_ARGUMENT,
+          "async occluded accepted zero rays");
+
+    lrt_hip_dbuffer_download(e, dhits, hhits, hit_bytes, NULL);
+    lrt_hip_dbuffer_download(e, dhits2, hhits2, hit_bytes, NULL);
+    lrt_hip_dbuffer_download(e, docc, hocc, n, NULL);
+    lrt_hip_dbuffer_download(e, docc2, hocc2, n, NULL);
+
+    size_t hits = 0, hit_agree = 0, occ_agree = 0, async_hits_bad = 0,
+           async_occ_bad = 0, async_trace_matches = 0, async_occ_matches = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        lrt_hit c;
+        int ch = lrt_tri_intersect1(cpu, &rays[i], &c);
+        int g = hhits[i].prim_id != LRT_TRI_NO_HIT;
+        if (g) hits++;
+        if (ch == g && (!ch || c.prim_id == hhits[i].prim_id))
+            hit_agree++;
+        else if (ch && g &&
+                 fabs((double)hhits[i].t - c.t) / (1.0 + fabs(c.t)) < 1e-4)
+            hit_agree++;
+        int co = lrt_tri_occluded1(cpu, &rays[i]);
+        if ((hocc[i] != 0) == (co != 0)) occ_agree++;
+        if (hhits2[i].prim_id == hhits[i].prim_id &&
+            (!g || fabs((double)hhits2[i].t - (double)hhits[i].t) <= 1e-6))
+            async_trace_matches++;
+        else
+            async_hits_bad++;
+        if ((hocc2[i] != 0) == (hocc[i] != 0))
+            async_occ_matches++;
+        else
+            async_occ_bad++;
+    }
+    double hit_frac = (double)hit_agree / (double)n;
+    double occ_frac = (double)occ_agree / (double)n;
+    printf("== Device async trace/occluded ==\n");
+    printf("  %u rays hit_frac=%.3f  sync-vs-CPU hit %.4f%% occ %.4f%%  "
+           "async-vs-sync hit %zu/%u occ %zu/%u\n",
+           n, (double)hits / n, hit_frac * 100.0, occ_frac * 100.0,
+           async_trace_matches, n, async_occ_matches, n);
+    CHECK(hit_frac >= 0.999, "async test hit agreement %.4f%% < 99.9%%",
+          hit_frac * 100.0);
+    CHECK(occ_frac >= 0.999, "async test occ agreement %.4f%% < 99.9%%",
+          occ_frac * 100.0);
+    CHECK(async_hits_bad == 0, "async trace mismatches: %zu", async_hits_bad);
+    CHECK(async_occ_bad == 0, "async occluded mismatches: %zu", async_occ_bad);
+
+    free(fill); free(rays); free(hhits); free(hhits2); free(hocc); free(hocc2);
+    lrt_hip_dbuffer_free(e, drays);
+    lrt_hip_dbuffer_free(e, dhits);
+    lrt_hip_dbuffer_free(e, dhits2);
+    lrt_hip_dbuffer_free(e, docc);
+    lrt_hip_dbuffer_free(e, docc2);
+    lrt_hip_scene_free(e, gs);
+    lrt_tri_scene_free(cpu);
 }
 
 /* Phase 2: WMMA leaf intersection. Verify scalar GPU leaf kernel matches a CPU
@@ -1353,6 +1533,7 @@ int main(void) {
     test_refit(e, "refit/BVH8 3 tris", soup, 3, LRT_TRI_LAYOUT_BVH8, 2000);
 
     test_device_pipeline(e, soup, ntris);
+    test_device_async(e, soup, ntris);
 
     test_gpu_analytics(e);
 
