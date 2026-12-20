@@ -58,6 +58,7 @@ void texcache_free(TextureCache *tc) {
  * and <dir>/Images/<rel> at each ancestor level. */
 static unsigned char *load_searchpath(const char *base_dir, const char *rel,
                                       int *w, int *h, int *comp) {
+    if (rel[0] == '/') return stbi_load(rel, w, h, comp, 0);
     char dir[1024];
     snprintf(dir, sizeof(dir), "%s", (base_dir && base_dir[0]) ? base_dir : ".");
     for (int up = 0; up < 12; up++) {
@@ -199,6 +200,10 @@ int texcache_sample_file_grad_filter(TextureCache *tc, const char *path,
 void texcache_preload(TextureCache *tc, const MtlxDoc *doc) {
     for (int i = 0; i < doc->nnode; i++) {
         const MtlxNode *n = &doc->nodes[i];
+        /* spectrum8 image nodes are spectral OpenEXR/spdtex textures, loaded by the
+         * spectral path tracer through spectex_load; the 8-bit RGBA cache cannot
+         * represent them and must not probe them during preload. */
+        if (n->type == MV_SPECTRUM) continue;
         /* match every image variant the evaluator treats as OP_IMAGE, else its
          * file never enters the cache and the frozen render-time lookup misses. */
         const char *c = n->category;

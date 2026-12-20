@@ -8,8 +8,11 @@
  * collapses the set to its hero wavelength (lane 0 x 3, the others 0), which keeps the
  * estimator unbiased. Each sample is converted to XYZ and then linear sRGB.
  *
- * Limits of this first version: no fluorescence term, subsurface random walk uses the
- * lane-0 albedo, interior medium absorption per lane, scattering treated as grey.
+ * Wavelength-changing fluorescence has a direct 5 nm quadrature estimator for environment and
+ * sun light and an indirect cosine-wavelength BSDF branch that suppresses immediate environment
+ * hits (already covered by the direct estimator). Skin diffusion relocates the subsurface share
+ * to the exit point for both direct NEE and BSDF-sampled elastic paths. The subsurface random walk
+ * uses the lane-0 albedo, interior medium absorption is per lane, and scattering is treated as grey.
  */
 #include "pathtrace.h"
 #include "pathtrace_internal.h"
@@ -305,7 +308,8 @@ typedef struct {
  * energy Phi = sum over l_in of yield a(l_in) diffuse*cos(l_in) L(l_in) (5 nm steps), then lane i
  * emits E(nm_i) Phi. `L` returns the incident radiance of the light at three wavelengths. */
 typedef void (*LightSpecFn)(const void *ctx, const float nm[3], float out[3]);
-static float fluor_phi(const LbsParams *p, v3 Ns, v3 wo, v3 wi, LightSpecFn light, const void *lctx) {
+static float fluor_phi(const SpecSurface *sf, v3 Ns, v3 wo, v3 wi, LightSpecFn light, const void *lctx) {
+    const LbsParams *p = &sf->lp;
     v3 N = v3_normalize(Ns), t, b;
     onb(N, &t, &b);
     LbV lo = lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), lw = lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N));
@@ -319,11 +323,12 @@ static float fluor_phi(const LbsParams *p, v3 Ns, v3 wo, v3 wi, LightSpecFn ligh
             float n3[3] = {nm[k], nm[k], nm[k]};
             LbParams q;
             LbState st;
-            lbs_lane_params(p, n3, &q);
+            spec_lane_params(sf, n3, &q);
             if (!lb_prepare(&q, lo, &st)) continue;
             LbV l = lw;
             if (st.inside) l.z = -l.z;
-            phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm[k]) * lbs_lobe_cos(p, 1, &st, l, nm[k], 0)) * L[k];
+            phi += 5.0 * (double)(p->fluor_yield * lbs_absorb(p, nm[k]) *
+                                  lbs_lobe_cos(p, !sf->use_var[SPEC_SUBSURFACE], &st, l, nm[k], 0)) * L[k];
         }
     }
     return (float)phi;
@@ -334,15 +339,88 @@ static void rgb_light(const void *c, const float nm[3], float out[3]) {
     lift(r->tab, r->rgb, nm, out);
 }
 
+/* Probability of the wavelength-changing fluorescence branch at a vertex.  The branch is
+ * only needed for indirect excitation; direct environment and sun light are handled by the
+ * deterministic 5 nm quadrature in fluor_phi.  Depending on the average excitation keeps the
+ * branch small for weakly absorbing dyes and at most 1/2 when elastic and fluorescent paths
+ * are comparable. */
+static float fluor_branch_prob(const LbsParams *p) {
+    if (!(p->fluor_yield > 0.0f)) return 0.0f;
+    double sum = 0.0;
+    for (int j = 0; j < 80; ++j)
+        sum += sp_s8_eval(p->fluor_excitation, SP_LAMBDA_MIN + 5.0f * (float)j + 2.5f, 0.0f, 1.0f);
+    float a = (float)(sum / 80.0);
+    if (!(a > 0.0f)) return 0.0f;
+    float y = p->fluor_yield;
+    float q = y * a / (y * a + (1.0f - a) + 1e-6f);
+    return clampf(q, 0.02f, 0.5f);
+}
+
+/* a(l) * diffuse/subsurface lobe * cos at incident wavelength l (fluor_phi minus yield). */
+static float fluor_exc_cos(const SpecSurface *sf, v3 Ns, v3 wo, v3 wi, float nm) {
+    const LbsParams *p = &sf->lp;
+    v3 N = v3_normalize(Ns), t, b;
+    onb(N, &t, &b);
+    LbV lo = lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N));
+    LbV lw = lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N));
+    float n3[3] = {nm, nm, nm};
+    LbParams q;
+    LbState st;
+    spec_lane_params(sf, n3, &q);
+    if (!lb_prepare(&q, lo, &st)) return 0.0f;
+    if (st.inside) lw.z = -lw.z;
+    return lbs_absorb(p, nm) * lbs_lobe_cos(p, !sf->use_var[SPEC_SUBSURFACE], &st, lw, nm, 0);
+}
+
+/* Sample the indirect fluorescence kernel K = yield * E(l_out) * a(l_in) * lobe_cos(l_in, wi).
+ * wi is cosine distributed on the view side; l_in is drawn from 5 nm cells weighted by
+ * a(l) * lobe_cos(l).  Returns the shared scalar part of the path weight per outgoing lane
+ * (before E(l_out)); the caller multiplies by emission density at each lane. */
+static int fluor_sample(const SpecSurface *sf, v3 Ns, v3 wo, pcg32 *rng, v3 *wi_out,
+                        float *nm_in_out, float *weight_out) {
+    const LbsParams *p = &sf->lp;
+    v3 N = v3_normalize(Ns);
+    if (v3_dot(wo, N) < 0.0f) N = v3_neg(N);
+    v3 t, b;
+    onb(N, &t, &b);
+    v3 wi = v3_normalize(to_world(sample_cosine_hemisphere(pcg32_f(rng), pcg32_f(rng)), t, b, N));
+    float pdf_wi = fmaxf(0.0f, v3_dot(wi, N)) / MTLX_PI;
+    if (!(pdf_wi > 0.0f)) return 0;
+    double w[80], total = 0.0;
+    for (int j = 0; j < 80; ++j) {
+        float nm = SP_LAMBDA_MIN + 5.0f * (float)j + 2.5f;
+        w[j] = 5.0 * (double)fluor_exc_cos(sf, Ns, wo, wi, nm);
+        total += w[j];
+    }
+    if (!(total > 0.0)) return 0;
+    double r = (double)pcg32_f(rng) * total, acc = 0.0;
+    int j = 79;
+    for (int k = 0; k < 80; ++k) {
+        acc += w[k];
+        if (r < acc) { j = k; break; }
+    }
+    if (!(w[j] > 0.0)) return 0;
+    float l_in = SP_LAMBDA_MIN + 5.0f * (float)j + 5.0f * pcg32_f(rng);
+    double pdf_l = w[j] / (5.0 * total); /* per nm */
+    float exc = fluor_exc_cos(sf, Ns, wo, wi, l_in);
+    if (!(exc > 0.0f) || !(pdf_l > 0.0)) return 0;
+    *wi_out = wi;
+    *nm_in_out = l_in;
+    *weight_out = p->fluor_yield * exc / (float)(pdf_wi * pdf_l);
+    return 1;
+}
+
 /* ---- skin diffusion (--sss-walk) ----
  * The light the skin returns leaves at a distance from where it entered: the mean exit radius at each
- * wavelength comes from the model (lbs_skin_radius_mm). With --sss-walk, the subsurface share of the direct
- * light at a skin hit P is gathered at an entry point P' near P: r from the radial profile
- * p_s(r) = exp(-r/s)/s (mean s = the model radius), one lane's s chosen uniformly and the lanes
- * weighted by the balance heuristic p_i(r) / mean_j p_j(r) (one-sample MIS over the lanes; each p_i
- * integrates to 1, so on a flat surface no energy is gained or lost), angle uniform, P' found by a probe
- * along -N on the same material. The rest of the BSDF (specular, coat, base diffuse, fluorescence) stays
- * at P, and so do the continuation and the BSDF-sampled share of environment light. */
+ * wavelength comes from the model (lbs_skin_radius_mm). With --sss-walk, the subsurface share of a
+ * skin hit P is gathered at an entry point P' near P: r from the radial profile p_s(r) = exp(-r/s)/s
+ * (mean s = the model radius), one lane's s chosen uniformly and the lanes weighted by the balance
+ * heuristic p_i(r) / mean_j p_j(r) (one-sample MIS over the lanes; each p_i integrates to 1, so on a
+ * flat surface no energy is gained or lost), angle uniform, P' found by a probe along -N on the same
+ * material. Both direct NEE (environment and sun) and the elastic BSDF-sampled share relocate the
+ * subsurface part to P' (the latter by a one-sample split between rest and skin, with the radial
+ * weight and only when the ray leaves the exit point on its exterior side). The rest of the BSDF
+ * (specular, coat, base diffuse, fluorescence) and the fluorescence branch stay at P. */
 typedef struct { v3 P, Ng, Ns; float w[3]; } SkinEntry;
 
 static int skin_entry(const Job *j, const HitInfo *hi, const SpecNode *sn, const SpecSurface *sf,
@@ -358,6 +436,7 @@ static int skin_entry(const Job *j, const HitInfo *hi, const SpecNode *sn, const
     for (int i = 0; i < lanes; ++i) { pr[i] = expf(-r / s[i]) / s[i]; mean += pr[i] / (float)lanes; }
     if (!(mean > 0.0f)) return 0;
     v3 N = v3_normalize(hi->Ng), t, b;
+    if (v3_dot(N, hi->Ns) < 0.0f) N = v3_neg(N); /* geometric normal on the shading-normal side */
     onb(N, &t, &b);
     v3 Pd = v3_add(hi->P, v3_add(v3_scale(t, r * cosf(phi)), v3_scale(b, r * sinf(phi))));
     lrt_ray pr_ray;
@@ -404,6 +483,9 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
     const Scene *s = j->s;
     const SpecShared *sh = j->sh;
     float radiance[3] = {0, 0, 0}, thr[3] = {1, 1, 1};
+    float path_nm[3] = {nm[0], nm[1], nm[2]}; /* current transport wavelengths */
+    int path_common = 0;                      /* 1 after a fluorescence wavelength change */
+    int suppress_env = 0;                     /* fluorescence BSDF direct-env is in NEE */
     int specular_bounce = 1, collapsed = 0, in_medium = 0;
     float prev_pdf = 0.0f, med_sigma[3] = {0, 0, 0};
 
@@ -415,14 +497,15 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         lrt_hit hit;
         v3 dir = v3_make(ray.dir[0], ray.dir[1], ray.dir[2]);
         if (!lrt_tri_intersect1(s->bvh, &ray, &hit)) {
-            if (!(depth == 0 && cfg->hide_env_bg)) {
+            if (!suppress_env && !(depth == 0 && cfg->hide_env_bg)) {
                 float L[3], w = 1.0f;
-                lift(sh->env_tab, env_eval(j->env, dir), nm, L);
+                lift(sh->env_tab, env_eval(j->env, dir), path_nm, L);
                 if (!specular_bounce) w = pt_mis_power(prev_pdf, env_pdf(j->env, dir));
                 for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * L[i] * w;
             }
             break;
         }
+        suppress_env = 0;
         if (in_medium)
             for (int i = 0; i < 3; ++i) thr[i] *= expf(-med_sigma[i] * hit.t);
 
@@ -447,12 +530,12 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 if (pdf_l > 0.0f && luminance(Lrgb) > 0.0f) {
                     double i3[3] = {wi_l.x, wi_l.y, wi_l.z};
                     float f[3];
-                    float pdf_b = (float)lh_eval(hp, &G, i3, nm, 3, f);
+                    float pdf_b = (float)lh_eval(hp, &G, i3, path_nm, 3, f);
                     if (pdf_b > 0.0f && f[0] + f[1] + f[2] > 0.0f) {
                         lrt_ray sr = HAIR_RAY(wi_l, 1e30f);
                         if (!lrt_tri_occluded1(s->bvh, &sr)) {
                             float L[3], w = pt_mis_power(pdf_l, pdf_b);
-                            lift(sh->env_tab, Lrgb, nm, L);
+                            lift(sh->env_tab, Lrgb, path_nm, L);
                             for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * w / pdf_l;
                         }
                     }
@@ -462,12 +545,12 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 v3 wi_s = cfg->sun.dir;
                 double i3[3] = {wi_s.x, wi_s.y, wi_s.z};
                 float f[3];
-                lh_eval(hp, &G, i3, nm, 3, f);
+                lh_eval(hp, &G, i3, path_nm, 3, f);
                 if (f[0] + f[1] + f[2] > 0.0f) {
                     lrt_ray sr = HAIR_RAY(wi_s, 1e30f);
                     if (!lrt_tri_occluded1(s->bvh, &sr)) {
                         float L[3];
-                        lift(sh->env_tab, cfg->sun.radiance, nm, L);
+                        lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
                         for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i];
                     }
                 }
@@ -475,7 +558,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             double wi3[3];
             if (!lh_sample(hp, &G, pcg32_f(rng), pcg32_f(rng), pcg32_f(rng), pcg32_f(rng), wi3)) break;
             float f[3];
-            float pdf = (float)lh_eval(hp, &G, wi3, nm, 3, f);
+            float pdf = (float)lh_eval(hp, &G, wi3, path_nm, 3, f);
             if (!(pdf > 0.0f)) break;
             for (int i = 0; i < 3; ++i) thr[i] *= f[i] / pdf;
             specular_bounce = 0;
@@ -527,27 +610,32 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         }
         const SpecSurface *sf = sp_ptr;
 
-        if (!collapsed && lbs_dispersive(&sf->lp)) { /* hero lane only, x3 */
+        if (!collapsed && !path_common && lbs_dispersive(&sf->lp)) { /* hero lane only, x3 */
             collapsed = 1;
             thr[0] *= 3.0f; thr[1] = thr[2] = 0.0f;
             radiance[1] = radiance[2] = 0.0f;
         }
 
         if (sn && sn->emis_lum > 0.0f) {
-            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * sn->emis_lum * tab_at(sn->emis_tab, nm[i]);
+            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * sn->emis_lum * tab_at(sn->emis_tab, path_nm[i]);
         } else if (params.emission > 0.0f) {
             float E[3];
-            lift(sh->d65_tab, v3_scale(params.emission_color, params.emission), nm, E);
+            lift(sh->d65_tab, v3_scale(params.emission_color, params.emission), path_nm, E);
             for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * E[i];
         }
         v3 Nsh = params.normal;
 
-        /* skin diffusion: entry point of the subsurface share of the direct light */
+        /* skin diffusion: exit point of the subsurface share (direct NEE and elastic BSDF sampling) */
         SkinEntry se = {0};
         SpecSurface noss;
         int skin_d = cfg->sss_walk && sn &&
-                     skin_entry(j, &hi, sn, sf, nm, collapsed || lbs_dispersive(&sf->lp) ? 1 : 3, rng, &se);
+                     skin_entry(j, &hi, sn, sf, path_nm, collapsed ? 1 : 3, rng, &se);
         if (skin_d) skin_split(sf, &noss);
+
+        /* Indirect fluorescence branch: the elastic BSDF path is then taken with probability
+         * p_el, and the MIS weights against light sampling use p_el * pdf_bsdf.  Direct
+         * fluorescence is still estimated deterministically by light sampling below. */
+        float p_f = fluor_branch_prob(&sf->lp), p_el = 1.0f - p_f;
 
         /* ---- NEE against the environment ---- */
         {
@@ -555,23 +643,26 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             v3 Lrgb = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_l, &pdf_l);
             if (pdf_l > 0.0f && luminance(Lrgb) > 0.0f) {
                 float f[3];
-                float pdf_b = spec_eval(sf, Nsh, wo, wi_l, nm, f);
+                float pdf_b = spec_eval(sf, Nsh, wo, wi_l, path_nm, f);
                 float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_l));
                 if (pdf_b > 0.0f && (f[0] + f[1] + f[2]) > 0.0f) {
-                    float L[3], w = pt_mis_power(pdf_l, pdf_b);
-                    lift(sh->env_tab, Lrgb, nm, L);
+                    float L[3], w = pt_mis_power(pdf_l, p_el * pdf_b);
+                    lift(sh->env_tab, Lrgb, path_nm, L);
                     float fp[3] = {f[0], f[1], f[2]};
                     if (skin_d) { /* the subsurface share is gathered at the entry point */
                         float f0[3], fe[3], fe0[3];
-                        spec_eval(&noss, Nsh, wo, wi_l, nm, f0);
-                        spec_eval(sf, se.Ns, wo, wi_l, nm, fe);
-                        spec_eval(&noss, se.Ns, wo, wi_l, nm, fe0);
-                        float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_l));
-                        lrt_ray er = pt_make_ray(se.P, wi_l, se.Ng, 1e30f);
-                        if (v3_dot(wi_l, se.Ng) > 0.0f && !lrt_tri_occluded1(s->bvh, &er))
-                            for (int i = 0; i < 3; ++i)
-                                radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle * w / pdf_l;
-                        for (int i = 0; i < 3; ++i) fp[i] = f0[i];
+                        int exit_ok = v3_dot(wi_l, se.Ng) > 0.0f && v3_dot(wi_l, se.Ns) > 0.0f;
+                        if (exit_ok) {
+                            spec_eval(&noss, Nsh, wo, wi_l, path_nm, f0);
+                            spec_eval(sf, se.Ns, wo, wi_l, path_nm, fe);
+                            spec_eval(&noss, se.Ns, wo, wi_l, path_nm, fe0);
+                            float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_l));
+                            lrt_ray er = pt_make_ray(se.P, wi_l, se.Ng, 1e30f);
+                            if (!lrt_tri_occluded1(s->bvh, &er))
+                                for (int i = 0; i < 3; ++i)
+                                    radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle * w / pdf_l;
+                            for (int i = 0; i < 3; ++i) fp[i] = f0[i];
+                        }
                     }
                     lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
                     if (!lrt_tri_occluded1(s->bvh, &sr))
@@ -587,16 +678,16 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 lrt_ray sr = pt_make_ray(hi.P, wi_f, hi.Ng, 1e30f);
                 if (!lrt_tri_occluded1(s->bvh, &sr)) {
                     RgbLight rl = {sh->env_tab, Lf};
-                    float phi = fluor_phi(&sf->lp, Nsh, wo, wi_f, rgb_light, &rl) / pdf_f;
-                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, nm[i]) * phi;
+                    float phi = fluor_phi(sf, Nsh, wo, wi_f, rgb_light, &rl) / pdf_f;
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, path_nm[i]) * phi;
                 }
             }
             if (cfg->sun.enabled) {
                 lrt_ray sr = pt_make_ray(hi.P, cfg->sun.dir, hi.Ng, 1e30f);
                 if (!lrt_tri_occluded1(s->bvh, &sr)) {
                     RgbLight rl = {sh->env_tab, cfg->sun.radiance};
-                    float phi = fluor_phi(&sf->lp, Nsh, wo, cfg->sun.dir, rgb_light, &rl);
-                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, nm[i]) * phi;
+                    float phi = fluor_phi(sf, Nsh, wo, cfg->sun.dir, rgb_light, &rl);
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, path_nm[i]) * phi;
                 }
             }
         }
@@ -605,37 +696,105 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         if (cfg->sun.enabled) {
             v3 wi_s = cfg->sun.dir;
             float f[3];
-            spec_eval(sf, Nsh, wo, wi_s, nm, f);
+            spec_eval(sf, Nsh, wo, wi_s, path_nm, f);
             float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_s));
+            float fp[3] = {f[0], f[1], f[2]};
             if (skin_d) { /* the subsurface share is gathered at the entry point */
-                float fe[3], fe0[3];
-                spec_eval(&noss, Nsh, wo, wi_s, nm, f);
-                spec_eval(sf, se.Ns, wo, wi_s, nm, fe);
-                spec_eval(&noss, se.Ns, wo, wi_s, nm, fe0);
-                float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_s));
-                lrt_ray er = pt_make_ray(se.P, wi_s, se.Ng, 1e30f);
-                if (v3_dot(wi_s, se.Ng) > 0.0f && !lrt_tri_occluded1(s->bvh, &er)) {
-                    float L[3];
-                    lift(sh->env_tab, cfg->sun.radiance, nm, L);
-                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle;
+                float f0[3], fe[3], fe0[3];
+                int exit_ok = v3_dot(wi_s, se.Ng) > 0.0f && v3_dot(wi_s, se.Ns) > 0.0f;
+                if (exit_ok) {
+                    spec_eval(&noss, Nsh, wo, wi_s, path_nm, f0);
+                    spec_eval(sf, se.Ns, wo, wi_s, path_nm, fe);
+                    spec_eval(&noss, se.Ns, wo, wi_s, path_nm, fe0);
+                    float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_s));
+                    lrt_ray er = pt_make_ray(se.P, wi_s, se.Ng, 1e30f);
+                    if (!lrt_tri_occluded1(s->bvh, &er)) {
+                        float L[3];
+                        lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
+                        for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle;
+                    }
+                    for (int i = 0; i < 3; ++i) fp[i] = f0[i];
                 }
             }
-            if ((f[0] + f[1] + f[2]) > 0.0f && ndl > 0.0f) {
+            if ((fp[0] + fp[1] + fp[2]) > 0.0f && ndl > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
                 if (!lrt_tri_occluded1(s->bvh, &sr)) {
                     float L[3];
-                    lift(sh->env_tab, cfg->sun.radiance, nm, L);
-                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * ndl;
+                    lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
+                    for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * fp[i] * L[i] * ndl;
                 }
             }
         }
 
-        /* ---- BSDF sampling ---- */
+        /* ---- BSDF sampling and indirect fluorescence ---- */
+        if (p_f > 0.0f && pcg32_f(rng) < p_f) {
+            v3 wi_f;
+            float nm_in = 0.0f, wf = 0.0f;
+            if (!fluor_sample(sf, Nsh, wo, rng, &wi_f, &nm_in, &wf)) break;
+            for (int i = 0; i < 3; ++i)
+                thr[i] *= wf * lbs_fluor_emission(&sf->lp, path_nm[i]) / p_f;
+            path_nm[0] = path_nm[1] = path_nm[2] = nm_in;
+            path_common = 1;
+            suppress_env = 1; /* direct env fluorescence was already added by NEE */
+            specular_bounce = 0;
+            prev_pdf = 0.0f;
+            for (int i = 0; i < 3; ++i) if (!isfinite(thr[i])) goto done;
+            if (depth >= 3) {
+                float q = clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.02f, 0.95f);
+                if (pcg32_f(rng) >= q) break;
+                for (int i = 0; i < 3; ++i) thr[i] /= q;
+            }
+            ray = pt_make_ray(hi.P, wi_f, hi.Ng, 1e30f);
+            continue;
+        }
+
         SpecSample bs;
-        if (!spec_sample(sf, Nsh, wo, rng, nm, &bs) || !(bs.pdf > 0.0f)) break;
+        if (!spec_sample(sf, Nsh, wo, rng, path_nm, &bs) || !(bs.pdf > 0.0f)) break;
+        v3 ray_P = hi.P, ray_Ng = hi.Ng;
+        if (skin_d && !bs.delta && !bs.transmitted) {
+            /* Split the elastic sample into the skin subsurface share at its exit point and
+             * the rest at the hit point, choosing a component in proportion to the sampled
+             * directional value (unbiased one-sample model over the two components). The
+             * radial MIS weight se.w carries each lane's exit profile; the relocated share is
+             * only used when wi leaves the exit point on its exterior side. */
+            float cosP = fabsf(v3_dot(v3_normalize(Nsh), bs.wi));
+            float cosE = 0.0f;
+            float f0[3], fe[3], fe0[3], rest_c[3], skin_c[3], fsf[3];
+            spec_eval(&noss, Nsh, wo, bs.wi, path_nm, f0);
+            spec_eval(sf, Nsh, wo, bs.wi, path_nm, fsf);
+            int exit_ok = v3_dot(bs.wi, se.Ng) > 0.0f && v3_dot(bs.wi, se.Ns) > 0.0f;
+            if (exit_ok) {
+                cosE = fabsf(v3_dot(v3_normalize(se.Ns), bs.wi));
+                spec_eval(sf, se.Ns, wo, bs.wi, path_nm, fe);
+                spec_eval(&noss, se.Ns, wo, bs.wi, path_nm, fe0);
+            }
+            double sum_r = 0.0, sum_s = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                if (exit_ok) {
+                    rest_c[i] = fmaxf(0.0f, fabsf(f0[i]) * cosP);
+                    skin_c[i] = fmaxf(0.0f, se.w[i] * (fe[i] - fe0[i]) * cosE);
+                } else { /* horizon: keep the unrelocated elastic value at the hit */
+                    rest_c[i] = fmaxf(0.0f, fabsf(fsf[i]) * cosP);
+                    skin_c[i] = 0.0f;
+                }
+                sum_r += rest_c[i];
+                sum_s += skin_c[i];
+            }
+            double total = sum_r + sum_s;
+            if (!(total > 0.0)) break;
+            float qs = clampf((float)(sum_s / total), 0.0f, 1.0f);
+            int use_skin = qs >= 1.0f || (qs > 0.0f && pcg32_f(rng) < qs);
+            float qsel = use_skin ? qs : (float)(sum_r / total);
+            if (!(qsel > 0.0f)) break;
+            const float *cc = use_skin ? skin_c : rest_c;
+            for (int i = 0; i < 3; ++i) bs.weight[i] = cc[i] / (bs.pdf * qsel * p_el);
+            if (use_skin) { ray_P = se.P; ray_Ng = se.Ng; }
+        } else {
+            for (int i = 0; i < 3; ++i) bs.weight[i] /= p_el;
+        }
         for (int i = 0; i < 3; ++i) thr[i] *= bs.weight[i];
         specular_bounce = bs.delta;
-        prev_pdf = bs.pdf;
+        prev_pdf = p_el * bs.pdf;
         for (int i = 0; i < 3; ++i) if (!isfinite(thr[i])) goto done;
 
         if (depth >= 3) { /* Russian roulette on the brightest lane */
@@ -649,8 +808,8 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 in_medium = 1;
                 float depth_t = params.transmission_depth;
                 for (int i = 0; i < 3; ++i) {
-                    float T = collapsed || lbs_dispersive(&sf->lp) ? spec_colour(sf, SPEC_TRANSMISSION, nm[0])
-                                                                    : spec_colour(sf, SPEC_TRANSMISSION, nm[i]);
+                    float T = collapsed || lbs_dispersive(&sf->lp) ? spec_colour(sf, SPEC_TRANSMISSION, path_nm[0])
+                                                                    : spec_colour(sf, SPEC_TRANSMISSION, path_nm[i]);
                     med_sigma[i] = depth_t > 0.0f ? -logf(clampf(T, 1e-3f, 1.0f)) / depth_t : 0.0f;
                     /* reduced extinction: scattering (grey, from the RGB parameter) redistributes light */
                     float ss = (params.transmission_scatter.x + params.transmission_scatter.y +
@@ -660,7 +819,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 if (sf->medium_thin) in_medium = 0;
             } else in_medium = 0;
         }
-        ray = pt_make_ray(hi.P, bs.wi, hi.Ng, 1e30f);
+        ray = pt_make_ray(ray_P, bs.wi, ray_Ng, 1e30f);
     }
 done:
     *collapsed_out = collapsed;

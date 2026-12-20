@@ -59,6 +59,10 @@ endif()
 # Quiet warnings for vendored third-party translation units.
 set_source_files_properties(${TP_SRC} PROPERTIES COMPILE_OPTIONS "-w")
 set_source_files_properties(${APP_SRC} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
+# The spectral skin kernel in pathtrace_spec.c carries proved binary32 error bounds
+# (materialx-conformance LightBsdfSkinCompiled*) that model unfused rounding; GNU mode with
+# -mfma would contract it, so keep it unfused as the -std=c11 Makefile build does.
+set_source_files_properties(pathtrace_spec.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-ffp-contract=off")
 
 set(APP_VK_SRC raytracer.c pathtrace_wf.c raytracer_vk.c)
 target_sources(mtlxrender PRIVATE ${APP_VK_SRC})
