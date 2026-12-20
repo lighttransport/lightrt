@@ -128,6 +128,20 @@ the chart, with the horizon at the top of its 60° field of view. Azimuth 0 puts
 dragon hides its own shadow; azimuth 60 swings it 60° towards +X, so the
 shadows of the dragon and the chart fall to the left.
 
+A side view with a large dragon beside the chart, its shadow clear of the
+patches (each patch within 0.7 % of the same view without the dragon; the
+rest is skylight the dragon blocks):
+
+```bash
+python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
+    --physlight $PHYSLIGHT_DIR --out build/side --sunsky --mesh dragon.obj \
+    --mesh-height 8.8 --mesh-rotate-y 90 --mesh-beside --pitch 20
+./build/bake_sky --dataset sky/deps/PragueSkyModelDatasetGround.dat \
+    --out build/side --elevation 45 --azimuth 45 --env-name colorchecker.env
+./build/spectral_pt build/side/colorchecker.obj --w 1280 --h 720 --spp 256 \
+    --auto-exposure
+```
+
 ## Checks
 
 `TINYEXR_DIR=... PHYSLIGHT_DIR=... ./run_checks.sh build-cuda-vk`:
