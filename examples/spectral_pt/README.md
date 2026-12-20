@@ -106,3 +106,21 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
    summation order. Vulkan differs where the GPU's `sin`/`cos`/`sqrt` move a
    bounce direction enough to change a hit. All three give the same 1.2 %
    worst patch on the uniform-light check at 64 spp.
+
+## Vulkan validation
+
+`vk` and `vk-trace` run clean under the Khronos validation layer (1.4.341)
+with core and synchronization validation:
+
+```bash
+VK_LOADER_LAYERS_ENABLE='*validation' \
+VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1 \
+VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1 \
+./build-cuda-vk/spectral_pt scene.obj --backend vk
+```
+
+The last setting is required: without it, synchronization validation does not
+model the buffers a compute shader reads and writes through descriptors, and a
+build with every barrier between dispatches removed reports nothing. With it,
+that build reports 20 hazards (read-after-write and write-after-read) and the
+real one none.
