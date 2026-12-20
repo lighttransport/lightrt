@@ -168,7 +168,10 @@ LB_FN void lb_sincos_turn(float u, float *sn, float *cs) {
 }
 
 /* Visible normal from the stretched spherical cap; v.z > 0. */
-LB_FN LbV lb_half(float a, LbV v, float u, float w) {
+/* The formula replayed bit for bit by the Lean model (LightBsdfBitsHalf.lean) and bounded by kernel_half_error.
+ * When the stretched view is close to a pole, 1 + s.z and 1 - z*z cancel and the unit vector that is normalised
+ * last is short, so rounding in them reaches 6e-3 in the direction (alpha = 1/64, v.z < 0). */
+LB_FN LbV lb_half_lean(float a, LbV v, float u, float w) {
     LbV s = lb_normalize(lb_v(a * v.x, a * v.y, v.z));
     float z = (1.0f - w) * (1.0f + s.z) - s.z;
     float r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
@@ -177,6 +180,29 @@ LB_FN LbV lb_half(float a, LbV v, float u, float w) {
     LbV h = lb_v(r * cp + s.x, r * sp + s.y, z + s.z);
     return lb_normalize(lb_v(a * h.x, a * h.y, fmaxf(h.z, 0.0f)));
 }
+
+/* The same half-vector without those cancellations. With s the stretched view, t = 1 + s.z and u' = 1 - s.z, the
+ * smaller of the two is a^2 (vx^2 + vy^2) / (n^2 (the larger)). The cap point has 1 - z = w t, 1 + z = 2 (1 - w) +
+ * w u' and z + s.z = (1 - w) t, so r = sqrt(1 - z^2) and h.z have no subtraction. Measured against double on
+ * 10^7 walks per row: p99.999 of the walk exit error 1e-5 and worst 1.4e-4, against 3e-4 and 8.8e-3 before
+ * (doc/design/lightbsdf.md). Not covered by the Lean proofs; define LB_HALF_LEAN for the formula that is. */
+LB_FN LbV lb_half_stable(float a, LbV v, float u, float w) {
+    float px = a * v.x, py = a * v.y, rho2 = px * px + py * py, n2 = rho2 + v.z * v.z;
+    if (!(n2 > 0.0f)) return lb_half_lean(a, v, u, w);
+    float n = sqrtf(n2), sx = px / n, sy = py / n, sz = v.z / n, t, tp;
+    if (v.z < 0.0f) { tp = 1.0f - sz; t = rho2 / (n2 * tp); }
+    else { t = 1.0f + sz; tp = rho2 / (n2 * t); }
+    float r = sqrtf(fmaxf(0.0f, w * t * (2.0f * (1.0f - w) + w * tp))), hz = (1.0f - w) * t, sp, cp;
+    lb_sincos_turn(u, &sp, &cp);
+    LbV h = lb_v(fmaf(r, cp, sx), fmaf(r, sp, sy), hz);
+    return lb_normalize(lb_v(a * h.x, a * h.y, fmaxf(h.z, 0.0f)));
+}
+
+#ifdef LB_HALF_LEAN
+#define lb_half lb_half_lean
+#else
+#define lb_half lb_half_stable
+#endif
 
 LB_FN LbV lb_reflect(LbV v, LbV h) {
     float c = 2.0f * lb_dot(v, h);

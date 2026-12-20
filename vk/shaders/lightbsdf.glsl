@@ -93,7 +93,8 @@ void lb_sincos_turn(float u, out float sn, out float cs) {
   else if (q == 2) { sn = -s; cs = -c; }
   else { sn = -c; cs = s; }
 }
-vec3 lb_half(float a, vec3 v, float u, float w) {
+// The formula replayed by the Lean model (LightBsdfBitsHalf.lean). See lightbsdf.h for why it is not the default.
+vec3 lb_half_lean(float a, vec3 v, float u, float w) {
   precise vec3 av = vec3(a * v.x, a * v.y, v.z);
   vec3 s = lb_normalize(av);
   precise float z = (1.0 - w) * (1.0 + s.z) - s.z;
@@ -104,6 +105,35 @@ vec3 lb_half(float a, vec3 v, float u, float w) {
   precise vec3 g = vec3(a * h.x, a * h.y, max(h.z, 0.0));
   return lb_normalize(g);
 }
+// lb_half_stable of lightbsdf.h: no cancellation in 1 + s.z, 1 - z and z + s.z.
+vec3 lb_half_stable(float a, vec3 v, float u, float w) {
+  precise float px = a * v.x, py = a * v.y;
+  precise float rho2 = px * px + py * py;
+  precise float n2 = rho2 + v.z * v.z;
+  if (!(n2 > 0.0)) return lb_half_lean(a, v, u, w);
+  float n = sqrt(n2);
+  precise float sx = px / n, sy = py / n, sz = v.z / n;
+  precise float t, tp;
+  if (v.z < 0.0) { tp = 1.0 - sz; t = rho2 / (n2 * tp); }
+  else { t = 1.0 + sz; tp = rho2 / (n2 * t); }
+  precise float r = sqrt(max(0.0, w * t * (2.0 * (1.0 - w) + w * tp)));
+  precise float hz = (1.0 - w) * t;
+  float sp, cp;
+  lb_sincos_turn(u, sp, cp);
+  precise vec3 h = vec3(fma(r, cp, sx), fma(r, sp, sy), hz);
+  precise vec3 g = vec3(a * h.x, a * h.y, max(h.z, 0.0));
+  return lb_normalize(g);
+}
+#ifdef LB_HALF_SWITCH
+bool lb_half_lean_mode = false;  // the test shader replays the Lean vectors in some modes
+vec3 lb_half(float a, vec3 v, float u, float w) {
+  return lb_half_lean_mode ? lb_half_lean(a, v, u, w) : lb_half_stable(a, v, u, w);
+}
+#elif defined(LB_HALF_LEAN)
+#define lb_half lb_half_lean
+#else
+#define lb_half lb_half_stable
+#endif
 vec3 lb_reflect(vec3 v, vec3 h) {
   precise float c = 2.0 * lb_dot(v, h);
   precise vec3 r = vec3(c * h.x - v.x, c * h.y - v.y, c * h.z - v.z);

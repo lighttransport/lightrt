@@ -138,6 +138,18 @@ static uint64_t mix(uint64_t x) {
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
     return x ^ (x >> 31);
 }
+static const double kRoughness[] = {-1, 0.1, 0.5, 1.0}; /* -1: uniform in [0, 1] */
+static void make_input(double rough, long i, float *pa, float *peta, LbV *pv, uint32_t *pseed) {
+    uint64_t k = mix((uint64_t)i ^ (uint64_t)((rough + 2) * 1000) << 40);
+    auto unit = [&]() { k = mix(k); return (float)(k >> 40) * 0x1p-24f; };
+    float ur = unit(), a = lb_alpha(rough < 0 ? ur : (float)rough);
+    float n = 1.05f + 1.95f * unit();
+    float eta = unit() < 0.5f ? 1.0f / n : n;
+    float z = LB_MU_MIN + (1.0f - LB_MU_MIN) * unit(), phi = 2 * LB_PI * unit();
+    float r = sqrtf(fmaxf(0.0f, 1 - z * z));
+    *pa = a; *peta = eta; *pv = lb_v(r * cosf(phi), r * sinf(phi), z);
+    *pseed = (uint32_t)mix(k);
+}
 static void stats(const char *name, std::vector<float> &d) {
     if (d.empty()) { printf("  %-12s none\n", name); return; }
     std::sort(d.begin(), d.end());
@@ -146,10 +158,101 @@ static void stats(const char *name, std::vector<float> &d) {
            q(.999), q(.99999), d.back());
 }
 
+
+/* gen N dir: write dir/in<k>.bin, 6 words per walk (a, v.xyz, eta, seed).
+ * cmp N dir tag: read dir/out_<tag><k>.bin, 6 words per walk (ok, wi.xyz, bounces, crossings)
+ * and compare with lb_walk, the binary32 template and double. */
+static int gpu_main(int argc, char **argv) {
+    const long N = atol(argv[2]);
+    const char *dir = argv[3];
+    bool gen = !strcmp(argv[1], "gen");
+    const char *tag = gen ? "" : argv[4];
+    for (int ri = 0; ri < 4; ++ri) {
+        double rough = kRoughness[ri];
+        char name[512];
+        std::vector<uint32_t> buf((size_t)N * 6);
+        if (gen) {
+            for (long i = 0; i < N; ++i) {
+                float a, eta; LbV v; uint32_t seed;
+                make_input(rough, i, &a, &eta, &v, &seed);
+                float f[5] = {a, v.x, v.y, v.z, eta};
+                memcpy(&buf[(size_t)i * 6], f, 20);
+                buf[(size_t)i * 6 + 5] = seed;
+            }
+            snprintf(name, sizeof name, "%s/in%d.bin", dir, ri);
+            FILE *fp = fopen(name, "wb");
+            if (!fp || fwrite(buf.data(), 4, buf.size(), fp) != buf.size()) return 1;
+            fclose(fp);
+            continue;
+        }
+        snprintf(name, sizeof name, "%s/out_%s%d.bin", dir, tag, ri);
+        FILE *fp = fopen(name, "rb");
+        if (!fp || fread(buf.data(), 4, buf.size(), fp) != buf.size()) { fprintf(stderr, "cannot read %s\n", name); return 1; }
+        fclose(fp);
+        long wordbad = 0, cntbad = 0, pathdiff = 0, cpudiff = 0, exits = 0;
+        std::vector<float> gd, cd, gother;
+#pragma omp parallel
+        {
+            std::vector<float> g, c, go;
+            long wb = 0, cb = 0, pd = 0, cdf = 0, ex = 0;
+#pragma omp for schedule(dynamic, 4096)
+            for (long i = 0; i < N; ++i) {
+                float a, eta; LbV v; uint32_t seed;
+                make_input(rough, i, &a, &eta, &v, &seed);
+                uint32_t st = seed;
+                LbWalk real;
+                memset(&real, 0, sizeof real);
+                int rok = lb_walk(a, eta, v, &st, &real);
+                const uint32_t *o = &buf[(size_t)i * 6];
+                float gw[3];
+                memcpy(gw, o + 1, 12);
+                int gok = (int)o[0], gb = (int)o[4], gc = (int)o[5];
+                /* the GPU against lb_walk itself, bit for bit */
+                bool same = gok == rok && (!rok || (gb == real.bounces && gc == real.crossings &&
+                                                    !memcmp(gw, &real.wi, 12)));
+                if (!same) { ++wb; if (gok != rok || gb != real.bounces || gc != real.crossings) ++cb; }
+                Trace d = walk<double>(a, eta, v, seed), f = walk<float>(a, eta, v, seed);
+                auto coarse = [&](const Trace &t) { return gok == t.ok && (!t.ok || (gb == t.bounces && gc == t.crossings)); };
+                bool fcoarse = f.ok == d.ok && (!f.ok || (f.bounces == d.bounces && f.crossings == d.crossings));
+                if (!fcoarse) ++cdf;
+                if (!coarse(d)) ++pd;
+                else if (gok) {
+                    double s = 0;
+                    for (int k = 0; k < 3; ++k) s += ((double)gw[k] - d.wi[k]) * ((double)gw[k] - d.wi[k]);
+                    ++ex;
+                    g.push_back((float)std::sqrt(s));
+                    if (fcoarse) c.push_back((float)dist(f, d));
+                }
+                if (!coarse(d) && gok && d.ok) {
+                    double s = 0;
+                    for (int k = 0; k < 3; ++k) s += ((double)gw[k] - d.wi[k]) * ((double)gw[k] - d.wi[k]);
+                    go.push_back((float)std::sqrt(s));
+                }
+            }
+#pragma omp critical
+            {
+                gd.insert(gd.end(), g.begin(), g.end());
+                cd.insert(cd.end(), c.begin(), c.end());
+                gother.insert(gother.end(), go.begin(), go.end());
+                wordbad += wb; cntbad += cb; pathdiff += pd; cpudiff += cdf; exits += ex;
+            }
+        }
+        if (rough < 0) printf("roughness uniform"); else printf("roughness %.1f", rough);
+        printf(": %ld walks, %s against lb_walk: %ld differ (%ld in ok/bounces/crossings)\n", N, tag, wordbad, cntbad);
+        printf("  against double: %s differs in path on %ld, binary32 on CPU on %ld\n", tag, pathdiff, cpudiff);
+        stats(tag, gd);
+        stats("CPU binary32", cd);
+        stats("diff. path", gother);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 3 && (!strcmp(argv[1], "gen") || !strcmp(argv[1], "cmp"))) return gpu_main(argc, argv);
     const long N = argc > 1 ? atol(argv[1]) : 1000000, NQ = argc > 2 ? atol(argv[2]) : 100000;
-    const double roughness[] = {-1, 0.1, 0.5, 1.0}; /* -1: uniform in [0, 1] */
-    for (double rough : roughness) {
+    const double *roughness = kRoughness;
+    for (int ri = 0; ri < 4; ++ri) {
+        double rough = roughness[ri];
         std::vector<float> same[4], all, other;
         long diff = 0, diffok = 0, mismatch = 0, exits = 0, bad_q = 0;
         double qmax = 0;
@@ -158,15 +261,10 @@ int main(int argc, char **argv) {
             std::vector<float> s[4], al, ot;
 #pragma omp for schedule(dynamic, 4096) reduction(+ : diff, diffok, mismatch, exits, bad_q) reduction(max : qmax)
             for (long i = 0; i < N; ++i) {
-                uint64_t k = mix((uint64_t)i ^ (uint64_t)((rough + 2) * 1000) << 40);
-                auto unit = [&]() { k = mix(k); return (float)(k >> 40) * 0x1p-24f; };
-                float ur = unit(), a = lb_alpha(rough < 0 ? ur : (float)rough);
-                float n = 1.05f + 1.95f * unit();
-                float eta = unit() < 0.5f ? 1.0f / n : n;
-                float z = LB_MU_MIN + (1.0f - LB_MU_MIN) * unit(), phi = 2 * LB_PI * unit();
-                float r = sqrtf(fmaxf(0.0f, 1 - z * z));
-                LbV v = lb_v(r * cosf(phi), r * sinf(phi), z);
-                uint32_t seed = (uint32_t)mix(k);
+                float a, eta;
+                LbV v;
+                uint32_t seed;
+                make_input(rough, i, &a, &eta, &v, &seed);
                 Trace f = walk<float>(a, eta, v, seed), d = walk<double>(a, eta, v, seed);
                 uint32_t st = seed;
                 LbWalk real;

@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define LB_HALF_LEAN /* these check the formula the Lean model replays and bounds */
 #include "../lightbsdf.h"
 
 typedef long double ld;
