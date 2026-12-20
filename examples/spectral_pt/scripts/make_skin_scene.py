@@ -17,8 +17,8 @@ Scenes:
   --check-exact  the same slab of an index-matched isotropic medium whose
             single-scattering albedo runs from 0.5 (380 nm) to 0.995 (780 nm):
             exact reference 1 - H(1) sqrt(1 - a)
-  --check-map  two identical slabs: one with a constant 8x8 boundary map, the
-            other with the same spectra inline; rendered images must match
+  --check-map  four slabs sampling an 8x8 varying boundary map, and the same
+            slabs with the sampled texels' inline spectra; images must match
 
 usage: make_skin_scene.py --out DIR [--check] [--check-map]
        [--skin-mtl build/skin_mtl] [--skin-maps build/skin_maps]
@@ -32,8 +32,19 @@ import math
 import pathlib
 import struct
 import subprocess
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
+
+# --check-map: four distinct texels of an 8x8 boundary map, one per slab.
+# (texel x, texel y, RGB colour, slab centre x, slab centre z)
+CHECK_MAP_REGIONS = (
+    (1, 1, (180, 140, 120), -0.017, -0.017),
+    (6, 1, (220, 175, 150), 0.017, -0.017),
+    (1, 6, (120, 85, 70), -0.017, 0.017),
+    (6, 6, (160, 110, 100), 0.017, 0.017),
+)
+CHECK_MAP_BLOOD_REF = 0.02
 
 
 def fmt(v):
@@ -195,14 +206,14 @@ class Obj:
         self.tri_mesh(mtl, [p0, p1, p2, p3], [(0, 0), (1, 0), (1, 1), (0, 1)],
                       [(0, 1, 2), (0, 2, 3)])
 
-    def box(self, mtl, lo, hi):
+    def box(self, mtl, lo, hi, uv=None):
         x0, y0, z0 = lo
         x1, y1, z1 = hi
         v = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
              (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
         f = [(4, 5, 6), (4, 6, 7), (1, 0, 3), (1, 3, 2), (0, 4, 7), (0, 7, 3),
              (5, 1, 2), (5, 2, 6), (3, 7, 6), (3, 6, 2), (0, 1, 5), (0, 5, 4)]
-        self.tri_mesh(mtl, v, None, f)
+        self.tri_mesh(mtl, v, [uv] * len(v) if uv else None, f)
 
     def write(self, path, mtllib, header):
         with open(path, "w") as f:
@@ -229,6 +240,29 @@ def write_scene(out, obj, mtl, cam, env, header, note=""):
     elif (out / "skin.env").exists():
         (out / "skin.env").unlink()
     print(f"wrote {out}/skin.{{obj,mtl,cam}}" + (" and skin.env" if env else "") + note)
+
+
+def run_skin_maps(args, ppm, out_dir, inline=False):
+    cmd = [str(args.skin_maps), str(ppm), str(out_dir)] + [
+        a for k in ("eumelanin", "epidermis", "oxygen")
+        for a in (f"--{k}", str(getattr(args, k)))
+    ] + ["--scale", str(args.map_scale), "--blood-ref", str(CHECK_MAP_BLOOD_REF)]
+    if inline:
+        cmd.append("--inline")
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def check_map_ppm():
+    """8x8 rainbow of skin-like colours; the four sampled texels carry the
+    region colours so a wrong texel lookup changes the rendered boundary."""
+    pix = bytearray()
+    for y in range(8):
+        for x in range(8):
+            rgb = next((rgb for tx, ty, rgb, _, _ in CHECK_MAP_REGIONS
+                        if (x, y) == (tx, ty)),
+                       (110 + 13 * x, 80 + 11 * y, 65 + 7 * ((x + y) % 8)))
+            pix += bytes(rgb)
+    return b"P6\n8 8\n255\n" + bytes(pix)
 
 
 def main():
@@ -278,31 +312,42 @@ def main():
         mapped_dir, inline_dir = out / "mapped", out / "inline"
         mapped_dir.mkdir(parents=True, exist_ok=True)
         inline_dir.mkdir(parents=True, exist_ok=True)
-        ppm = out / "constant.ppm"
-        ppm.write_bytes(b"P6\n8 8\n255\n" + bytes((180, 140, 120)) * 64)
-        maps = subprocess.run(
-            [str(args.skin_maps), str(ppm), str(mapped_dir)] +
-            [a for k in ("eumelanin", "epidermis", "oxygen")
-             for a in (f"--{k}", str(getattr(args, k)))] +
-            ["--scale", str(args.map_scale), "--inline"],
-            check=True, capture_output=True, text=True).stdout
-        ppm.unlink()
-        lines = maps.strip().splitlines()
-        print("\n".join(l[2:] for l in lines if l.startswith("# ")))
         map_keys = ("map_sss_boundary_transmittance_spectral ",
                     "map_sss_boundary_reflectance_spectral ")
         inline_keys = ("sss_boundary_transmittance_spectral ",
                        "sss_boundary_reflectance_spectral ")
-        mtl_mapped = ["newmtl skin"] + [l for l in lines
-                                        if not l.startswith(inline_keys)] + [""]
-        mtl_inline = ["newmtl skin"] + [l for l in lines
-                                        if not l.startswith(map_keys)] + [""]
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            ppm = td / "map.ppm"
+            ppm.write_bytes(check_map_ppm())
+            lines = run_skin_maps(args, ppm, mapped_dir).strip().splitlines()
+            print("\n".join(l[2:] for l in lines if l.startswith("# ")))
+            shared = [l for l in lines if not l.startswith(map_keys) and
+                      not l.startswith(inline_keys) and not l.startswith("# ")]
+            mtl_mapped = ["newmtl skin"] + [
+                l for l in lines if not l.startswith(inline_keys)] + [""]
+            mtl_inline = []
+            for i, (_, _, rgb, _, _) in enumerate(CHECK_MAP_REGIONS):
+                cppm = td / f"region_{i}.ppm"
+                cppm.write_bytes(b"P6\n1 1\n255\n" + bytes(rgb))
+                cout = td / f"out_{i}"
+                cout.mkdir()
+                clines = run_skin_maps(args, cppm, cout, inline=True).splitlines()
+                boundary = [l for l in clines if l.startswith(inline_keys)]
+                mtl_inline += [f"newmtl skin_{i}"] + shared + boundary + [""]
         cam = "eye 0 0.5 0\ntarget 0 0 0\nup 0 0 -1\nfov 8\n"
         env = "env_constant 380 400 1 1\n"
-        for d, m in ((mapped_dir, mtl_mapped), (inline_dir, mtl_inline)):
-            obj = Obj()
-            obj.box("skin", (-0.2, -0.4, -0.2), (0.2, 0.0, 0.2))
-            write_scene(d, obj, m, cam, env, header, " (mapped boundary check)")
+        obj_mapped, obj_inline = Obj(), Obj()
+        for i, (tx, ty, _, cx, cz) in enumerate(CHECK_MAP_REGIONS):
+            lo = (cx - 0.015, -0.4, cz - 0.015)
+            hi = (cx + 0.015, 0.0, cz + 0.015)
+            uv = ((tx + 0.5) / 8.0, 1.0 - (ty + 0.5) / 8.0)
+            obj_mapped.box("skin", lo, hi, uv=uv)
+            obj_inline.box(f"skin_{i}", lo, hi, uv=uv)
+        write_scene(mapped_dir, obj_mapped, mtl_mapped, cam, env, header,
+                    " (mapped boundary check, mapped)")
+        write_scene(inline_dir, obj_inline, mtl_inline, cam, env, header,
+                    " (mapped boundary check, inline)")
         return
 
     skin = subprocess.run(

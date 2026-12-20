@@ -172,8 +172,16 @@ How the colour becomes spectra (details in `skin/skin_maps.c`):
   under the skin before it leaves. Thin dark details such as the brows and
   stubble therefore come out much fainter than in the map; the lips, ears and
   blotchy cheeks show clearly.
-- **Clipping:** blood below the medium's would need a transmittance above 1.
-  It is clipped at 1, which affects 2.6% of the texels.
+ - **Clipping:** blood below the medium's would need a transmittance above 1.
+   It is clipped at 1, which affects 2.6% of the texels.
+
+`skin_maps --inline` also prints the first texel's boundary spectra as inline
+`sss_boundary_transmittance_spectral` / `sss_boundary_reflectance_spectral`
+lines, the exact equivalent of the map for a constant input. `make_skin_scene.py
+--check-map` writes an 8×8 varying boundary map scene (`mapped/`) with four
+slabs, and an identical scene whose four materials carry the inline spectra of
+the four sampled texels (`inline/`). Both runs fix `--blood-ref 0.02` so the
+medium and boundary spectra are identical.
 
 The scan splits its UVs at seams, so the generator keeps one UV per triangle
 corner and subdivides them linearly. A dark line where the neck's UV island
@@ -290,8 +298,10 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    The sun term alone converges as noise (0.14 %, 0.09 %, 0.04 % at 64, 256,
    1024 spp) once 1 − cos α is computed in double on the host; in float,
    cos(0.27°) loses about 0.3 % of 1 − cos α.
-3. `--diff`: CPU against each GPU backend at the same seed. On an RTX 3070
-   (ColorChecker area-light scene, 640×400, 16 spp, depth 8):
+3. `--diff a.exr b.exr [tol]`: CPU against each GPU backend at the same seed.
+   The optional tolerance is a relative RMSE (default `1e-2`; malformed or
+   non-positive values exit 2). On an RTX 3070 (ColorChecker area-light scene,
+   640×400, 16 spp, depth 8):
 
    | Backend | Time | rel RMSE vs CPU | Pixels differing > 1e-3 |
    | --- | --- | --- | --- |
@@ -303,6 +313,17 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    summation order. Vulkan differs where the GPU's `sin`/`cos`/`sqrt` move a
    bounce direction enough to change a hit. All three give the same 1.2 %
    worst patch on the uniform-light check at 64 spp.
+4. `--check-sss` on `--check-exact`: the index-matched isotropic slab above,
+   compared with Chandrasekhar's exact 1 − H(1)√(1 − a) (rel RMS < 1 %; 0.57 %
+   at 96×96, 128 spp on CPU, CUDA and Vulkan).
+5. Mapped skin boundary layer: `make_skin_scene.py --check-map` writes a
+   varying 8×8 boundary map scene with four slabs sampling four distinct texels,
+   and an identical scene whose four materials carry those texels' inline
+   boundary spectra (both runs fix `--blood-ref 0.02`). `run_checks.sh` renders
+   both at 64×64, 16 spp, depth 4096 on each available backend and compares
+   them with `--diff ... 1e-6`. The images are identical (rel RMSE 0 on CPU,
+   CUDA and Vulkan); a wrong texel lookup, UV flip or per-material boundary
+   mismatch fails the check.
 
 ## Vulkan validation
 

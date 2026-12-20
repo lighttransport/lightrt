@@ -81,8 +81,8 @@ if [ -x "$SKIN_MTL" ]; then
 else
     echo "skip: subsurface check (make skin)"
 fi
-# 5. mapped skin boundary layer: a constant 8x8 boundary map and the
-#    equivalent inline spectra must render the same image on every backend
+# 5. mapped skin boundary layer: a varying 8x8 boundary map and the sampled
+#    texels' inline spectra must render the same image on every backend
 #    (rel RMSE < 1e-6)
 SKIN_MAPS="$(dirname "$BIN")/skin_maps"
 [ -x "$SKIN_MAPS" ] || SKIN_MAPS="$HERE/build/skin_maps"
