@@ -76,6 +76,13 @@ $(BUILD)/skin_mtl: skin/skin_mtl.c ../mtlxrender/skin.h
 	@mkdir -p $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -I../mtlxrender -o $@ skin/skin_mtl.c -lm
 
+# per-texel skin boundary maps from an RGB albedo texture
+skin: $(BUILD)/skin_maps
+$(BUILD)/skin_maps: skin/skin_maps.c ../mtlxrender/skin.h $(SKY_TP_O)
+	@mkdir -p $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -I../mtlxrender -I$(TINYEXR)/include -o $@ \
+		skin/skin_maps.c $(SKY_TP_O) -lm
+
 .PHONY: clean
 clean:
 	rm -rf build build-cuda build-vk build-cuda-vk

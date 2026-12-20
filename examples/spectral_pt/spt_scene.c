@@ -162,10 +162,21 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
             d->g = (float)sm.sss_g;
             ok = tex_const(&d->sigma_a, &sm.sss_sigma_a, sm.sss_unit_m) &&
                  tex_const(&d->sigma_s, &sm.sss_sigma_s, sm.sss_unit_m) &&
-                 tex_const(&d->boundary_t, sm.sss_boundary_t.values ? &sm.sss_boundary_t : &one,
-                           1.0) &&
-                 tex_const(&d->boundary_r, sm.sss_boundary_r.values ? &sm.sss_boundary_r : &one,
-                           sm.sss_boundary_r.values ? 1.0 : 0.0);
+                 (sm.map_sss_boundary_t
+                      ? tex_exr(&d->boundary_t, dir, sm.map_sss_boundary_t, 1.0, err, errlen)
+                      : tex_const(&d->boundary_t,
+                                  sm.sss_boundary_t.values ? &sm.sss_boundary_t : &one, 1.0)) &&
+                 (sm.map_sss_boundary_r
+                      ? tex_exr(&d->boundary_r, dir, sm.map_sss_boundary_r, 1.0, err, errlen)
+                      : tex_const(&d->boundary_r,
+                                  sm.sss_boundary_r.values ? &sm.sss_boundary_r : &one,
+                                  sm.sss_boundary_r.values ? 1.0 : 0.0));
+            if (ok && (d->boundary_t.w > 65535 || d->boundary_t.h > 65535 ||
+                       d->boundary_r.w > 65535 || d->boundary_r.h > 65535)) {
+                snprintf(err, errlen, "material %s: boundary map larger than 65535 texels",
+                         m->name ? m->name : "?");
+                ok = 0;
+            }
         }
         tobj_spectral_material_free(&sm);
     }

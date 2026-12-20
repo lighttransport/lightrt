@@ -20,7 +20,9 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         const SptMaterial *m = &s->mats[i];
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
-        if (m->sss) ntex += 4 * SPT_NB;
+        if (m->sss)
+            ntex += (2 + (size_t)m->boundary_t.w * (size_t)m->boundary_t.h +
+                     (size_t)m->boundary_r.w * (size_t)m->boundary_r.h) * SPT_NB;
     }
     if (s->env.data) ntex += (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
     if (s->sun.data) ntex += SPT_NB;
@@ -50,10 +52,13 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                                        &m->boundary_r};
             uint32_t *o3[4] = {&d->sa_off, &d->ss_off, &d->bt_off, &d->br_off};
             for (int q = 0; q < 4; q++) {
-                memcpy(o->tex + off, t3[q]->data, SPT_NB * sizeof(float));
+                size_t n = (size_t)t3[q]->w * (size_t)t3[q]->h * SPT_NB;
+                memcpy(o->tex + off, t3[q]->data, n * sizeof(float));
                 *o3[q] = (uint32_t)off;
-                off += SPT_NB;
+                off += n;
             }
+            d->bt_wh = (uint32_t)m->boundary_t.w | (uint32_t)m->boundary_t.h << 16;
+            d->br_wh = (uint32_t)m->boundary_r.w | (uint32_t)m->boundary_r.h << 16;
             d->sss = 1u;
             d->eta = m->eta;
             d->g = m->g;

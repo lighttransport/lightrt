@@ -142,6 +142,43 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
     --auto-exposure
 ```
 
+## Skin colour from the scan's colour map
+
+`make skin` also builds `build/skin_maps`. Given `--albedo-map
+skin/deps/Map-COL.jpg`, the generator resamples the map to 512x512 (set with
+`--map-size`) and runs `skin_maps` on it:
+
+```sh
+python3 scripts/make_skin_scene.py --out /tmp/headm --albedo-map skin/deps/Map-COL.jpg
+build/spectral_pt /tmp/headm/skin.obj --backend vk --depth 4096 --auto-exposure
+```
+
+How the colour becomes spectra (details in `skin/skin_maps.c`):
+
+- **Fit:** each texel's linear colour is matched under D65 to the skin
+  model's closed-form albedo (`../mtlxrender/skin.h`). The search runs over
+  melanin 0.002-0.4 and blood 0.002-0.08 and picks the nearest match in log
+  RGB. On this map the mean error is 0.057 in log RGB, about 6%.
+- **Medium:** one homogeneous dermis for the whole head. Its blood fraction is
+  the 10th percentile of the fitted values.
+- **Per-texel boundary layer:** the texel's melanin sets the epidermal
+  transmittance, and its blood scales that transmittance by the change in the
+  dermal reflectance, split over the two crossings. Both go into reflective
+  spectral EXRs (`skin_bt.exr`, `skin_br.exr`). The material names them with
+  `map_sss_boundary_transmittance_spectral` and
+  `map_sss_boundary_reflectance_spectral`, looked up by the face's `vt`.
+- **Exactness:** for a flat slab, under the closed form's own assumptions,
+  each texel reflects exactly its fitted albedo. On the head, light spreads
+  under the skin before it leaves. Thin dark details such as the brows and
+  stubble therefore come out much fainter than in the map; the lips, ears and
+  blotchy cheeks show clearly.
+- **Clipping:** blood below the medium's would need a transmittance above 1.
+  It is clipped at 1, which affects 2.6% of the texels.
+
+The scan splits its UVs at seams, so the generator keeps one UV per triangle
+corner and subdivides them linearly. A dark line where the neck's UV island
+ends is the map's own background showing through.
+
 ## Shading normals
 
 Faces with OBJ `vn` indices are shaded with the interpolated vertex normal.

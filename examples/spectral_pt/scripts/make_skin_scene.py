@@ -79,6 +79,17 @@ def weld(verts, tris):
     return out, [(remap[a], remap[b], remap[c]) for a, b, c in tris]
 
 
+def subdivide_corner_uvs(cuv):
+    """Per-corner UVs of the four children loop_subdivide makes of each
+    triangle, in its order: linear in the parent (UVs are not smoothed)."""
+    mid = lambda p, q: ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+    out = []
+    for a, b, c in cuv:
+        ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+        out += [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)]
+    return out
+
+
 def loop_subdivide(verts, tris):
     """One step of Loop subdivision of a closed triangle mesh (Loop 1987,
     Warren's weights for the even vertices)."""
@@ -146,13 +157,29 @@ class Obj:
     def __init__(self):
         self.v, self.vt, self.vn, self.lines = [], [], [], []
 
-    def tri_mesh(self, mtl, verts, uvs, tris, normals=None):
+    def tri_mesh(self, mtl, verts, uvs, tris, normals=None, corner_uvs=None):
+        """uvs: one per vertex; corner_uvs instead: three per triangle (a mesh
+        whose UVs are split at seams)."""
         base, tb, nb = len(self.v) + 1, len(self.vt) + 1, len(self.vn) + 1
         self.v += verts
-        self.vt += uvs if uvs else [(0.0, 0.0)] * len(verts)
         if normals:
             self.vn += normals
         self.lines.append(f"usemtl {mtl}")
+        if corner_uvs:
+            index = {}
+            def vt(uv):
+                k = (round(uv[0], 6), round(uv[1], 6))
+                if k not in index:
+                    index[k] = len(self.vt) + 1
+                    self.vt.append(k)
+                return index[k]
+            for (a, b, c), cu in zip(tris, corner_uvs):
+                t = [vt(u) for u in cu]
+                n = (f"/{nb + a}", f"/{nb + b}", f"/{nb + c}") if normals else ("", "", "")
+                self.lines.append(f"f {base + a}/{t[0]}{n[0]} {base + b}/{t[1]}{n[1]} "
+                                  f"{base + c}/{t[2]}{n[2]}")
+            return
+        self.vt += uvs if uvs else [(0.0, 0.0)] * len(verts)
         for a, b, c in tris:
             if normals:
                 self.lines.append(f"f {base + a}/{tb + a}/{nb + a} {base + b}/{tb + b}/{nb + b} "
@@ -207,6 +234,14 @@ def main():
     ap.add_argument("--subdivide", type=int, default=2,
                     help="Loop subdivision steps for the head (default 2: 16x the "
                          "triangles, for a smooth silhouette)")
+    ap.add_argument("--albedo-map", type=pathlib.Path, default=None,
+                    help="colour map of the head (the scan's Map-COL.jpg): the skin's "
+                         "boundary layer then varies with it, via build/skin_maps")
+    ap.add_argument("--skin-maps", type=pathlib.Path, default=HERE / "build/skin_maps")
+    ap.add_argument("--map-size", type=int, default=512,
+                    help="resample the colour map to this square size (0: keep)")
+    ap.add_argument("--map-scale", type=float, default=1.0,
+                    help="multiply the map's linear colour (a photo's exposure)")
     ap.add_argument("--flat", action="store_true",
                     help="write no vertex normals (vn): shade with face normals")
     ap.add_argument("--backlit", action="store_true",
@@ -227,6 +262,26 @@ def main():
                                 for a in (f"--{k}", str(getattr(args, k)))],
         check=True, capture_output=True, text=True).stdout
     mtl = ["newmtl skin"] + skin.strip().splitlines() + [""]
+    if args.albedo_map and not args.check and not args.check_exact:
+        # per-texel boundary layer from the scan's colour map (skin_maps.c);
+        # the medium is skin_maps's homogeneous dermis
+        from PIL import Image  # only needed for the map
+        im = Image.open(args.albedo_map).convert("RGB")
+        if args.map_size:
+            im = im.resize((args.map_size, args.map_size), Image.LANCZOS)
+        im.save(out / "skin_albedo.ppm")
+        px = im.tobytes()
+        r, g, b = (sum(px[c::3]) / (255.0 * (len(px) // 3)) for c in range(3))
+        maps = subprocess.run(
+            [str(args.skin_maps), str(out / "skin_albedo.ppm"), str(out)] +
+            [a for k in ("eumelanin", "epidermis", "oxygen")
+             for a in (f"--{k}", str(getattr(args, k)))] +
+            ["--scale", str(args.map_scale)],
+            check=True, capture_output=True, text=True).stdout
+        (out / "skin_albedo.ppm").unlink()
+        lines = maps.strip().splitlines()
+        print("\n".join(l[2:] for l in lines if l.startswith("# ")))
+        mtl = (["newmtl skin", f"Kd {fmt(r)} {fmt(g)} {fmt(b)}"] + lines + [""])
     if args.check_exact:
         st = 2000.0  # m^-1
         al = [0.5 + 0.495 * k / 80.0 for k in range(81)]
@@ -249,11 +304,15 @@ def main():
         c = [(lo[k] + hi[k]) / 2 for k in range(3)]
         verts = [((p[0] - c[0]) * s, (p[1] - c[1]) * s, (p[2] - c[2]) * s) for p in pos]
         tris = [tuple(idx[q:q + 3]) for q in range(0, len(idx), 3)]
-        verts, tris = weld(verts, tris)  # no texture is used: UVs are dropped
+        # glTF puts v = 0 at the top of the image, OBJ at the bottom
+        cuv = [tuple((uv[i][0], 1.0 - uv[i][1]) for i in t) for t in tris] if uv else None
+        verts, tris = weld(verts, tris)  # UVs stay per corner (cuv)
         for _ in range(args.subdivide):
             verts, tris = loop_subdivide(verts, tris)
+            if cuv:
+                cuv = subdivide_corner_uvs(cuv)
         obj.tri_mesh("skin", verts, None, tris,
-                     None if args.flat else vertex_normals(verts, tris))
+                     None if args.flat else vertex_normals(verts, tris), corner_uvs=cuv)
         header += ("# head: \"Infinite\" 3D head scan by Lee Perry-Smith, CC BY 3.0,\n"
                    "# based on a work at www.triplegangers.com (via three.js)\n")
         h2 = args.head_height / 2

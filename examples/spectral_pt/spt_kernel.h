@@ -74,9 +74,10 @@ typedef struct SptShadow {
 } SptShadow; /* 8 words */
 
 /* A spectral texture is w*h texels of SPT_NB floats at tex[off]. A medium
- * (sss != 0) has 1x1 spectra sigma_a, sigma_s [scene unit^-1] and the
- * boundary layer's transmittance and diffuse reflectance at sa_off, ss_off,
- * bt_off, br_off. */
+ * (sss != 0) has 1x1 spectra sigma_a, sigma_s [scene unit^-1] at sa_off,
+ * ss_off, and the boundary layer's transmittance and diffuse reflectance at
+ * bt_off, br_off: textures looked up by uv, of size bt_wh, br_wh (w | h << 16;
+ * 1x1 for a constant). */
 typedef struct SptMatK {
     uint32_t kd_off, kd_w, kd_h;
     uint32_t ke_off, ke_w, ke_h;
@@ -84,7 +85,7 @@ typedef struct SptMatK {
     uint32_t sa_off, ss_off, bt_off;
     float eta, g;
     uint32_t br_off;
-    uint32_t pad[2];
+    uint32_t bt_wh, br_wh;
 } SptMatK; /* 16 words */
 
 typedef struct SptCamK {
@@ -211,6 +212,11 @@ SPT_FN void spt_surf(const SptKScene *s, uint32_t tri, float b1, float b2,
 }
 
 SPT_FN void spt_inert(SptRay *r) { r->tmin = 0.0f; r->tmax = -1.0f; }
+
+/* a boundary-layer texture (offset, w | h << 16) at uv */
+SPT_FN float spt_tex_wh(const float *tex, uint32_t off, uint32_t wh, const float *uv, float nm) {
+    return spt_tex(tex, off, wh & 0xffffu, wh >> 16, uv[0], uv[1], nm);
+}
 
 /* Shading normal at barycentrics (b1, b2) of tri: the interpolated vertex
  * normals (OBJ vn), on the side of the unit geometric normal ng; ng itself if
@@ -421,7 +427,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         exiting = 1;
         for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
         for (int j = 0; j < SPT_NLAMBDA; j++)
-            bt[j] = spt_tex(s->tex, mm->bt_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+            bt[j] = spt_tex_wh(s->tex, mm->bt_off, mm->bt_wh, sb.uv, p->lam[j]);
         p->medium = 0u;
     } else if (h->prim_id == SPT_NO_HIT) {
         /* escaped: environment (it holds no sun, so no MIS is needed) */
@@ -456,8 +462,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         if (!(ci > 0.0f)) { for (int c = 0; c < 3; c++) ns[c] = no[c]; ci = -spt_dot(no, r->dir); }
         float o[3], w2[3], br[SPT_NLAMBDA], tb[SPT_NLAMBDA], pr = 0.0f;
         for (int j = 0; j < SPT_NLAMBDA; j++) {
-            br[j] = spt_tex(s->tex, m->br_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
-            tb[j] = spt_tex(s->tex, m->bt_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+            br[j] = spt_tex_wh(s->tex, m->br_off, m->br_wh, sp.uv, p->lam[j]);
+            tb[j] = spt_tex_wh(s->tex, m->bt_off, m->bt_wh, sp.uv, p->lam[j]);
             if (br[j] + tb[j] > 0.0f) pr += br[j] / (br[j] + tb[j]) / (float)SPT_NLAMBDA;
         }
         pr = fminf(pr, 0.95f);

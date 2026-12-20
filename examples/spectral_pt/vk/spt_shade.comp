@@ -222,8 +222,11 @@ float fresnel(float ci, float ni, float nt) {
 }
 
 // material words (SptMatK): 0..2 kd, 3..5 ke, 6 emissive, 7 sss, 8 sa_off,
-// 9 ss_off, 10 bt_off, 11 eta, 12 g, 13 br_off
+// 9 ss_off, 10 bt_off, 11 eta, 12 g, 13 br_off, 14 bt_wh, 15 br_wh (w | h << 16)
 float spec1(uint off, float nm) { return tex_eval(off, 1u, 1u, 0.0, 0.0, nm); }
+float tex_wh(uint off, uint wh, vec2 uv, float nm) {
+    return tex_eval(off, wh & 0xffffu, wh >> 16, uv.x, uv.y, nm);
+}
 
 float flight(uint mb, vec4 lam, float u0, float u1) {
     int k = min(int(u0 * float(NL)), int(NL) - 1);
@@ -322,7 +325,7 @@ void shade(uint i) {
         exiting = true;
         n_ex = no;
         ns_ex = ns;
-        for (uint j = 0u; j < NL; j++) bt[j] = spec1(mats(mm + 10u), lam[j]);
+        for (uint j = 0u; j < NL; j++) bt[j] = tex_wh(mats(mm + 10u), mats(mm + 14u), sb.uv, lam[j]);
         P[i].medium = 0u;
     } else if (prim == NO_HIT) {
         if (ENV_W != 0u) {
@@ -349,8 +352,8 @@ void shade(uint i) {
         vec4 br, tb;
         float pr = 0.0;
         for (uint j = 0u; j < NL; j++) {
-            br[j] = spec1(mats(mb + 13u), lam[j]);
-            tb[j] = spec1(mats(mb + 10u), lam[j]);
+            br[j] = tex_wh(mats(mb + 13u), mats(mb + 15u), sp.uv, lam[j]);
+            tb[j] = tex_wh(mats(mb + 10u), mats(mb + 14u), sp.uv, lam[j]);
             if (br[j] + tb[j] > 0.0) pr += br[j] / (br[j] + tb[j]) / float(NL);
         }
         pr = min(pr, 0.95);
