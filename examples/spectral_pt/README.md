@@ -107,10 +107,11 @@ the rest of the scene:
   reads `<scene>.env` next to the OBJ, or `--env file`.
 
 Rays that escape add the sky radiance. Next-event estimation samples the sun
-(a uniform cone) with probability 1, or 0.5 when the scene also has emissive
-triangles. The sky has no next-event estimation of its own. The ground dataset
-has 11 channels of 40 nm (320–760 nm); the model interpolates them to the
-5 nm grid.
+(a uniform cone), a lat-long sky map (a texel CDF weighted by mean radiance
+times solid angle), or an area light by power, splitting the strategy
+probability equally among the available ones. A 1x1 constant sky has no CDF
+and is sampled only by BSDF rays. The ground dataset has 11 channels of 40 nm
+(320–760 nm); the model interpolates them to the 5 nm grid.
 
 ```bash
 sky/fetch_prague.sh && make sky
@@ -299,7 +300,7 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 2. `--check-sunsky`: with `--sunsky --ground-only` (a bare ground seen from
    above) the ground must reflect a/π (E_sky + E_sun), with E_sky the exact
    cosine integral of the sky texels and E_sun = L_sun π sin²α cos θ_s. On
-   CPU, CUDA and Vulkan: 0.15 % relative RMS at 64 spp, 0.09 % at 256 spp.
+   CPU, CUDA and Vulkan: 0.21 % relative RMS at 64 spp, 0.10 % at 256 spp.
    The sun term alone converges as noise (0.14 %, 0.09 %, 0.04 % at 64, 256,
    1024 spp) once 1 − cos α is computed in double on the host; in float,
    cos(0.27°) loses about 0.3 % of 1 − cos α.

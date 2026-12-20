@@ -31,28 +31,32 @@ typedef struct {
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 21-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
- * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), then the
- * offset of the vertex normals in SF. */
+ * 25-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
+ * normals' SF offset, the env CDF's SF offset, env_n, p_env and p_light. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
-    size_t fsz[8] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
-                     (size_t)SPT_NB * 3, kh->ntris * 9};
-    const float *fsrc[8] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
-                            kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm};
+    size_t env_sz = kh->env_n ? kh->env_n + 1 : 1;
+    static const float zero_env = 0.0f;
+    size_t fsz[9] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
+                     (size_t)SPT_NB * 3, kh->ntris * 9, env_sz};
+    const float *fsrc[9] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
+                            kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm,
+                            kh->k.env_cdf ? kh->k.env_cdf : &zero_env};
     size_t usz[3] = {kh->ntris, kh->nmats * 16, nl};
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
-    for (int i = 0; i < 8; i++) *nf += fsz[i];
-    *nu = 21;
+    for (int i = 0; i < 9; i++) *nf += fsz[i];
+    *nu = 25;
     for (int i = 0; i < 3; i++) *nu += usz[i];
     *pf = (float *)malloc(*nf * sizeof(float));
     *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
     if (!*pf || !*pu) return 0;
-    size_t of = 0, ou = 21;
-    for (int i = 0; i < 8; i++) {
-        (*pu)[i == 7 ? 20 : i] = (uint32_t)of; /* the normals' offset is word 20 */
+    size_t of = 0, ou = 25;
+    for (int i = 0; i < 9; i++) {
+        int head = i == 7 ? 20 : (i == 8 ? 21 : i);
+        (*pu)[head] = (uint32_t)of;
         if (kh->nlights == 0 && (i == 3 || i == 4)) memset(*pf + of, 0, sizeof(float));
         else memcpy(*pf + of, fsrc[i], fsz[i] * sizeof(float));
         of += fsz[i];
@@ -64,6 +68,9 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[15], k->sun_dir, 3 * sizeof(float));
     memcpy(&hd[18], &k->sun_omc, sizeof(float));
     memcpy(&hd[19], &k->p_sun, sizeof(float));
+    hd[22] = k->env_n;
+    memcpy(&hd[23], &k->p_env, sizeof(float));
+    memcpy(&hd[24], &k->p_light, sizeof(float));
     for (int i = 0; i < 3; i++) {
         (*pu)[7 + i] = (uint32_t)ou;
         if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;

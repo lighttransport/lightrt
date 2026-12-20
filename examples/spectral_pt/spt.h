@@ -88,8 +88,9 @@ typedef struct SptKHost {
     SptKScene k;
     SptMatK *mats;
     float *tex;
+    float *env_cdf;   /* env.w * env.h + 1 cumulative weights, or NULL */
     float cmf[SPT_NB * 3];
-    size_t ntris, nmats, ntex, nlights;
+    size_t ntris, nmats, ntex, nlights, env_n;
 } SptKHost;
 
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,

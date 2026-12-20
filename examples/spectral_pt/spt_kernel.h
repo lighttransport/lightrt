@@ -113,7 +113,11 @@ typedef struct SptKScene {
     float sun_dir[3];
     float sun_omc;   /* 1 - cos(half-angle), precomputed in double: in float,
                         cos(0.27 deg) loses ~0.3 % of 1 - cos */
-    float p_sun;     /* probability that NEE samples the sun, not an area light */
+    const float *env_cdf; /* env_w*env_h+1 cumulative weights; env_n = 0 disables */
+    uint32_t env_n;
+    float p_sun;     /* NEE probabilities: sun, environment map, area lights */
+    float p_env;
+    float p_light;
     uint32_t w, h;
     uint32_t seed;
     uint32_t spp, max_depth;
@@ -244,6 +248,53 @@ SPT_FN float spt_env(const SptKScene *s, const float *d, float nm) {
     float u = atan2f(d[0], -d[2]) * (0.5f / SPT_PI) + 0.5f;
     float v = 1.0f - acosf(fminf(fmaxf(d[1], -1.0f), 1.0f)) / SPT_PI;
     return spt_tex(s->tex, s->env_off, s->env_w, s->env_h, u, v, nm);
+}
+
+/* Direction density of environment texel idx (probability mass / solid angle). */
+SPT_FN float spt_env_texel_pdf(const SptKScene *s, uint32_t idx) {
+    uint32_t w = s->env_w, h = s->env_h, y = idx / w;
+    float t0 = SPT_PI * (float)y / (float)h;
+    float t1 = SPT_PI * (float)(y + 1u) / (float)h;
+    float sa = (2.0f * SPT_PI / (float)w) * (cosf(t0) - cosf(t1));
+    float mass = s->env_cdf[idx + 1u] - s->env_cdf[idx];
+    return sa > 0.0f ? mass / sa : 0.0f;
+}
+
+SPT_FN float spt_env_pdf(const SptKScene *s, const float *d) {
+    if (!s->env_n) return 0.0f;
+    float u = atan2f(d[0], -d[2]) * (0.5f / SPT_PI) + 0.5f;
+    float v = 1.0f - acosf(fminf(fmaxf(d[1], -1.0f), 1.0f)) / SPT_PI;
+    u -= floorf(u);
+    v -= floorf(v);
+    int xi = (int)(u * (float)s->env_w), yi = (int)((1.0f - v) * (float)s->env_h);
+    uint32_t x = (uint32_t)(xi < 0 ? 0 : xi >= (int)s->env_w ? (int)s->env_w - 1 : xi);
+    uint32_t y = (uint32_t)(yi < 0 ? 0 : yi >= (int)s->env_h ? (int)s->env_h - 1 : yi);
+    return spt_env_texel_pdf(s, y * s->env_w + x);
+}
+
+/* Sample a direction from the sky's lat-long CDF (u0 picks the texel, u1/u2
+ * pick a uniform solid-angle point inside it). Returns 0 if there is no table. */
+SPT_FN int spt_env_sample(const SptKScene *s, float u0, float u1, float u2,
+                          float *d, float *pdf) {
+    if (!s->env_n || !s->env_cdf) return 0;
+    uint32_t w = s->env_w, h = s->env_h;
+    uint32_t lo = 0u, hi = s->env_n - 1u;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (s->env_cdf[mid + 1u] <= u0) lo = mid + 1u; else hi = mid;
+    }
+    uint32_t idx = lo, x = idx % w, y = idx / w;
+    float t0 = SPT_PI * (float)y / (float)h;
+    float t1 = SPT_PI * (float)(y + 1u) / (float)h;
+    float c0 = cosf(t0), c1 = cosf(t1);
+    float ct = c1 + u2 * (c0 - c1);
+    float st = sqrtf(fmaxf(0.0f, 1.0f - ct * ct));
+    float phi = (2.0f * SPT_PI) * ((float)x + u1) / (float)w - SPT_PI;
+    d[0] = st * sinf(phi);
+    d[1] = ct;
+    d[2] = -st * cosf(phi);
+    *pdf = spt_env_texel_pdf(s, idx);
+    return 1;
 }
 
 /* Orthonormal tangents of unit n. */
@@ -430,11 +481,17 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
             bt[j] = spt_tex_wh(s->tex, mm->bt_off, mm->bt_wh, sb.uv, p->lam[j]);
         p->medium = 0u;
     } else if (h->prim_id == SPT_NO_HIT) {
-        /* escaped: environment (it holds no sun, so no MIS is needed) */
+        /* escaped: environment, MIS against sky NEE when the table exists */
         if (s->env_w) {
+            float wgt = 1.0f;
+            if (s->env_n && s->p_env > 0.0f && p->pdf_bsdf > 0.0f) {
+                float pe = s->p_env * spt_env_pdf(s, rays[i].dir);
+                float pb = p->pdf_bsdf;
+                wgt = pb * pb / (pb * pb + pe * pe);
+            }
             float L[SPT_NLAMBDA];
             for (int j = 0; j < SPT_NLAMBDA; j++)
-                L[j] = p->T[j] * spt_env(s, rays[i].dir, p->lam[j]);
+                L[j] = wgt * p->T[j] * spt_env(s, rays[i].dir, p->lam[j]);
             spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
         }
         p->alive = 0u;
@@ -511,7 +568,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float w = 1.0f;
         if (p->pdf_bsdf > 0.0f) {
             uint32_t li = (uint32_t)s->tri_light[tri];
-            float pl = (1.0f - s->p_sun) * s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
+            float pl = s->p_light * s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
             w = p->pdf_bsdf * p->pdf_bsdf / (p->pdf_bsdf * p->pdf_bsdf + pl * pl);
         }
         float L[SPT_NLAMBDA];
@@ -537,8 +594,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     float org[3];
     for (int c = 0; c < 3; c++) org[c] = sp.p[c] + n[c] * s->eps;
 
-    /* next-event estimation: the sun with probability p_sun (uniform cone),
-     * else an area light by power, point uniform on the triangle */
+    /* next-event estimation: sun (uniform cone), environment map (CDF
+     * importance sample), or an area light by power, point uniform */
     float sel = spt_rnd(i, pass, d1, 6u, s->seed);
     if (s->has_sun && sel < s->p_sun) {
         float u1 = spt_rnd(i, pass, d1, 1u, s->seed);
@@ -563,6 +620,28 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
             sr->tmin = 0.0f;
             sr->tmax = 1e30f;
         }
+    } else if (s->env_n && s->p_env > 0.0f && sel < s->p_sun + s->p_env) {
+        float e1 = spt_rnd(i, pass, d1, 0u, s->seed);
+        float e2 = spt_rnd(i, pass, d1, 1u, s->seed);
+        float e3 = spt_rnd(i, pass, d1, 2u, s->seed);
+        float wi[3], e_pdf = 0.0f;
+        if (spt_env_sample(s, e1, e2, e3, wi, &e_pdf)) {
+            float cos_s = spt_dot(ns, wi);
+            if (cos_s > 0.0f && spt_dot(n, wi) > 0.0f) {
+                float pl = s->p_env * e_pdf;
+                if (pl > 0.0f) {
+                    float pb = cos_s / SPT_PI;
+                    float wgt = pl * pl / (pl * pl + pb * pb);
+                    for (int j = 0; j < SPT_NLAMBDA; j++)
+                        sh->L[j] = wgt * p->T[j] * kd[j] / SPT_PI *
+                                   spt_env(s, wi, p->lam[j]) * cos_s / pl;
+                    sh->valid = 1u;
+                    for (int c = 0; c < 3; c++) { sr->org[c] = org[c]; sr->dir[c] = wi[c]; }
+                    sr->tmin = 0.0f;
+                    sr->tmax = 1e30f;
+                }
+            }
+        }
     } else if (s->nlights > 0u) {
         float u0 = spt_rnd(i, pass, d1, 0u, s->seed);
         float u1 = spt_rnd(i, pass, d1, 1u, s->seed);
@@ -584,7 +663,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float cos_s = spt_dot(ns, wi), cos_l = -spt_dot(lng, wi);
         if (cos_s > 0.0f && cos_l > 0.0f && spt_dot(n, wi) > 0.0f) {
             const SptMatK *lm = &s->mats[s->mat[lt]];
-            float pl = (1.0f - s->p_sun) * s->light_pmf[lo] / lp.area * dist2 / cos_l;
+            float pl = s->p_light * s->light_pmf[lo] / lp.area * dist2 / cos_l;
             float pb = cos_s / SPT_PI;
             float w = pl * pl / (pl * pl + pb * pb);
             for (int j = 0; j < SPT_NLAMBDA; j++)

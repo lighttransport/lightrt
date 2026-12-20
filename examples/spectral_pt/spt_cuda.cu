@@ -63,7 +63,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     cudaStream_t st = (cudaStream_t)lrt_cuda_engine_stream_(c->e);
     const uint32_t N = kh->k.w * kh->k.h;
     SptKScene d = kh->k; /* device copy: same scalars, device pointers */
-    float *nrm = 0;
+    float *nrm = 0, *env_cdf = 0;
+    const float zero_cdf = 0.0f;
     float *verts = 0, *uvs = 0, *tex = 0, *cdf = 0, *pmf = 0, *tril = 0, *cmf = 0;
     uint32_t *mat = 0, *ltris = 0;
     SptMatK *mats = 0;
@@ -87,6 +88,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               upload(&pmf, kh->k.light_pmf, nl) &&
               upload(&tril, kh->k.tri_light, kh->ntris) &&
               upload(&cmf, kh->cmf, (size_t)SPT_NB * 3) &&
+              upload(&env_cdf, kh->k.env_cdf ? kh->k.env_cdf : &zero_cdf,
+                     kh->k.env_n ? (size_t)kh->k.env_n + 1 : 1) &&
               ok_(cudaMalloc((void **)&P, N * sizeof(SptPath)), "paths") &&
               ok_(cudaMalloc((void **)&S, N * sizeof(SptShadow)), "shadows") &&
               ok_(cudaMalloc((void **)&dxyz, (size_t)N * 3 * sizeof(float)), "xyz") &&
@@ -106,6 +109,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     d.verts = verts; d.uvs = uvs; d.nrm = nrm; d.mat = mat; d.mats = mats; d.tex = tex;
     d.light_tris = ltris; d.light_cdf = cdf; d.light_pmf = pmf; d.tri_light = tril;
     d.cmf = cmf;
+    d.env_cdf = env_cdf;
     SptRay *rays = ok ? (SptRay *)lrt_cuda_dbuffer_ptr(b_rays) : 0;
     SptRay *srays = ok ? (SptRay *)lrt_cuda_dbuffer_ptr(b_srays) : 0;
     SptHit *hits = ok ? (SptHit *)lrt_cuda_dbuffer_ptr(b_hits) : 0;
@@ -148,8 +152,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     if (b_srays) lrt_cuda_dbuffer_free(c->e, b_srays);
     if (b_hits) lrt_cuda_dbuffer_free(c->e, b_hits);
     if (b_occ) lrt_cuda_dbuffer_free(c->e, b_occ);
-    void *ptrs[] = {nrm, verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S, dxyz, dbands, dpm,
-                    dalive};
+    void *ptrs[] = {nrm, env_cdf, verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S,
+                    dxyz, dbands, dpm, dalive};
     for (void *p : ptrs) if (p) cudaFree(p);
     return ok ? 1 : 0;
 }

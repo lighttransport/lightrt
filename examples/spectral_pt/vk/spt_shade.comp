@@ -51,6 +51,11 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define SUN_OMC  uintBitsToFloat(SU[18])  // 1 - cos(half-angle), from the host in double
 #define P_SUN    uintBitsToFloat(SU[19])
 #define nrm(i)        SF[SU[20] + (i)]  // 9 per triangle: vertex normals, 0 = face normal
+#define ENV_CDF_OFF SU[21]
+#define ENV_N       SU[22]
+#define P_ENV       uintBitsToFloat(SU[23])
+#define P_LIGHT     uintBitsToFloat(SU[24])
+#define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
 layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
@@ -129,6 +134,47 @@ float env_eval(vec3 d, float nm) {
     float u = atan(d.x, -d.z) * (0.5 / PI) + 0.5;
     float v = 1.0 - acos(clamp(d.y, -1.0, 1.0)) / PI;
     return tex_eval(ENV_OFF, ENV_W, ENV_H, u, v, nm);
+}
+
+float env_texel_pdf(uint idx) {
+    uint w = ENV_W, h = ENV_H, y = idx / w;
+    float t0 = PI * float(y) / float(h);
+    float t1 = PI * float(y + 1u) / float(h);
+    float sa = (2.0 * PI / float(w)) * (cos(t0) - cos(t1));
+    float mass = env_cdf(idx + 1u) - env_cdf(idx);
+    return sa > 0.0 ? mass / sa : 0.0;
+}
+
+float env_pdf(vec3 d) {
+    if (ENV_N == 0u) return 0.0;
+    float u = atan(d.x, -d.z) * (0.5 / PI) + 0.5;
+    float v = 1.0 - acos(clamp(d.y, -1.0, 1.0)) / PI;
+    u -= floor(u);
+    v -= floor(v);
+    int xi = int(u * float(ENV_W)), yi = int((1.0 - v) * float(ENV_H));
+    uint x = uint(clamp(xi, 0, int(ENV_W) - 1));
+    uint y = uint(clamp(yi, 0, int(ENV_H) - 1));
+    return env_texel_pdf(y * ENV_W + x);
+}
+
+bool env_sample(float u0, float u1, float u2, out vec3 d, out float pdf) {
+    if (ENV_N == 0u) { d = vec3(0.0); pdf = 0.0; return false; }
+    uint w = ENV_W, h = ENV_H;
+    uint lo = 0u, hi = ENV_N - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (env_cdf(mid + 1u) <= u0) lo = mid + 1u; else hi = mid;
+    }
+    uint idx = lo, x = idx % w, y = idx / w;
+    float t0 = PI * float(y) / float(h);
+    float t1 = PI * float(y + 1u) / float(h);
+    float c0 = cos(t0), c1 = cos(t1);
+    float ct = c1 + u2 * (c0 - c1);
+    float st = sqrt(max(0.0, 1.0 - ct * ct));
+    float phi = (2.0 * PI) * (float(x) + u1) / float(w) - PI;
+    d = vec3(st * sin(phi), ct, -st * cos(phi));
+    pdf = env_texel_pdf(idx);
+    return true;
 }
 
 struct Surf { vec3 p; vec3 ng; vec2 uv; float area; };
@@ -329,8 +375,14 @@ void shade(uint i) {
         P[i].medium = 0u;
     } else if (prim == NO_HIT) {
         if (ENV_W != 0u) {
+            float wgt = 1.0;
+            if (ENV_N != 0u && P_ENV > 0.0 && P[i].pdf_bsdf > 0.0) {
+                float pe = P_ENV * env_pdf(rdir);
+                float pb = P[i].pdf_bsdf;
+                wgt = pb * pb / (pb * pb + pe * pe);
+            }
             vec4 L;
-            for (uint j = 0u; j < NL; j++) L[j] = T[j] * env_eval(rdir, lam[j]);
+            for (uint j = 0u; j < NL; j++) L[j] = wgt * T[j] * env_eval(rdir, lam[j]);
             accum(i, lam, L);
         }
         P[i].alive = 0u;
@@ -396,7 +448,7 @@ void shade(uint i) {
         float pb = P[i].pdf_bsdf;
         if (pb > 0.0) {
             uint li = uint(tri_light(tri));
-            float pl = (1.0 - P_SUN) * light_pmf(li) / sp.area * ht * ht / cos_front;
+            float pl = P_LIGHT * light_pmf(li) / sp.area * ht * ht / cos_front;
             w = pb * pb / (pb * pb + pl * pl);
         }
         vec4 L;
@@ -439,6 +491,27 @@ void shade(uint i) {
             set_ray(sr, org, wi, 0.0, 1e30);
             store_sray(i, sr);
         }
+    } else if (ENV_N != 0u && P_ENV > 0.0 && sel < P_SUN + P_ENV) {
+        float u0 = rnd(i, pass_, d1, 0u), u1 = rnd(i, pass_, d1, 1u), u2 = rnd(i, pass_, d1, 2u);
+        vec3 wi;
+        float e_pdf = 0.0;
+        if (env_sample(u0, u1, u2, wi, e_pdf)) {
+            float cos_s = dot(ns, wi);
+            if (cos_s > 0.0 && dot(n, wi) > 0.0) {
+                float pl = P_ENV * e_pdf;
+                if (pl > 0.0) {
+                    float pbs = cos_s / PI;
+                    float w = pl * pl / (pl * pl + pbs * pbs);
+                    vec4 L;
+                    for (uint j = 0u; j < NL; j++)
+                        L[j] = w * T[j] * kd[j] / PI * env_eval(wi, lam[j]) * cos_s / pl;
+                    S[i].L = L;
+                    S[i].valid = 1u;
+                    set_ray(sr, org, wi, 0.0, 1e30);
+                    store_sray(i, sr);
+                }
+            }
+        }
     } else if (pc.nlights > 0u) {
         float u0 = rnd(i, pass_, d1, 0u), u1 = rnd(i, pass_, d1, 1u), u2 = rnd(i, pass_, d1, 2u);
         uint lo = 0u, hi = pc.nlights - 1u;
@@ -456,7 +529,7 @@ void shade(uint i) {
         float cos_s = dot(ns, wi), cos_l = -dot(lng, wi);
         if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
             uint lb = mat(lt) * 16u;
-            float pl = (1.0 - P_SUN) * light_pmf(lo) / lp.area * dist2 / cos_l;
+            float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
             float pbs = cos_s / PI;
             float w = pl * pl / (pl * pl + pbs * pbs);
             vec4 L;

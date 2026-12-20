@@ -72,6 +72,41 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         k->env_off = (uint32_t)off; k->env_w = (uint32_t)s->env.w; k->env_h = (uint32_t)s->env.h;
         off += n;
     }
+    /* Importance table for sky NEE: texels weighted by mean radiance times
+     * solid angle. 1x1 (constant) skies stay on the BSDF-sampling path. */
+    if (s->env.data && (s->env.w > 1 || s->env.h > 1)) {
+        int ew = s->env.w, eh = s->env.h;
+        size_t n = (size_t)ew * (size_t)eh;
+        double *pref = (double *)malloc((n + 1) * sizeof(double));
+        float *cdf = (float *)malloc((n + 1) * sizeof(float));
+        double total = 0.0;
+        if (!pref || !cdf) { free(pref); free(cdf); spt_khost_free(o); return 0; }
+        pref[0] = 0.0;
+        double dphi = 2.0 * SPT_PI / (double)ew;
+        for (int y = 0; y < eh; y++) {
+            double c0 = cos(SPT_PI * (double)y / (double)eh);
+            double c1 = cos(SPT_PI * (double)(y + 1) / (double)eh);
+            double sa = dphi * (c0 - c1);
+            for (int x = 0; x < ew; x++) {
+                size_t p = (size_t)y * (size_t)ew + (size_t)x;
+                double mean = 0.0;
+                for (int b = 0; b < SPT_NB; b++) mean += s->env.data[p * SPT_NB + (size_t)b];
+                mean /= (double)SPT_NB;
+                if (mean > 0.0) total += mean * sa;
+                pref[p + 1] = total;
+            }
+        }
+        if (total > 0.0) {
+            for (size_t p = 0; p <= n; p++) cdf[p] = (float)(pref[p] / total);
+            cdf[n] = 1.0f;
+            o->env_cdf = cdf;
+            o->env_n = n;
+            k->env_cdf = cdf;
+            k->env_n = (uint32_t)n;
+        } else
+            free(cdf);
+        free(pref);
+    }
     if (s->sun.data) {
         memcpy(o->tex + off, s->sun.data, SPT_NB * sizeof(float));
         k->sun_off = (uint32_t)off;
@@ -80,7 +115,6 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         memcpy(k->sun_dir, s->sun_dir, sizeof k->sun_dir);
         double sh = sin(0.5 * (double)s->sun_half_angle);
         k->sun_omc = (float)(2.0 * sh * sh);
-        k->p_sun = s->nlights ? 0.5f : 1.0f;
     }
     for (int i = 0; i < SPT_NB; i++)
         for (int c = 0; c < 3; c++) o->cmf[i * 3 + c] = SP_CMF[i][c];
@@ -97,6 +131,14 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     k->tri_light = s->tri_light_index;
     k->cmf = o->cmf;
     k->nlights = (uint32_t)s->nlights;
+    {
+        int ns = s->sun.data != NULL, nl = s->nlights > 0, ne = o->env_n > 0;
+        int nstrat = ns + nl + ne;
+        float p = nstrat ? 1.0f / (float)nstrat : 0.0f;
+        k->p_sun = ns ? p : 0.0f;
+        k->p_env = ne ? p : 0.0f;
+        k->p_light = nl ? p : 0.0f;
+    }
     k->w = w;
     k->h = h;
     k->seed = seed;
@@ -119,6 +161,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
 void spt_khost_free(SptKHost *k) {
     free(k->mats);
     free(k->tex);
+    free(k->env_cdf);
     memset(k, 0, sizeof *k);
 }
 
