@@ -44,7 +44,8 @@ With `cuda` and `vk` the path state, rays, hits and accumulators stay in
 device memory for the whole render (device-local on Vulkan); only the final
 accumulators are read back. `spt_vk.c` includes `lightrt_c_vk.c`, as LightRT's
 own Vulkan tests do, to use its buffer and pipeline helpers and its
-`trace_bvh` pipeline. Each Vulkan dispatch is still its own submit and wait.
+`trace_bvh` pipeline. Each pass (raygen plus four dispatches per bounce,
+separated by compute barriers) is one command buffer and one submit.
 The SPIR-V is committed (`vk/spt_shade.spv.h`); after editing the shader run
 `vk/compile.sh` (needs `glslc`).
 
@@ -99,7 +100,7 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
    | --- | --- | --- | --- |
    | `cpu` (4 threads) | 2.1 s | – | – |
    | `cuda` | 1.3 s | 3.2e-9 | 0 |
-   | `vk` | 2.2 s | 2.2e-3 | 28 of 256 000 |
+   | `vk` | 1.0 s | 2.2e-3 | 28 of 256 000 |
 
    CUDA shading is built with `--fmad=false` and matches the host up to float
    summation order. Vulkan differs where the GPU's `sin`/`cos`/`sqrt` move a

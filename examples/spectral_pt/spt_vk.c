@@ -87,6 +87,25 @@ static int read_device(lrt_vk_engine *e, const vk_buffer *src, void *dst, size_t
     return ok;
 }
 
+/* Records one dispatch; with `barrier`, first waits for the previous
+ * dispatch's shader writes. Push constants are captured at record time. */
+static void record(VkCommandBuffer cb, const vk_pipeline *p, VkDescriptorSet set,
+                   const void *push, uint32_t push_size, uint32_t groups, int barrier) {
+    if (barrier) {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof mb);
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+    vkCmdDispatch(cb, groups, 1, 1);
+}
+
 static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
                      float *bands, int32_t *prim_mat) {
     VkRenderer *v = (VkRenderer *)rr;
@@ -209,20 +228,28 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     sp.tan_w = kh->k.cam.tan_w;
     const uint32_t G = (N + 63u) / 64u;
 
+    /* One command buffer and one submit per pass: raygen, then per bounce
+     * trace -> shade -> occlusion trace -> resolve, separated by
+     * compute-to-compute barriers. (One pass per submit, not the whole render,
+     * keeps each submit short enough for the driver's GPU watchdog.) */
     for (int pass = 0; ok && pass < spp; pass++) {
+        VkCommandBuffer cb = vk_cmd_begin(e);
+        if (cb == VK_NULL_HANDLE) { ok = 0; break; }
         sp.pass = (uint32_t)pass;
+        sp.depth = 0;
+        sp.write_pm = pass == 0;
         sp.mode = 0;
-        ok = vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
-        for (int d = 0; ok && d < depth; d++) {
+        record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 0);
+        for (int d = 0; d < depth; d++) {
             sp.depth = (uint32_t)d;
-            sp.write_pm = pass == 0;
-            ok = vk_dispatch(e, trace, set_trace, &tp, sizeof tp, G);
+            record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             sp.mode = 1;
-            ok = ok && vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
-            ok = ok && vk_dispatch(e, trace, set_occ, &tp, sizeof tp, G);
+            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
+            record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
             sp.mode = 2;
-            ok = ok && vk_dispatch(e, &v->shade, set_shade, &sp, sizeof sp, G);
+            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
         }
+        ok = vk_cmd_end_submit(e, cb);
     }
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
     ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
