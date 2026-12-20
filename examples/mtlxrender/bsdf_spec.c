@@ -25,18 +25,22 @@ static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, floa
     LbsWave w = spec_wave(s);
     float t = lbs_wave_mix(&s->lp, w, wo);
     if (!t) return spec_sample_local(s, wo, u, x, y, z, seed, nm, o);
-    u *= 1+t;
-    if (u < 1) {
-        if (!spec_sample_local(s, wo, u, x, y, z, seed, nm, o)) return 0;
+    if (u < 1-t) {
+        if (!spec_sample_local(s, wo, u/(1-t), x, y, z, seed, nm, o)) return 0;
+        float pdf = spec_wave_eval(s, wo, o->wi, nm, o->weight);
+        if (!(pdf > 0)) return 0;
+        o->pdf = pdf;
+        for (int i=0; i<3; i++) o->weight[i] /= pdf;
     } else {
+        u = (u-(1-t))/(t > 0 ? t : 1);
         wo = lb_normalize(wo);
         o->transmitted = 0;
         o->wi = lb_v(-wo.x,-wo.y,wo.z);
-        if (u < 1+t/2) {
+        if (u < .5f) {
             LbParams q;
             spec_lane_params(s, nm, &q);
             o->delta = 1;
-            o->pdf = t/(2*(1+t));
+            o->pdf = t*.5f;
             lbs_wave_terms_prepared(&s->lp, w, wo, o->wi, nm, NULL, o->weight, 0, &q);
             for (int i=0; i<3; i++) o->weight[i] /= o->pdf;
             return 1;

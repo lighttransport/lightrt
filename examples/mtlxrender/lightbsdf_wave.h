@@ -42,6 +42,7 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
     float vh = lb_clamp01(lb_dot(s.v,halfv));
     float old = c && vh > 0 ? cw*lb_schlick(s.f0c,vh)*lb_mask(s.ac,s.v,wi.x,wi.y,wi.z)
                            *lb_visible_d(s.ac,s.v,halfv)/(4*vh) : 0;
+    if (!delta) pdf *= 1-t;
     for (int i=0;i<3;i++) {
         float n = nm[lbs_dispersive(p)?0:i];
         float k = 2*LB_PI*h/n, r = l/n;
@@ -61,7 +62,7 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
         float wave = density*fminf(raw,fminf(b-d,bi-di));
         out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*wave : (1-t)*out[i]+t*wave;
     }
-    return pdf/(1+t);
+    return pdf;
 }
 
 static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
@@ -82,16 +83,19 @@ static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,flo
                                   float z,uint32_t seed,const float *nm,LbSample *o) {
     float t = lbs_wave_mix(p,w,v);
     if (!t) return lbs_sample(p,v,u,x,y,z,seed,nm,o);
-    u *= 1+t;
-    if (u < 1) {
-        if (!lbs_sample(p,v,u,x,y,z,seed,nm,o)) return 0;
+    if (u < 1-t) {
+        if (!lbs_sample(p,v,u/(1-t),x,y,z,seed,nm,o)) return 0;
+        o->pdf = lbs_wave_eval(p,w,v,o->wi,nm,o->weight);
+        if (!(o->pdf > 0)) return 0;
+        for (int i=0;i<3;i++) o->weight[i] /= o->pdf;
     } else {
+        u = (u-(1-t))/(t > 0 ? t : 1);
         v = lb_normalize(v);
         o->transmitted = 0;
         o->wi = lb_v(-v.x,-v.y,v.z);
-        if (u < 1+t/2) {
+        if (u < .5f) {
             o->delta = 1;
-            o->pdf = t/(2*(1+t));
+            o->pdf = t*.5f;
             lbs_wave_terms(p,w,v,o->wi,nm,NULL,o->weight);
             for (int i=0;i<3;i++) o->weight[i] /= o->pdf;
             return 1;
