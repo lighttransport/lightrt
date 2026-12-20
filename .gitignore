@@ -96,3 +96,8 @@ lightrt_bench_occ
 lightrt_c_*test*
 lightrt_spatial_query_test
 wasm/dist/
+lightrt_c_subd_test
+lightrt_c_subd_hip_test
+lightrt_c_subd_cuda_test
+lightrt_c_subd_vk_test
+lightrt_subd_lean_vectors_test
