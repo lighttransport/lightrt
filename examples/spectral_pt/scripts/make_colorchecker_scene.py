@@ -127,6 +127,34 @@ def norm(a):
     return tuple(x / l for x in a)
 
 
+def add_mesh(obj, path, height):
+    """Appends the triangles/polygons of an OBJ (positions only) with material
+    'mesh', scaled to `height` and standing on the chart's lower edge, 1.2 m
+    in front of it."""
+    verts, faces = [], []
+    with open(path) as f:
+        for line in f:
+            if line.startswith("v "):
+                verts.append(tuple(float(x) for x in line.split()[1:4]))
+            elif line.startswith("f "):
+                idx = []
+                for tok in line.split()[1:]:
+                    i = int(tok.split("/")[0])
+                    idx.append(i - 1 if i > 0 else len(verts) + i)
+                faces.append(idx)
+    lo = [min(v[k] for v in verts) for k in range(3)]
+    hi = [max(v[k] for v in verts) for k in range(3)]
+    s = height / (hi[1] - lo[1])
+    cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+    base = len(obj.v) + 1
+    for x, y, z in verts:
+        obj.v.append(((x - cx) * s, (y - lo[1]) * s - 2.4, (z - cz) * s + 1.2))
+    obj.lines.append("usemtl mesh")
+    for idx in faces:
+        obj.lines.append("f " + " ".join(str(base + i) for i in idx))
+    print(f"mesh {path.name}: {len(verts)} vertices, {len(faces)} faces")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -139,6 +167,12 @@ def main():
                     help="Ke_spectral_scale: peak spectral radiance (default 10)")
     ap.add_argument("--uniform-light", action="store_true",
                     help="replace the area light by an emissive dome (analytic check)")
+    ap.add_argument("--mesh", type=pathlib.Path,
+                    help="extra OBJ (e.g. a scanned model) placed in front of the chart")
+    ap.add_argument("--mesh-height", type=float, default=2.0,
+                    help="height of --mesh in metres (default 2.0)")
+    ap.add_argument("--mesh-patch", default="7.OR",
+                    help="ColorChecker patch whose reflectance the mesh uses (default 7.OR)")
     args = ap.parse_args()
 
     src = args.tinyexr / "data/colorchecker_spectral"
@@ -168,6 +202,11 @@ def main():
     flat_quad_z(obj, "backdrop", 0.0, 0.0, -0.5, 30.0, 30.0)
     mtl += ["newmtl backdrop", "Kd 0.5 0.5 0.5",
             "Kd_spectral 380 400 0.5 0.5", ""]
+
+    if args.mesh:
+        add_mesh(obj, args.mesh, args.mesh_height)
+        mtl += ["newmtl mesh", "Kd 0.7 0.35 0.1",
+                f"map_Kd_spectral colorchecker/{args.mesh_patch}.exr", ""]
 
     ke = f"Ke_spectral {fmt(start)} {fmt(step)} " + " ".join(fmt(v) for v in values)
     if args.uniform_light:
