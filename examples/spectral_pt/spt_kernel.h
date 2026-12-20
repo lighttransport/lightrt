@@ -3,13 +3,32 @@
  * CUDA backend. vk/spt_shade.comp is a line-for-line GLSL port: keep the two
  * in step.
  *
- * One path per pixel per pass. Per bounce:
- *   spt_k_raygen  (depth 0 only)  camera ray + path init
+ * One path at a time per pixel; a pixel whose path ends starts its next
+ * sample at once (path regeneration), until it has rendered spp samples, so
+ * long paths (subsurface walks) do not hold up the others. Per iteration:
+ *   spt_k_raygen  (once)  first camera ray of every pixel
  *   <closest-hit trace of rays>
  *   spt_k_shade   emission (MIS), NEE shadow ray, cosine bounce, roulette
  *   <occlusion trace of shadow rays>
- *   spt_k_resolve add unoccluded NEE, make dead paths' rays inert
- * Every pixel is owned by one invocation, so accumulation needs no atomics.
+ *   spt_k_resolve add unoccluded NEE; end paths at max_depth; start the
+ *                 pixel's next sample, or make its ray inert when it is done
+ * The host repeats the iteration until no pixel is alive. Random numbers are
+ * keyed by (pixel, sample, depth), so the image does not depend on how the
+ * iterations interleave. Every pixel is owned by one invocation, so
+ * accumulation needs no atomics.
+ *
+ * Subsurface media (SptMatK.sss): a path that crosses the smooth dielectric
+ * boundary into a medium does a random walk, one free flight per bounce
+ * iteration (the "closest hit" of a flight with tmax = the sampled distance
+ * is either the boundary or nothing, i.e. a scattering event). Distances are
+ * sampled from one hero lane's sigma_t, chosen uniformly, and weighted by the
+ * balance heuristic over the lanes (spectral MIS). Light leaving the medium
+ * is Fresnel-weighted at its actual angle and then leaves diffusely, so the
+ * exit point gets next-event estimation like a Lambertian surface of
+ * reflectance = the boundary-layer transmittance. Light that has crossed the
+ * interface inward is either scattered back by the boundary layer (a
+ * Lambertian reflection of reflectance br) or transmitted into the medium
+ * (times bt), chosen with probability pr = mean(br / (br + bt)).
  */
 #ifndef SPECTRAL_PT_KERNEL_H_
 #define SPECTRAL_PT_KERNEL_H_
@@ -39,10 +58,14 @@ typedef struct SptHit { float t, u, v; uint32_t prim_id; } SptHit;    /* == lrt_
 typedef struct SptPath {
     float T[SPT_NLAMBDA];
     float lam[SPT_NLAMBDA];
-    float pdf_bsdf; /* solid-angle pdf of the last bounce; 0 = camera ray */
-    uint32_t alive;
-    uint32_t pad[2];
-} SptPath; /* 12 words */
+    float pdf_bsdf; /* solid-angle pdf of the last bounce; 0 = camera ray or
+                       specular, so emission is taken without MIS */
+    uint32_t alive;  /* 1 until the pixel has rendered all its samples */
+    uint32_t medium; /* 0 = outside, else 1 + material of the medium the path is in */
+    uint32_t sample; /* sample index of the current path */
+    uint32_t depth;  /* events so far on the current path */
+    uint32_t pad[3];
+} SptPath; /* 16 words */
 
 typedef struct SptShadow {
     float L[SPT_NLAMBDA];
@@ -50,12 +73,19 @@ typedef struct SptShadow {
     uint32_t pad[3];
 } SptShadow; /* 8 words */
 
-/* A spectral texture is w*h texels of SPT_NB floats at tex[off]. */
+/* A spectral texture is w*h texels of SPT_NB floats at tex[off]. A medium
+ * (sss != 0) has 1x1 spectra sigma_a, sigma_s [scene unit^-1] and the
+ * boundary layer's transmittance and diffuse reflectance at sa_off, ss_off,
+ * bt_off, br_off. */
 typedef struct SptMatK {
     uint32_t kd_off, kd_w, kd_h;
     uint32_t ke_off, ke_w, ke_h;
-    uint32_t emissive, pad;
-} SptMatK; /* 8 words */
+    uint32_t emissive, sss;
+    uint32_t sa_off, ss_off, bt_off;
+    float eta, g;
+    uint32_t br_off;
+    uint32_t pad[2];
+} SptMatK; /* 16 words */
 
 typedef struct SptCamK {
     float eye[3], fwd[3], right[3], up[3];
@@ -84,6 +114,7 @@ typedef struct SptKScene {
     float p_sun;     /* probability that NEE samples the sun, not an area light */
     uint32_t w, h;
     uint32_t seed;
+    uint32_t spp, max_depth;
     float eps;
     SptCamK cam;
 } SptKScene;
@@ -197,12 +228,83 @@ SPT_FN void spt_frame(const float *n, float *tx, float *ty) {
     spt_cross(ty, n, tx);
 }
 
+/* Unpolarised Fresnel reflectance for incidence cosine ci > 0 going from
+ * index ni to nt. */
+SPT_FN float spt_fresnel(float ci, float ni, float nt) {
+    float e = ni / nt, st2 = e * e * fmaxf(0.0f, 1.0f - ci * ci);
+    if (st2 >= 1.0f) return 1.0f;
+    float ct = sqrtf(1.0f - st2);
+    float rs = (ni * ci - nt * ct) / (ni * ci + nt * ct);
+    float rp = (nt * ci - ni * ct) / (nt * ci + ni * ct);
+    return 0.5f * (rs * rs + rp * rp);
+}
+
+/* sigma_a, sigma_s of a medium at nm */
+SPT_FN void spt_medium(const SptKScene *s, const SptMatK *m, float nm, float *sa, float *ss) {
+    *sa = spt_tex(s->tex, m->sa_off, 1u, 1u, 0.0f, 0.0f, nm);
+    *ss = spt_tex(s->tex, m->ss_off, 1u, 1u, 0.0f, 0.0f, nm);
+}
+
+/* Free-flight distance from the sigma_t of one lane chosen uniformly. */
+SPT_FN float spt_flight(const SptKScene *s, const SptMatK *m, const float *lam, float u0,
+                        float u1) {
+    int k = (int)(u0 * (float)SPT_NLAMBDA);
+    if (k > SPT_NLAMBDA - 1) k = SPT_NLAMBDA - 1;
+    float sa, ss;
+    spt_medium(s, m, lam[k], &sa, &ss);
+    float st = sa + ss;
+    return st > 0.0f ? -logf(fmaxf(1.0f - u1, 1e-30f)) / st : 1e30f;
+}
+
+/* Offset for a point just inside a medium: s->eps, but at most a thousandth
+ * of the mean free path (s->eps is sized for the scene, and a start that deep
+ * would shorten the walks near the surface). */
+SPT_FN float spt_medium_eps(const SptKScene *s, const SptMatK *m, const float *lam) {
+    float sa, ss;
+    spt_medium(s, m, lam[0], &sa, &ss);
+    return sa + ss > 0.0f ? fminf(s->eps, 1e-3f / (sa + ss)) : s->eps;
+}
+
+/* Henyey-Greenstein direction about unit d. */
+SPT_FN void spt_hg(float g, const float *d, float u1, float u2, float *o) {
+    float ct;
+    if (fabsf(g) < 1e-3f) ct = 1.0f - 2.0f * u1;
+    else {
+        float q = (1.0f - g * g) / (1.0f - g + 2.0f * g * u1);
+        ct = (1.0f + g * g - q * q) / (2.0f * g);
+    }
+    ct = fminf(fmaxf(ct, -1.0f), 1.0f);
+    float st = sqrtf(fmaxf(0.0f, 1.0f - ct * ct)), ph = 2.0f * SPT_PI * u2;
+    float tx[3], ty[3];
+    spt_frame(d, tx, ty);
+    for (int c = 0; c < 3; c++) o[c] = st * cosf(ph) * tx[c] + st * sinf(ph) * ty[c] + ct * d[c];
+    spt_normalize(o);
+}
+
+SPT_FN void spt_set_ray(SptRay *r, const float *o, const float *d, float tmax) {
+    for (int c = 0; c < 3; c++) { r->org[c] = o[c]; r->dir[c] = d[c]; }
+    r->tmin = 0.0f;
+    r->tmax = tmax;
+}
+
+/* Russian roulette on the largest lane throughput (q <= qmax). Returns 0 if killed. */
+SPT_FN int spt_roulette(SptPath *p, float u, float qmax) {
+    float q = 0.0f;
+    for (int j = 0; j < SPT_NLAMBDA; j++) q = fmaxf(q, p->T[j]);
+    q = fminf(q, qmax);
+    if (q >= 1.0f) return 1;
+    if (u >= q) return 0;
+    for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] /= q;
+    return 1;
+}
+
 /* ---- kernels --------------------------------------------------------------- */
-SPT_FN void spt_k_raygen(const SptKScene *s, uint32_t i, uint32_t pass,
-                         SptPath *P, SptRay *rays) {
-    uint32_t px = i % s->w, py = i / s->w;
-    SptPath *p = &P[i];
+/* Starts the path of sample p->sample of pixel i. */
+SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r) {
+    uint32_t px = i % s->w, py = i / s->w, pass = p->sample;
     p->alive = 1u;
+    p->depth = 0u;
+    p->medium = 0u;
     p->pdf_bsdf = 0.0f;
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
@@ -213,7 +315,6 @@ SPT_FN void spt_k_raygen(const SptKScene *s, uint32_t i, uint32_t pass,
     float sx = ((float)px + spt_rnd(i, pass, 0u, 1u, s->seed)) / (float)s->w;
     float sy = ((float)py + spt_rnd(i, pass, 0u, 2u, s->seed)) / (float)s->h;
     float a = (2.0f * sx - 1.0f) * s->cam.tan_w, b = (1.0f - 2.0f * sy) * s->cam.tan_h;
-    SptRay *r = &rays[i];
     for (int c = 0; c < 3; c++) {
         r->org[c] = s->cam.eye[c];
         r->dir[c] = s->cam.fwd[c] + a * s->cam.right[c] + b * s->cam.up[c];
@@ -223,11 +324,16 @@ SPT_FN void spt_k_raygen(const SptKScene *s, uint32_t i, uint32_t pass,
     r->tmax = 1e30f;
 }
 
-/* prim_mat (optional): material of the primary hit, written at depth 0. */
-SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
-                        uint32_t depth, SptPath *P, SptRay *rays, const SptHit *hits,
-                        SptRay *srays, SptShadow *S, float *xyz, float *bands,
-                        int32_t *prim_mat) {
+SPT_FN void spt_k_raygen(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays) {
+    P[i].sample = 0u;
+    if (s->spp == 0u) { P[i].alive = 0u; spt_inert(&rays[i]); return; }
+    spt_start_path(s, i, &P[i], &rays[i]);
+}
+
+/* prim_mat (optional): material of the primary hit of sample 0. */
+SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays,
+                        const SptHit *hits, SptRay *srays, SptShadow *S, float *xyz,
+                        float *bands, int32_t *prim_mat) {
     SptPath *p = &P[i];
     SptShadow *sh = &S[i];
     sh->valid = 0u;
@@ -236,8 +342,62 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     sr->dir[2] = 1.0f;
     spt_inert(sr);
     if (!p->alive) return;
+    const uint32_t pass = p->sample, depth = p->depth++;
     const SptHit *h = &hits[i];
-    if (h->prim_id == SPT_NO_HIT) {
+    SptRay *r = &rays[i];
+    uint32_t d1 = depth + 1u;
+    /* inside a medium: the flight ended in a scattering event (no hit) or at
+     * the boundary */
+    int exiting = 0;
+    float n_ex[3] = {0.0f, 0.0f, 0.0f}, bt[SPT_NLAMBDA];
+    if (p->medium) {
+        const SptMatK *mm = &s->mats[p->medium - 1u];
+        int scatter = h->prim_id == SPT_NO_HIT;
+        float dist = scatter ? r->tmax : h->t;
+        float st[SPT_NLAMBDA], ss[SPT_NLAMBDA], tr[SPT_NLAMBDA], pm = 0.0f;
+        for (int j = 0; j < SPT_NLAMBDA; j++) {
+            float sa;
+            spt_medium(s, mm, p->lam[j], &sa, &ss[j]);
+            st[j] = sa + ss[j];
+            tr[j] = expf(-st[j] * dist);
+            pm += (scatter ? st[j] * tr[j] : tr[j]) / (float)SPT_NLAMBDA;
+        }
+        for (int j = 0; j < SPT_NLAMBDA; j++)
+            p->T[j] = pm > 0.0f ? p->T[j] * (scatter ? ss[j] * tr[j] : tr[j]) / pm : 0.0f;
+        if (!spt_roulette(p, spt_rnd(i, pass, d1, 10u, s->seed), 1.0f)) {
+            p->alive = 0u; spt_inert(r); return;
+        }
+        float u0 = spt_rnd(i, pass, d1, 0u, s->seed), u7 = spt_rnd(i, pass, d1, 7u, s->seed);
+        if (scatter) {
+            float pos[3], wo[3];
+            for (int c = 0; c < 3; c++) pos[c] = r->org[c] + r->dir[c] * dist;
+            spt_hg(mm->g, r->dir, spt_rnd(i, pass, d1, 3u, s->seed),
+                   spt_rnd(i, pass, d1, 4u, s->seed), wo);
+            spt_set_ray(r, pos, wo, spt_flight(s, mm, p->lam, u0, u7));
+            return;
+        }
+        SptSurf sb;
+        spt_surf(s, h->prim_id, h->u, h->v, &sb);
+        float no[3] = {sb.ng[0], sb.ng[1], sb.ng[2]};
+        spt_normalize(no);
+        float ci = spt_dot(no, r->dir);
+        if (ci < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; ci = -ci; }
+        if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, mm->eta, 1.0f)) {
+            /* internal reflection */
+            float o[3], wr[3], em = spt_medium_eps(s, mm, p->lam);
+            for (int c = 0; c < 3; c++) {
+                o[c] = sb.p[c] - no[c] * em;
+                wr[c] = r->dir[c] - 2.0f * ci * no[c];
+            }
+            spt_set_ray(r, o, wr, spt_flight(s, mm, p->lam, u0, u7));
+            return;
+        }
+        exiting = 1;
+        for (int c = 0; c < 3; c++) n_ex[c] = no[c];
+        for (int j = 0; j < SPT_NLAMBDA; j++)
+            bt[j] = spt_tex(s->tex, mm->bt_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+        p->medium = 0u;
+    } else if (h->prim_id == SPT_NO_HIT) {
         /* escaped: environment (it holds no sun, so no MIS is needed) */
         if (s->env_w) {
             float L[SPT_NLAMBDA];
@@ -249,10 +409,9 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
         spt_inert(&rays[i]);
         return;
     }
-    SptRay *r = &rays[i];
     uint32_t tri = h->prim_id;
     const SptMatK *m = &s->mats[s->mat[tri]];
-    if (depth == 0u && prim_mat) prim_mat[i] = (int32_t)s->mat[tri];
+    if (depth == 0u && pass == 0u && prim_mat) prim_mat[i] = (int32_t)s->mat[tri];
     SptSurf sp;
     spt_surf(s, tri, h->u, h->v, &sp);
     float ng[3] = {sp.ng[0], sp.ng[1], sp.ng[2]};
@@ -260,8 +419,54 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     float cos_front = -spt_dot(ng, r->dir);
     float *pxyz = xyz + i * 3u, *pbands = bands + i * (uint32_t)SPT_NBANDS;
 
+    /* entering a medium: Fresnel reflection or refraction through the
+     * boundary layer */
+    if (!exiting && m->sss) {
+        float no[3] = {ng[0], ng[1], ng[2]}, ci = cos_front;
+        if (ci < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; ci = -ci; }
+        float o[3], w2[3], br[SPT_NLAMBDA], tb[SPT_NLAMBDA], pr = 0.0f;
+        for (int j = 0; j < SPT_NLAMBDA; j++) {
+            br[j] = spt_tex(s->tex, m->br_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+            tb[j] = spt_tex(s->tex, m->bt_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+            if (br[j] + tb[j] > 0.0f) pr += br[j] / (br[j] + tb[j]) / (float)SPT_NLAMBDA;
+        }
+        pr = fminf(pr, 0.95f);
+        if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, 1.0f, m->eta)) {
+            for (int c = 0; c < 3; c++) {
+                o[c] = sp.p[c] + no[c] * s->eps;
+                w2[c] = r->dir[c] + 2.0f * ci * no[c];
+            }
+            spt_set_ray(r, o, w2, 1e30f);
+            p->pdf_bsdf = 0.0f; /* specular: emission is taken without MIS */
+        } else if (pr > 0.0f && spt_rnd(i, pass, d1, 8u, s->seed) < pr) {
+            /* scattered back by the boundary layer: a Lambertian of br / pr */
+            exiting = 1;
+            for (int c = 0; c < 3; c++) n_ex[c] = no[c];
+            for (int j = 0; j < SPT_NLAMBDA; j++) bt[j] = br[j] / pr;
+        } else {
+            float e = 1.0f / m->eta, ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ci * ci)));
+            float em = spt_medium_eps(s, m, p->lam);
+            for (int c = 0; c < 3; c++) {
+                o[c] = sp.p[c] - no[c] * em;
+                w2[c] = e * r->dir[c] + (e * ci - ct) * no[c];
+            }
+            spt_normalize(w2);
+            for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= tb[j] / (1.0f - pr);
+            p->medium = s->mat[tri] + 1u;
+            spt_set_ray(r, o, w2,
+                        spt_flight(s, m, p->lam, spt_rnd(i, pass, d1, 0u, s->seed),
+                                   spt_rnd(i, pass, d1, 7u, s->seed)));
+        }
+        if (!exiting) {
+            if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 10u, s->seed), 0.95f)) {
+                p->alive = 0u; spt_inert(r);
+            }
+            return;
+        }
+    }
+
     /* emission hit by the path (front face only), MIS against NEE */
-    if (m->emissive && cos_front > 0.0f) {
+    if (!exiting && m->emissive && cos_front > 0.0f) {
         float w = 1.0f;
         if (p->pdf_bsdf > 0.0f) {
             uint32_t li = (uint32_t)s->tri_light[tri];
@@ -275,19 +480,20 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
         spt_accum(s->cmf, pxyz, pbands, p->lam, L);
     }
 
-    /* two-sided Lambertian */
+    /* two-sided Lambertian; a medium's exit point is one of reflectance bt */
     float n[3] = {ng[0], ng[1], ng[2]};
     if (cos_front < 0.0f) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+    if (exiting) for (int c = 0; c < 3; c++) n[c] = n_ex[c];
     float kd[SPT_NLAMBDA], kmax = 0.0f;
     for (int j = 0; j < SPT_NLAMBDA; j++) {
-        kd[j] = fminf(fmaxf(spt_tex(s->tex, m->kd_off, m->kd_w, m->kd_h, sp.uv[0],
-                                    sp.uv[1], p->lam[j]), 0.0f), 1.0f);
+        kd[j] = exiting ? bt[j]
+                        : fminf(fmaxf(spt_tex(s->tex, m->kd_off, m->kd_w, m->kd_h, sp.uv[0],
+                                              sp.uv[1], p->lam[j]), 0.0f), 1.0f);
         kmax = fmaxf(kmax, kd[j]);
     }
     if (kmax <= 0.0f) { p->alive = 0u; spt_inert(r); return; }
     float org[3];
     for (int c = 0; c < 3; c++) org[c] = sp.p[c] + n[c] * s->eps;
-    uint32_t d1 = depth + 1u;
 
     /* next-event estimation: the sun with probability p_sun (uniform cone),
      * else an area light by power, point uniform on the triangle */
@@ -366,23 +572,31 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     r->tmax = 1e30f;
     p->pdf_bsdf = lz / SPT_PI;
     for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= kd[j]; /* f cos / pdf */
-    if (depth >= 2u) {
-        float q = 0.0f;
-        for (int j = 0; j < SPT_NLAMBDA; j++) q = fmaxf(q, p->T[j]);
-        q = fminf(q, 0.95f);
-        if (spt_rnd(i, pass, d1, 5u, s->seed) >= q) p->alive = 0u;
-        else for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] /= q;
-    }
+    if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))
+        p->alive = 0u;
     if (p->pdf_bsdf <= 0.0f) p->alive = 0u;
     if (!p->alive) spt_inert(r);
 }
 
-/* occ[i]: nonzero if the shadow ray is blocked. */
-SPT_FN void spt_k_resolve(const SptKScene *s, uint32_t i, const SptPath *P,
-                          const SptShadow *S, uint32_t blocked, float *xyz,
-                          float *bands) {
+/* occ[i]: nonzero if the shadow ray is blocked. Returns 1 while the pixel
+ * still has a path to trace. */
+SPT_FN uint32_t spt_k_resolve(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays,
+                              const SptShadow *S, uint32_t blocked, float *xyz,
+                              float *bands) {
+    SptPath *p = &P[i];
     if (S[i].valid && !blocked)
-        spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, P[i].lam, S[i].L);
+        spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, S[i].L);
+    if (p->sample >= s->spp) return 0u; /* done: alive is already 0 */
+    if (p->alive && p->depth < s->max_depth) return 1u;
+    /* the path ended: next sample, or done */
+    p->sample++;
+    if (p->sample < s->spp) {
+        spt_start_path(s, i, p, &rays[i]);
+        return 1u;
+    }
+    p->alive = 0u;
+    spt_inert(&rays[i]);
+    return 0u;
 }
 
 #endif

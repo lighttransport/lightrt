@@ -154,6 +154,19 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
         else if (ok && (ke[0] > 0 || ke[1] > 0 || ke[2] > 0))
             ok = tex_flat(&d->ke, ke);
         d->emissive = d->ke.data != NULL && tex_mean(&d->ke) > 0.0f;
+        if (ok && sm.has_sss) {
+            double one_v[2] = {1.0, 1.0};
+            tobj_spectrum one = {380.0, 400.0, one_v, 2};
+            d->sss = 1;
+            d->eta = m->ior > 0.0f ? m->ior : 1.0f;
+            d->g = (float)sm.sss_g;
+            ok = tex_const(&d->sigma_a, &sm.sss_sigma_a, sm.sss_unit_m) &&
+                 tex_const(&d->sigma_s, &sm.sss_sigma_s, sm.sss_unit_m) &&
+                 tex_const(&d->boundary_t, sm.sss_boundary_t.values ? &sm.sss_boundary_t : &one,
+                           1.0) &&
+                 tex_const(&d->boundary_r, sm.sss_boundary_r.values ? &sm.sss_boundary_r : &one,
+                           sm.sss_boundary_r.values ? 1.0 : 0.0);
+        }
         tobj_spectral_material_free(&sm);
     }
     if (ok) {
@@ -280,7 +293,19 @@ int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen) {
     s->sun_half_angle = 0.004654793f;
     while (ok && fgets(line, sizeof line, f)) {
         float a, b, c;
-        if (sscanf(line, "envmap %4095s", file) == 1) {
+        if (!strncmp(line, "env_constant ", 13)) {
+            /* a uniform sky: one inline spectrum, "<start_nm> <step_nm> v0 v1 ..." */
+            tobj_spectrum sp;
+            tobj_spectral_error se;
+            free(s->env.data);
+            s->env.data = NULL;
+            ok = tobj_spectrum_parse(line + 13, &sp, &se);
+            if (ok) {
+                ok = tex_const(&s->env, &sp, 1.0);
+                free(sp.values);
+            } else
+                snprintf(err, errlen, "%s: env_constant: %s", path, se.message);
+        } else if (sscanf(line, "envmap %4095s", file) == 1) {
             free(s->env.data);
             ok = tex_exr(&s->env, dir, file, 1.0, err, errlen);
         } else if (sscanf(line, "sun_dir %f %f %f", &a, &b, &c) == 3) {
@@ -313,6 +338,10 @@ void spt_scene_free(SptScene *s) {
     for (size_t i = 0; s->mats && i < s->nmats; i++) {
         free(s->mats[i].kd.data);
         free(s->mats[i].ke.data);
+        free(s->mats[i].sigma_a.data);
+        free(s->mats[i].sigma_s.data);
+        free(s->mats[i].boundary_t.data);
+        free(s->mats[i].boundary_r.data);
     }
     free(s->mats);
     free(s->verts);

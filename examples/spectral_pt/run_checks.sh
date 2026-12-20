@@ -61,4 +61,24 @@ if [ -x "$BAKE" ] && [ -f "$DAT" ]; then
 else
     echo "skip: sun-sky check (run sky/fetch_prague.sh and make sky)"
 fi
+# 4. subsurface random walk: a thick slab of an index-matched isotropic medium
+#    (albedo 0.5 .. 0.995 across the spectrum) under a constant sky must
+#    return 1 - H(1) sqrt(1 - a) (Chandrasekhar) on every backend (< 1 % RMS)
+SKIN_MTL="$(dirname "$BIN")/skin_mtl"
+[ -x "$SKIN_MTL" ] || SKIN_MTL="$HERE/build/skin_mtl"
+if [ -x "$SKIN_MTL" ]; then
+    python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/sss" --check-exact \
+        --skin-mtl "$SKIN_MTL"
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/sss/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            "$BIN" "$OUT/sss/skin.obj" --w 96 --h 96 --spp 128 --depth 4096 --backend "$be" \
+                --out "$OUT/sss_$be" --check-sss
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: subsurface check (make skin)"
+fi
 echo "all checks passed"

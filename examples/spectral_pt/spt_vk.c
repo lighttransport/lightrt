@@ -12,10 +12,10 @@
 #include "spt.h"
 #include "vk/spt_shade.spv.h"
 
-#define SHADE_BINDINGS 11
+#define SHADE_BINDINGS 12
 
 typedef struct ShadePush {
-    uint32_t mode, pass, depth, w, h, seed, nlights, write_pm;
+    uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
     float eps;
     float eye[3], fwd[3], right[3], up[3];
     float tan_h, tan_w;
@@ -40,7 +40,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                      (size_t)SPT_NB * 3};
     const float *fsrc[7] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
                             kh->k.light_pmf, kh->k.tri_light, kh->cmf};
-    size_t usz[3] = {kh->ntris, kh->nmats * 8, nl};
+    size_t usz[3] = {kh->ntris, kh->nmats * 16, nl};
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
     for (int i = 0; i < 7; i++) *nf += fsz[i];
@@ -156,7 +156,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     ok = pack_scene(kh, &sf, &nf, &su, &nu);
 
     enum { B_NODES, B_BLOCKS, B_WV, B_SF, B_SU, B_PATHS, B_RAYS, B_HITS, B_SRAYS,
-           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_COUNT };
+           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_COUNT };
     vk_buffer b[B_COUNT];
     memset(b, 0, sizeof b);
     size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
@@ -168,7 +168,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * sizeof(SptHit), (VkDeviceSize)N * sizeof(SptRay),
         (VkDeviceSize)N * sizeof(SptShadow), (VkDeviceSize)N * sizeof(SptHit),
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
-        (VkDeviceSize)N * sizeof(int32_t)};
+        (VkDeviceSize)N * sizeof(int32_t), 4u};
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
      * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
@@ -208,7 +208,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         vk_buffer ob[5] = {b[B_NODES], b[B_BLOCKS], b[B_SRAYS], b[B_OCC], b[B_WV]};
         vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
                                         b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
-                                        b[B_BANDS], b[B_PM]};
+                                        b[B_BANDS], b[B_PM], b[B_ALIVE]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
              vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
              vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade);
@@ -237,31 +237,45 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     sp.tan_w = kh->k.cam.tan_w;
     const uint32_t G = (N + 63u) / 64u;
 
-    /* The whole render is one command buffer and one submit: per pass,
-     * raygen, then per bounce trace -> shade -> occlusion trace -> resolve,
-     * every dispatch after the first behind a compute-to-compute barrier.
-     * Push constants are captured at record time, so sp/tp can change between
-     * records. A long render is one long submit: on a GPU that also drives a
-     * display, the driver's watchdog may reset it. */
-    VkCommandBuffer cb = ok ? vk_cmd_begin(e) : VK_NULL_HANDLE;
-    ok = ok && cb != VK_NULL_HANDLE;
-    for (int pass = 0; ok && pass < spp; pass++) {
-        sp.pass = (uint32_t)pass;
-        sp.depth = 0;
-        sp.write_pm = pass == 0;
-        sp.mode = 0;
-        record(cb, &v->shade, set_shade, &sp, sizeof sp, G, pass > 0);
-        for (int d = 0; d < depth; d++) {
-            sp.depth = (uint32_t)d;
+    /* Path regeneration: a pixel starts its next sample as soon as its path
+     * ends, so the number of iterations is not known in advance. Each submit
+     * records CHUNK iterations (trace -> shade -> occlusion trace -> resolve,
+     * every dispatch behind a compute-to-compute barrier); the last resolve
+     * of a chunk counts the pixels still tracing, read back after the submit.
+     * The first submit also does raygen. Push constants are captured at record
+     * time. A chunk is short, so the driver's watchdog is not a concern. */
+    enum { CHUNK = 64 };
+    sp.spp = (uint32_t)spp;
+    sp.max_depth = (uint32_t)depth;
+    sp.write_pm = prim_mat != NULL;
+    for (int chunk = 0; ok; chunk++) {
+        VkCommandBuffer cb = vk_cmd_begin(e);
+        ok = cb != VK_NULL_HANDLE;
+        if (!ok) break;
+        vkCmdFillBuffer(cb, b[B_ALIVE].buf, 0, VK_WHOLE_SIZE, 0u);
+        VkMemoryBarrier fb;
+        memset(&fb, 0, sizeof fb);
+        fb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, NULL, 0, NULL);
+        if (chunk == 0) {
+            sp.mode = 0;
+            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 0);
+        }
+        for (int it = 0; it < CHUNK; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             sp.mode = 1;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
-            sp.mode = 2;
+            sp.mode = it == CHUNK - 1 ? 3 : 2;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
         }
+        uint32_t alive = 0;
+        ok = vk_cmd_end_submit(e, cb) && read_device(e, &b[B_ALIVE], &alive, sizeof alive);
+        if (alive == 0) break;
     }
-    if (ok) ok = vk_cmd_end_submit(e, cb);
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
     ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
          read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&

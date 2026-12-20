@@ -192,6 +192,109 @@ static int check_sunsky(const SptScene *s, const float *bands, const int32_t *pm
     return rel < 0.01;
 }
 
+/* Chandrasekhar's H-function of isotropic scattering at mu, single-scattering
+ * albedo a: 1/H(mu) = sqrt(1 - a) + a/2 int_0^1 mu' H(mu') / (mu + mu') dmu',
+ * iterated on 64-point Gauss-Legendre nodes. */
+static double h_function(double a, double mu) {
+    enum { NG = 64 };
+    static double x[NG], wt[NG];
+    if (wt[0] == 0.0) {
+        for (int i = 0; i < NG; i++) { /* Legendre roots on [0, 1] by Newton */
+            double z = cos(SPT_PI * (i + 0.75) / (NG + 0.5)), dp = 1.0;
+            for (int it = 0; it < 100; it++) {
+                double p0 = 1.0, p1 = z;
+                for (int k = 2; k <= NG; k++) {
+                    double p2 = ((2.0 * k - 1.0) * z * p1 - (k - 1.0) * p0) / k;
+                    p0 = p1; p1 = p2;
+                }
+                dp = NG * (z * p1 - p0) / (z * z - 1.0);
+                double dz = p1 / dp;
+                z -= dz;
+                if (fabs(dz) < 1e-15) break;
+            }
+            x[i] = 0.5 * (z + 1.0);
+            wt[i] = 1.0 / ((1.0 - z * z) * dp * dp);
+        }
+    }
+    double H[NG], sq = sqrt(1.0 - a);
+    for (int i = 0; i < NG; i++) H[i] = 1.0;
+    for (int it = 0; it < 2000; it++) {
+        double md = 0.0;
+        for (int i = 0; i < NG; i++) {
+            double sacc = 0.0;
+            for (int j = 0; j < NG; j++) sacc += wt[j] * x[j] * H[j] / (x[i] + x[j]);
+            double hn = 1.0 / (sq + 0.5 * a * sacc);
+            md = fmax(md, fabs(hn - H[i]));
+            H[i] = hn;
+        }
+        if (md < 1e-13) break;
+    }
+    double sacc = 0.0;
+    for (int j = 0; j < NG; j++) sacc += wt[j] * x[j] * H[j] / (mu + x[j]);
+    return 1.0 / (sq + 0.5 * a * sacc);
+}
+
+/* With a constant sky L_e and a thick, wide slab of a medium seen straight
+ * down, the slab returns L_e times its directional albedo at normal incidence:
+ *   exact   index-matched (Ni 1), isotropic, no boundary layer: 1 - H(1)
+ *           sqrt(1 - a), a = sigma_s / sigma_t (Chandrasekhar)
+ *   skin    otherwise F(0) + A with F(0) = ((eta - 1) / (eta + 1))^2 and A the
+ *           material's Kd_spectral (skin_mtl writes the skin model's closed
+ *           form there, a fit to Monte Carlo with other optics: a looser
+ *           tolerance)
+ * Mean band radiance over the pixels of the medium material. */
+static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, int w, int h,
+                     int spp) {
+    int32_t mid = -1;
+    for (size_t i = 0; i < s->nmats; i++)
+        if (s->mats[i].sss) mid = (int32_t)i;
+    if (mid < 0 || !s->env.data || s->env.w != 1 || s->env.h != 1) {
+        fprintf(stderr, "check-sss: needs a medium and an env_constant sky\n");
+        return 0;
+    }
+    const SptMaterial *m = &s->mats[mid];
+    double f0 = (m->eta - 1.0) / (m->eta + 1.0);
+    f0 *= f0;
+    int exact = fabsf(m->eta - 1.0f) < 1e-6f && fabsf(m->g) < 1e-3f;
+    for (int b = 0; b < SPT_NB; b++)
+        exact = exact && m->boundary_t.data[b] == 1.0f && m->boundary_r.data[b] == 0.0f;
+    double tol = exact ? 0.01 : 0.10;
+    double acc[NBANDS] = {0};
+    size_t cnt = 0;
+    for (int i = 0; i < w * h; i++) {
+        if (pm[i] != mid) continue;
+        for (int b = 0; b < NBANDS; b++) acc[b] += bands[(size_t)i * NBANDS + (size_t)b];
+        cnt++;
+    }
+    if (!cnt) { fprintf(stderr, "check-sss: no medium pixels\n"); return 0; }
+    double num = 0, den = 0, maxrel = 0;
+    for (int b = 0; b < NBANDS; b++) {
+        double le = 0.5 * (s->env.data[b] + s->env.data[b + 1]);
+        double a;
+        if (exact) { /* mean of the two band edges, as for the other references */
+            a = 0.0;
+            for (int e = b; e <= b + 1; e++) {
+                double st = (double)m->sigma_a.data[e] + m->sigma_s.data[e];
+                double al = st > 0.0 ? m->sigma_s.data[e] / st : 0.0;
+                a += 0.5 * (1.0 - h_function(al, 1.0) * sqrt(1.0 - al));
+            }
+        } else
+            a = 0.5 * (m->kd.data[b] + m->kd.data[b + 1]);
+        double ref = le * (f0 + a), got = acc[b] / (double)cnt / spp;
+        num += (got - ref) * (got - ref);
+        den += ref * ref;
+        if (ref > 0) maxrel = fmax(maxrel, fabs(got - ref) / ref);
+        if (b % 8 == 0)
+            printf("  %5.1f nm  rendered %.5f  expected %.5f (F0 %.4f + %s %.5f)\n",
+                   382.5 + 5.0 * b, got / le, ref / le, f0, exact ? "1 - H sqrt(1-a)" : "albedo",
+                   a);
+    }
+    double rel = sqrt(num / (den > 0 ? den : 1));
+    printf("check-sss (%s): %zu pixels, rel RMS %.4f, max rel %.4f (tolerance %.3f)\n",
+           exact ? "exact, Chandrasekhar H" : "skin closed form", cnt, rel, maxrel, tol);
+    return rel < tol;
+}
+
 static int diff_exr(const char *a, const char *b) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
@@ -249,6 +352,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--out") && more) outp = argv[++i];
         else if (!strcmp(a, "--check-uniform")) check = 1;
         else if (!strcmp(a, "--check-sunsky")) check = 2;
+        else if (!strcmp(a, "--check-sss")) check = 3;
         else if (!strcmp(a, "--env") && more) envfile = argv[++i];
         else if (!strcmp(a, "--auto-exposure")) auto_exp = 1;
         else if (a[0] != '-' && !obj) obj = a;
@@ -259,7 +363,7 @@ int main(int argc, char **argv) {
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--out prefix] [--check-uniform|--check-sunsky] [--env file.env]\n"
+                "       [--out prefix] [--check-uniform|--check-sunsky|--check-sss] [--env file.env]\n"
                 "       [--auto-exposure]\n"
                 "       spectral_pt --diff a.exr b.exr\n");
         return 2;
@@ -336,10 +440,15 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s.exr", outp);
     int ok = write_exr(path, bands, o.w, o.h, o.spp);
     printf("%s %s\n", ok ? "wrote" : "FAILED to write", path);
-    if (auto_exp) {   /* mean Y of the image -> 0.18 */
+    if (auto_exp) {   /* mean Y of the image -> 0.18, emitters seen directly excluded */
         double ysum = 0.0;
-        for (size_t i = 0; i < npix; i++) ysum += xyz[i * 3 + 1];
-        double ymean = ysum / (double)npix / o.spp / SP_YBAR_INTEGRAL;
+        size_t ny = 0;
+        for (size_t i = 0; i < npix; i++) {
+            if (pm[i] >= 0 && scene.mats[pm[i]].emissive) continue;
+            ysum += xyz[i * 3 + 1];
+            ny++;
+        }
+        double ymean = ny ? ysum / (double)ny / o.spp / SP_YBAR_INTEGRAL : 0.0;
         if (ymean > 0.0) o.exposure = (float)(0.18 / ymean);
         printf("auto exposure: %.4g\n", o.exposure);
     }
@@ -349,6 +458,7 @@ int main(int argc, char **argv) {
     int rc = ok ? 0 : 1;
     if (check == 1 && !check_uniform(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     if (check == 2 && !check_sunsky(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
+    if (check == 3 && !check_sss(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     rr->destroy(rr);
     spt_khost_free(&kh);
     spt_scene_free(&scene);

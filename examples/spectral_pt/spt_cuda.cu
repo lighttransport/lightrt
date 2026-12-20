@@ -18,23 +18,24 @@ extern "C" {
 
 namespace {
 
-__global__ void k_raygen(SptKScene s, uint32_t pass, SptPath *P, SptRay *rays) {
+__global__ void k_raygen(SptKScene s, SptPath *P, SptRay *rays) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h) spt_k_raygen(&s, i, pass, P, rays);
+    if (i < s.w * s.h) spt_k_raygen(&s, i, P, rays);
 }
 
-__global__ void k_shade(SptKScene s, uint32_t pass, uint32_t depth, SptPath *P,
-                        SptRay *rays, const SptHit *hits, SptRay *srays, SptShadow *S,
-                        float *xyz, float *bands, int32_t *prim_mat) {
+__global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays, const SptHit *hits,
+                        SptRay *srays, SptShadow *S, float *xyz, float *bands,
+                        int32_t *prim_mat) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h)
-        spt_k_shade(&s, i, pass, depth, P, rays, hits, srays, S, xyz, bands, prim_mat);
+    if (i < s.w * s.h) spt_k_shade(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat);
 }
 
-__global__ void k_resolve(SptKScene s, const SptPath *P, const SptShadow *S,
-                          const uint8_t *occ, float *xyz, float *bands) {
+/* count: pixels with a path still to trace */
+__global__ void k_resolve(SptKScene s, SptPath *P, SptRay *rays, const SptShadow *S,
+                          const uint8_t *occ, float *xyz, float *bands, unsigned int *count) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h) spt_k_resolve(&s, i, P, S, occ[i], xyz, bands);
+    if (i < s.w * s.h && spt_k_resolve(&s, i, P, rays, S, occ[i], xyz, bands) && count)
+        atomicAdd(count, 1u);
 }
 
 struct CudaRenderer {
@@ -67,6 +68,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     SptShadow *S = 0;
     float *dxyz = 0, *dbands = 0;
     int32_t *dpm = 0;
+    unsigned int *dalive = 0;
     lrt_cuda_dbuffer *b_rays = 0, *b_srays = 0, *b_hits = 0, *b_occ = 0;
     lrt_result err = LRT_RESULT_OK;
     size_t nl = kh->nlights ? kh->nlights : 1;
@@ -85,6 +87,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               ok_(cudaMalloc((void **)&dxyz, (size_t)N * 3 * sizeof(float)), "xyz") &&
               ok_(cudaMalloc((void **)&dbands, (size_t)N * SPT_NBANDS * sizeof(float)), "bands") &&
               ok_(cudaMalloc((void **)&dpm, N * sizeof(int32_t)), "prim_mat") &&
+              ok_(cudaMalloc((void **)&dalive, sizeof(unsigned int)), "alive") &&
               ok_(cudaMemset(dxyz, 0, (size_t)N * 3 * sizeof(float)), "memset") &&
               ok_(cudaMemset(dbands, 0, (size_t)N * SPT_NBANDS * sizeof(float)), "memset") &&
               ok_(cudaMemset(dpm, 0xff, N * sizeof(int32_t)), "memset");
@@ -104,23 +107,30 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     uint8_t *occ = ok ? (uint8_t *)lrt_cuda_dbuffer_ptr(b_occ) : 0;
     const uint32_t B = 128, G = (N + B - 1) / B;
 
-    for (int pass = 0; ok && pass < spp; pass++) {
-        k_raygen<<<G, B>>>(d, (uint32_t)pass, P, rays);
-        ok = ok_(cudaDeviceSynchronize(), "raygen");
-        for (int dep = 0; ok && dep < depth; dep++) {
-            ok = lrt_cuda_scene_trace_device(c->e, c->scene, b_rays, N, b_hits, &err) == 0 &&
-                 ok_(cudaDeviceSynchronize(), "trace");
-            if (!ok) break;
-            k_shade<<<G, B>>>(d, (uint32_t)pass, (uint32_t)dep, P, rays, hits, srays, S,
-                              dxyz, dbands, pass == 0 ? dpm : (int32_t *)0);
-            ok = ok_(cudaDeviceSynchronize(), "shade") &&
-                 lrt_cuda_scene_occluded_device(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
-                 ok_(cudaDeviceSynchronize(), "occluded");
-            if (!ok) break;
-            k_resolve<<<G, B>>>(d, P, S, occ, dxyz, dbands);
-            ok = ok_(cudaDeviceSynchronize(), "resolve");
-        }
+    d.spp = (uint32_t)spp;
+    d.max_depth = (uint32_t)depth;
+    k_raygen<<<G, B>>>(d, P, rays);
+    ok = ok && ok_(cudaDeviceSynchronize(), "raygen");
+    /* Iterate until every pixel has traced all its samples (path regeneration).
+     * Kernels and LightRT's device traces run in order on the default stream;
+     * every 32nd resolve counts the pixels still tracing, and only then does
+     * the host wait and read the count. */
+    for (uint64_t it = 0; ok; it++) {
+        const bool count = it % 32u == 31u;
+        ok = lrt_cuda_scene_trace_device(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
+        if (!ok) break;
+        k_shade<<<G, B>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        ok = lrt_cuda_scene_occluded_device(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
+             (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int)), "count"));
+        if (!ok) break;
+        k_resolve<<<G, B>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
+        if (!count) continue;
+        unsigned int n_alive = 0;
+        ok = ok_(cudaMemcpy(&n_alive, dalive, sizeof n_alive, cudaMemcpyDeviceToHost), "count") &&
+             ok_(cudaGetLastError(), "kernels");
+        if (n_alive == 0) break;
     }
+    ok = ok && ok_(cudaDeviceSynchronize(), "render");
     if (!ok && err != LRT_RESULT_OK)
         fprintf(stderr, "cuda: %s\n", lrt_cuda_engine_last_error(c->e));
     ok = ok &&
@@ -132,7 +142,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     if (b_srays) lrt_cuda_dbuffer_free(c->e, b_srays);
     if (b_hits) lrt_cuda_dbuffer_free(c->e, b_hits);
     if (b_occ) lrt_cuda_dbuffer_free(c->e, b_occ);
-    void *ptrs[] = {verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S, dxyz, dbands, dpm};
+    void *ptrs[] = {verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S, dxyz, dbands, dpm,
+                    dalive};
     for (void *p : ptrs) if (p) cudaFree(p);
     return ok ? 1 : 0;
 }

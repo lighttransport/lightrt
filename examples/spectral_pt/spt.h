@@ -27,6 +27,11 @@ typedef struct SptMaterial {
     SptTexture kd;      /* reflectance */
     SptTexture ke;      /* spectral radiance, already scaled; data NULL if none */
     int emissive;
+    /* subsurface medium (sss_* keys): 1x1 spectral textures, coefficients
+     * already in scene units^-1 */
+    int sss;
+    SptTexture sigma_a, sigma_s, boundary_t, boundary_r;
+    float eta, g;
 } SptMaterial;
 
 typedef struct SptScene {

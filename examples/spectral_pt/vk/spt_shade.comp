@@ -2,9 +2,13 @@
 //
 // spt_shade.comp - spectral_pt shading on Vulkan: a line-for-line GLSL port of
 // spt_kernel.h (keep the two in step). pc.mode selects the kernel:
-//   0 raygen   camera ray + path init
-//   1 shade    emission (MIS), NEE shadow ray, cosine bounce, roulette
-//   2 resolve  add unoccluded NEE (occlusion = closest hit of the shadow ray)
+//   0 raygen   first camera ray of every pixel
+//   1 shade    emission (MIS), NEE shadow ray, cosine bounce, roulette,
+//              subsurface walk steps
+//   2 resolve  add unoccluded NEE (occlusion = closest hit of the shadow ray);
+//              end paths at max_depth, start the pixel's next sample (path
+//              regeneration)
+//   3 resolve, and count the pixels still tracing in Count
 // Traversal between the stages is LightRT's trace_bvh.comp on the same buffers.
 //
 layout(local_size_x = 64) in;
@@ -18,7 +22,8 @@ const uint NBANDS = 80u;
 const float PI = 3.14159265358979;
 const uint NO_HIT = 0xFFFFFFFFu;
 
-struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint pad0; uint pad1; };
+struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
+              uint depth; uint pad0; uint pad1; uint pad2; };
 struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
@@ -34,7 +39,8 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define tri_light(i)  SF[SU[5] + (i)]
 #define cmf(i)        SF[SU[6] + (i)]
 #define mat(i)        SU[SU[7] + (i)]
-#define mats(i)       SU[SU[8] + (i)]   // 8 words / material
+#define mats(i)       SU[SU[8] + (i)]   // 16 words / material (SptMatK)
+#define matf(i)       uintBitsToFloat(mats(i))
 #define light_tris(i) SU[SU[9] + (i)]
 #define ENV_OFF  SU[10]
 #define ENV_W    SU[11]
@@ -53,9 +59,10 @@ layout(std430, binding = 7) readonly buffer OccHits { uint occ[]; }; // 4 words 
 layout(std430, binding = 8) buffer Xyz { float xyz[]; };
 layout(std430, binding = 9) buffer Bands { float bands[]; };
 layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
+layout(std430, binding = 11) buffer Count { uint count_alive; };
 
 layout(push_constant) uniform PC {
-    uint mode, pass, depth, w, h, seed, nlights, write_pm;
+    uint mode, spp, max_depth, w, h, seed, nlights, write_pm;
     float eps;
     float eye_x, eye_y, eye_z, fwd_x, fwd_y, fwd_z;
     float right_x, right_y, right_z, up_x, up_y, up_z;
@@ -162,18 +169,20 @@ void store_ray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) rays[i * 8u 
 void store_sray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) srays[i * 8u + k] = r[k]; }
 void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
 
-void raygen(uint i) {
-    uint px = i % pc.w, py = i / pc.w;
+void start_path(uint i) {
+    uint px = i % pc.w, py = i / pc.w, pass_ = P[i].sample_;
     P[i].alive = 1u;
+    P[i].depth = 0u;
+    P[i].medium = 0u;
     P[i].pdf_bsdf = 0.0;
-    float hero = rnd(i, pc.pass, 0u, 0u);
+    float hero = rnd(i, pass_, 0u, 0u);
     for (uint j = 0u; j < NL; j++) {
         P[i].T[j] = 1.0;
         float x = hero + float(j) / float(NL);
         P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
     }
-    float sx = (float(px) + rnd(i, pc.pass, 0u, 1u)) / float(pc.w);
-    float sy = (float(py) + rnd(i, pc.pass, 0u, 2u)) / float(pc.h);
+    float sx = (float(px) + rnd(i, pass_, 0u, 1u)) / float(pc.w);
+    float sy = (float(py) + rnd(i, pass_, 0u, 2u)) / float(pc.h);
     float a = (2.0 * sx - 1.0) * pc.tan_w, b = (1.0 - 2.0 * sy) * pc.tan_h;
     vec3 fwd = vec3(pc.fwd_x, pc.fwd_y, pc.fwd_z);
     vec3 right = vec3(pc.right_x, pc.right_y, pc.right_z);
@@ -184,36 +193,175 @@ void raygen(uint i) {
     store_ray(i, r);
 }
 
+void raygen(uint i) {
+    P[i].sample_ = 0u;
+    if (pc.spp == 0u) { P[i].alive = 0u; inert_ray(i); return; }
+    start_path(i);
+}
+
+float fresnel(float ci, float ni, float nt) {
+    float e = ni / nt, st2 = e * e * max(0.0, 1.0 - ci * ci);
+    if (st2 >= 1.0) return 1.0;
+    float ct = sqrt(1.0 - st2);
+    float rs = (ni * ci - nt * ct) / (ni * ci + nt * ct);
+    float rp = (nt * ci - ni * ct) / (nt * ci + ni * ct);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+// material words (SptMatK): 0..2 kd, 3..5 ke, 6 emissive, 7 sss, 8 sa_off,
+// 9 ss_off, 10 bt_off, 11 eta, 12 g, 13 br_off
+float spec1(uint off, float nm) { return tex_eval(off, 1u, 1u, 0.0, 0.0, nm); }
+
+float flight(uint mb, vec4 lam, float u0, float u1) {
+    int k = min(int(u0 * float(NL)), int(NL) - 1);
+    float st = spec1(mats(mb + 8u), lam[k]) + spec1(mats(mb + 9u), lam[k]);
+    return st > 0.0 ? -log(max(1.0 - u1, 1e-30)) / st : 1e30;
+}
+
+float medium_eps(uint mb, vec4 lam) {
+    float st = spec1(mats(mb + 8u), lam[0]) + spec1(mats(mb + 9u), lam[0]);
+    return st > 0.0 ? min(pc.eps, 1e-3 / st) : pc.eps;
+}
+
+vec3 hg(float g, vec3 d, float u1, float u2) {
+    float ct;
+    if (abs(g) < 1e-3) ct = 1.0 - 2.0 * u1;
+    else {
+        float q = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
+        ct = (1.0 + g * g - q * q) / (2.0 * g);
+    }
+    ct = clamp(ct, -1.0, 1.0);
+    float st = sqrt(max(0.0, 1.0 - ct * ct)), ph = 2.0 * PI * u2;
+    vec3 tx, ty;
+    frame(d, tx, ty);
+    return safe_normalize(st * cos(ph) * tx + st * sin(ph) * ty + ct * d);
+}
+
+// Russian roulette on the largest lane (q <= qmax); false if killed
+bool roulette(inout vec4 T, float u, float qmax) {
+    float q = min(max(max(T.x, T.y), max(T.z, T.w)), qmax);
+    if (q >= 1.0) return true;
+    if (u >= q) return false;
+    T /= q;
+    return true;
+}
+
+void kill(uint i, vec4 T) { P[i].T = T; P[i].alive = 0u; inert_ray(i); }
+
 void shade(uint i) {
     S[i].valid = 0u;
     float sr[8];
     set_ray(sr, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, -1.0);
     store_sray(i, sr);
     if (P[i].alive == 0u) return;
+    uint pass_ = P[i].sample_, depth = P[i].depth;
+    P[i].depth = depth + 1u;
     uint prim = hits[i * 4u + 3u];
-    if (prim == NO_HIT) {
+    vec3 rorg = vec3(rays[i * 8u], rays[i * 8u + 1u], rays[i * 8u + 2u]);
+    vec3 rdir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
+    float rtmax = rays[i * 8u + 7u];
+    uint d1 = depth + 1u;
+    vec4 T = P[i].T, lam = P[i].lam;
+    float ht = uintBitsToFloat(hits[i * 4u]);
+    float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
+
+    bool exiting = false;
+    vec3 n_ex = vec3(0.0);
+    vec4 bt = vec4(0.0);
+    if (P[i].medium != 0u) {
+        uint mm = (P[i].medium - 1u) * 16u;
+        bool scatter = prim == NO_HIT;
+        float dist = scatter ? rtmax : ht;
+        vec4 st, ss, tr;
+        float pm = 0.0;
+        for (uint j = 0u; j < NL; j++) {
+            float sa = spec1(mats(mm + 8u), lam[j]);
+            ss[j] = spec1(mats(mm + 9u), lam[j]);
+            st[j] = sa + ss[j];
+            tr[j] = exp(-st[j] * dist);
+            pm += (scatter ? st[j] * tr[j] : tr[j]) / float(NL);
+        }
+        for (uint j = 0u; j < NL; j++)
+            T[j] = pm > 0.0 ? T[j] * (scatter ? ss[j] * tr[j] : tr[j]) / pm : 0.0;
+        if (!roulette(T, rnd(i, pass_, d1, 10u), 1.0)) { kill(i, T); return; }
+        P[i].T = T;
+        float u0 = rnd(i, pass_, d1, 0u), u7 = rnd(i, pass_, d1, 7u);
+        float nr[8];
+        if (scatter) {
+            vec3 wo = hg(matf(mm + 12u), rdir, rnd(i, pass_, d1, 3u), rnd(i, pass_, d1, 4u));
+            set_ray(nr, rorg + rdir * dist, wo, 0.0, flight(mm, lam, u0, u7));
+            store_ray(i, nr);
+            return;
+        }
+        Surf sb = surf(prim, hu, hv);
+        vec3 no = safe_normalize(sb.ng);
+        float ci = dot(no, rdir);
+        if (ci < 0.0) { no = -no; ci = -ci; }
+        if (rnd(i, pass_, d1, 9u) < fresnel(ci, matf(mm + 11u), 1.0)) {
+            set_ray(nr, sb.p - no * medium_eps(mm, lam), rdir - 2.0 * ci * no, 0.0,
+                    flight(mm, lam, u0, u7));
+            store_ray(i, nr);
+            return;
+        }
+        exiting = true;
+        n_ex = no;
+        for (uint j = 0u; j < NL; j++) bt[j] = spec1(mats(mm + 10u), lam[j]);
+        P[i].medium = 0u;
+    } else if (prim == NO_HIT) {
         if (ENV_W != 0u) {
-            vec3 d = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
             vec4 L;
-            for (uint j = 0u; j < NL; j++) L[j] = P[i].T[j] * env_eval(d, P[i].lam[j]);
-            accum(i, P[i].lam, L);
+            for (uint j = 0u; j < NL; j++) L[j] = T[j] * env_eval(rdir, lam[j]);
+            accum(i, lam, L);
         }
         P[i].alive = 0u;
         inert_ray(i);
         return;
     }
-    float ht = uintBitsToFloat(hits[i * 4u]);
-    float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
-    vec3 rdir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
     uint tri = prim;
-    uint mi = mat(tri), mb = mi * 8u;
-    if (pc.depth == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
+    uint mi = mat(tri), mb = mi * 16u;
+    if (depth == 0u && pass_ == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
     Surf sp = surf(tri, hu, hv);
     vec3 ng = safe_normalize(sp.ng);
     float cos_front = -dot(ng, rdir);
-    vec4 T = P[i].T, lam = P[i].lam;
 
-    if (mats(mb + 6u) != 0u && cos_front > 0.0) {
+    if (!exiting && mats(mb + 7u) != 0u) {
+        vec3 no = ng;
+        float ci = cos_front;
+        if (ci < 0.0) { no = -no; ci = -ci; }
+        vec4 br, tb;
+        float pr = 0.0;
+        for (uint j = 0u; j < NL; j++) {
+            br[j] = spec1(mats(mb + 13u), lam[j]);
+            tb[j] = spec1(mats(mb + 10u), lam[j]);
+            if (br[j] + tb[j] > 0.0) pr += br[j] / (br[j] + tb[j]) / float(NL);
+        }
+        pr = min(pr, 0.95);
+        float eta = matf(mb + 11u);
+        float nr[8];
+        if (rnd(i, pass_, d1, 9u) < fresnel(ci, 1.0, eta)) {
+            set_ray(nr, sp.p + no * pc.eps, rdir + 2.0 * ci * no, 0.0, 1e30);
+            store_ray(i, nr);
+            P[i].pdf_bsdf = 0.0;
+        } else if (pr > 0.0 && rnd(i, pass_, d1, 8u) < pr) {
+            exiting = true;
+            n_ex = no;
+            bt = br / pr;
+        } else {
+            float e = 1.0 / eta, ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - ci * ci)));
+            T *= tb / (1.0 - pr);
+            P[i].medium = mi + 1u;
+            set_ray(nr, sp.p - no * medium_eps(mb, lam), safe_normalize(e * rdir + (e * ci - ct) * no),
+                    0.0, flight(mb, lam, rnd(i, pass_, d1, 0u), rnd(i, pass_, d1, 7u)));
+            store_ray(i, nr);
+        }
+        if (!exiting) {
+            if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 10u), 0.95)) { kill(i, T); return; }
+            P[i].T = T;
+            return;
+        }
+    }
+
+    if (!exiting && mats(mb + 6u) != 0u && cos_front > 0.0) {
         float w = 1.0;
         float pb = P[i].pdf_bsdf;
         if (pb > 0.0) {
@@ -228,19 +376,20 @@ void shade(uint i) {
     }
 
     vec3 n = cos_front < 0.0 ? -ng : ng;
+    if (exiting) n = n_ex;
     vec4 kd;
     float kmax = 0.0;
     for (uint j = 0u; j < NL; j++) {
-        kd[j] = min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, lam[j]), 0.0), 1.0);
+        kd[j] = exiting ? bt[j]
+                        : min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, lam[j]), 0.0), 1.0);
         kmax = max(kmax, kd[j]);
     }
-    if (kmax <= 0.0) { P[i].alive = 0u; inert_ray(i); return; }
+    if (kmax <= 0.0) { kill(i, T); return; }
     vec3 org = sp.p + n * pc.eps;
-    uint d1 = pc.depth + 1u;
 
-    float sel = rnd(i, pc.pass, d1, 6u);
+    float sel = rnd(i, pass_, d1, 6u);
     if (HAS_SUN != 0u && sel < P_SUN) {
-        float u1 = rnd(i, pc.pass, d1, 1u), u2 = rnd(i, pc.pass, d1, 2u);
+        float u1 = rnd(i, pass_, d1, 1u), u2 = rnd(i, pass_, d1, 2u);
         float t = u1 * SUN_OMC;
         float ct = 1.0 - t, st = sqrt(t * (2.0 - t));
         float ph = 2.0 * PI * u2;
@@ -260,7 +409,7 @@ void shade(uint i) {
             store_sray(i, sr);
         }
     } else if (pc.nlights > 0u) {
-        float u0 = rnd(i, pc.pass, d1, 0u), u1 = rnd(i, pc.pass, d1, 1u), u2 = rnd(i, pc.pass, d1, 2u);
+        float u0 = rnd(i, pass_, d1, 0u), u1 = rnd(i, pass_, d1, 1u), u2 = rnd(i, pass_, d1, 2u);
         uint lo = 0u, hi = pc.nlights - 1u;
         while (lo < hi) {
             uint mid = (lo + hi) / 2u;
@@ -275,7 +424,7 @@ void shade(uint i) {
         vec3 lng = safe_normalize(lp.ng);
         float cos_s = dot(n, wi), cos_l = -dot(lng, wi);
         if (cos_s > 0.0 && cos_l > 0.0) {
-            uint lb = mat(lt) * 8u;
+            uint lb = mat(lt) * 16u;
             float pl = (1.0 - P_SUN) * light_pmf(lo) / lp.area * dist2 / cos_l;
             float pbs = cos_s / PI;
             float w = pl * pl / (pl * pl + pbs * pbs);
@@ -291,7 +440,7 @@ void shade(uint i) {
         }
     }
 
-    float r1 = rnd(i, pc.pass, d1, 3u), r2 = rnd(i, pc.pass, d1, 4u);
+    float r1 = rnd(i, pass_, d1, 3u), r2 = rnd(i, pass_, d1, 4u);
     vec3 tx, ty;
     frame(n, tx, ty);
     float rr = sqrt(r1), phi = 2.0 * PI * r2;
@@ -303,11 +452,7 @@ void shade(uint i) {
     P[i].pdf_bsdf = pdf;
     T *= kd;
     uint alive = 1u;
-    if (pc.depth >= 2u) {
-        float q = min(max(max(T.x, T.y), max(T.z, T.w)), 0.95);
-        if (rnd(i, pc.pass, d1, 5u) >= q) alive = 0u;
-        else T /= q;
-    }
+    if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) alive = 0u;
     if (pdf <= 0.0) alive = 0u;
     P[i].T = T;
     P[i].alive = alive;
@@ -316,6 +461,13 @@ void shade(uint i) {
 
 void resolve(uint i) {
     if (S[i].valid != 0u && occ[i * 4u + 3u] == NO_HIT) accum(i, P[i].lam, S[i].L);
+    if (P[i].sample_ >= pc.spp) return;
+    if (P[i].alive == 0u || P[i].depth >= pc.max_depth) {
+        P[i].sample_ += 1u;
+        if (P[i].sample_ >= pc.spp) { P[i].alive = 0u; inert_ray(i); return; }
+        start_path(i);
+    }
+    if (pc.mode == 3u) atomicAdd(count_alive, 1u);
 }
 
 void main() {

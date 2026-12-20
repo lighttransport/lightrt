@@ -70,6 +70,12 @@ $(BUILD)/bake_sky: sky/bake_sky.cc sky/deps/PragueSkyModel.cpp $(SKY_TP_O)
 	$(CXX) -std=c++17 -O2 -fopenmp -DEXR_NO_ZSTD -Isky/deps -I$(TINYEXR)/include -o $@ \
 		sky/bake_sky.cc sky/deps/PragueSkyModel.cpp $(SKY_TP_O) -lm
 
+# skin medium spectra for the .mtl, from ../mtlxrender/skin.h
+skin: $(BUILD)/skin_mtl
+$(BUILD)/skin_mtl: skin/skin_mtl.c ../mtlxrender/skin.h
+	@mkdir -p $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -I../mtlxrender -o $@ skin/skin_mtl.c -lm
+
 .PHONY: clean
 clean:
 	rm -rf build build-cuda build-vk build-cuda-vk

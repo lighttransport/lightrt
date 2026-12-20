@@ -3,3 +3,4 @@ build-cuda/
 build-vk/
 build-cuda-vk/
 sky/deps/
+skin/deps/

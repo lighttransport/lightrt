@@ -142,6 +142,83 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
     --auto-exposure
 ```
 
+## Skin: subsurface scattering
+
+A material with the `sss_*` keys of tinyobjloader's spectral `.mtl`
+extension (`doc/spectral-mtl.md`, "Subsurface medium") fills its closed mesh
+with a scattering medium. The renderer follows light inside with a spectral
+random walk, the same code on CPU, CUDA and Vulkan:
+
+- the surface is a smooth dielectric of index `Ni`: Fresnel reflection, or
+  refraction through a thin boundary layer (`sss_boundary_*`: an epidermis),
+  which either transmits the light into the medium or scatters it back
+  diffusely;
+- inside, the walk takes one free flight per iteration. The distance is
+  sampled from one of the four wavelengths' σt, chosen uniformly, and weighted
+  by the balance heuristic over all four (spectral MIS); scattering is
+  Henyey–Greenstein;
+- at the boundary the light is Fresnel-reflected back in or leaves. A path
+  that leaves is treated as leaving a Lambertian surface, so the exit point
+  gets next-event estimation. This is an approximation: the angular
+  distribution of the light that leaves is not resolved.
+
+Walks are long (skin's red albedo per scattering event is about 0.997), so a
+pixel whose path ends starts its next sample at once (path regeneration).
+This also halves the time of ordinary scenes. The Vulkan backend submits 64
+iterations at a time and reads back how many pixels are still tracing.
+
+`skin/skin_mtl` writes the skin medium from the biophysical skin model of
+`../mtlxrender/skin.h` (melanin, eumelanin share, epidermis thickness, blood
+fraction, oxygenation; lightusd-assets `skin/`, calibrated on the NIST skin
+reflectance set). The model gives:
+
+- the dermis's absorption and reduced scattering, used with g = 0;
+- the epidermis transmittance Te, applied at each crossing;
+- the closed form's epidermal backscatter term B(1 − Te²)(1 − v)², as the
+  boundary reflectance;
+- the closed-form albedo, written as `Kd_spectral` for renderers without
+  subsurface transport.
+
+```bash
+make skin && skin/fetch_head.sh
+python3 scripts/make_skin_scene.py --out build/skin   # [--backlit] [--melanin 0.05 ...]
+./build/spectral_pt build/skin/skin.obj --w 1280 --h 960 --spp 512 --depth 4096 \
+    --backend vk --auto-exposure
+```
+
+The head is the "Infinite" 3D head scan by Lee Perry-Smith (CC BY 3.0, based
+on a work at www.triplegangers.com), fetched from the three.js repository into
+the git-ignored `skin/deps/`. It is a closed head-and-shoulders bust of 17.7k
+triangles, scaled to 0.5 m. The generator subdivides it twice (Loop), because
+the renderer shades with face normals. Its colour and normal maps are not
+used: the skin is uniform.
+
+The scene is a dark room lit only by a 3 cm torch with CIE illuminant A, an
+incandescent bulb, held 35 cm from the face. `--backlit` puts the torch behind
+the ear instead. `--auto-exposure` ignores pixels that see an emitter
+directly.
+
+Checks (`--check-sss` on a 40 cm slab under a constant sky, seen straight down):
+
+| Scene | Reference | Result (96×96, 128 spp) |
+| --- | --- | --- |
+| `--check-exact`: index-matched isotropic medium, albedo 0.5–0.995 across the spectrum | exact, 1 − H(1)√(1 − a) (Chandrasekhar's H-function) | 0.57 % RMS on CPU, CUDA and Vulkan; 1.1 % at 32 spp, so noise |
+| `--check`: the skin medium | the skin model's closed-form albedo, a fit to Monte Carlo with other optics (g = 0.8, scattering epidermis) | 6.9 % RMS (256 spp): 380–600 nm up to 10 % darker, 620–700 nm 5–7 % brighter (informational, tolerance 10 %) |
+
+`run_checks.sh` runs the exact check. One problem was found and fixed while
+building this: a walk that started `eps` below the surface lost 2–3 % of the
+reflectance. Inside a medium, the offset is now at most 1/1000 of the mean free
+path.
+
+Times on an RTX 3070 shared with another GPU process (head, 320×240, 16 spp):
+CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
+
+- **CUDA:** LightRT's device trace synchronises at every call, about 2.5 ms
+  each, which limits CUDA at small image sizes.
+- **Vulkan:** 1280×960 at 512 spp takes 170 s.
+- **Fireflies:** some remain, mostly from paths that reach the torch after
+  specular reflection.
+
 ## Checks
 
 `TINYEXR_DIR=... PHYSLIGHT_DIR=... ./run_checks.sh build-cuda-vk`:

@@ -20,6 +20,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         const SptMaterial *m = &s->mats[i];
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
+        if (m->sss) ntex += 4 * SPT_NB;
     }
     if (s->env.data) ntex += (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
     if (s->sun.data) ntex += SPT_NB;
@@ -44,6 +45,19 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             off += n;
         }
         d->emissive = (uint32_t)m->emissive;
+        if (m->sss) {
+            const SptTexture *t3[4] = {&m->sigma_a, &m->sigma_s, &m->boundary_t,
+                                       &m->boundary_r};
+            uint32_t *o3[4] = {&d->sa_off, &d->ss_off, &d->bt_off, &d->br_off};
+            for (int q = 0; q < 4; q++) {
+                memcpy(o->tex + off, t3[q]->data, SPT_NB * sizeof(float));
+                *o3[q] = (uint32_t)off;
+                off += SPT_NB;
+            }
+            d->sss = 1u;
+            d->eta = m->eta;
+            d->g = m->g;
+        }
     }
     SptKScene *k = &o->k;
     memset(k, 0, sizeof *k);
@@ -123,21 +137,24 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     SptHit *hits = (SptHit *)malloc(N * sizeof(SptHit));
     uint8_t *occ = (uint8_t *)malloc(N);
     int ok = P && S && rays && srays && hits && occ;
-    for (int pass = 0; ok && pass < spp; pass++) {
+    SptKScene kk = *k;
+    kk.spp = (uint32_t)spp;
+    kk.max_depth = (uint32_t)depth;
+    if (ok) {
 #pragma omp parallel for
-        for (long i = 0; i < (long)N; i++) spt_k_raygen(k, (uint32_t)i, (uint32_t)pass, P, rays);
-        for (int d = 0; d < depth; d++) {
-            tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
-            int32_t *pm = pass == 0 ? prim_mat : NULL;
+        for (long i = 0; i < (long)N; i++) spt_k_raygen(&kk, (uint32_t)i, P, rays);
+    }
+    /* iterate until every pixel has traced all its samples (path regeneration) */
+    for (long alive = 1; ok && alive;) {
+        tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
 #pragma omp parallel for
-            for (long i = 0; i < (long)N; i++)
-                spt_k_shade(k, (uint32_t)i, (uint32_t)pass, (uint32_t)d, P, rays, hits,
-                            srays, S, xyz, bands, pm);
-            tr->occluded(tr, (const lrt_ray *)srays, occ, N);
-#pragma omp parallel for
-            for (long i = 0; i < (long)N; i++)
-                spt_k_resolve(k, (uint32_t)i, P, S, occ[i], xyz, bands);
-        }
+        for (long i = 0; i < (long)N; i++)
+            spt_k_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands, prim_mat);
+        tr->occluded(tr, (const lrt_ray *)srays, occ, N);
+        alive = 0;
+#pragma omp parallel for reduction(+ : alive)
+        for (long i = 0; i < (long)N; i++)
+            alive += spt_k_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
     }
     free(P); free(S); free(rays); free(srays); free(hits); free(occ);
     return ok;

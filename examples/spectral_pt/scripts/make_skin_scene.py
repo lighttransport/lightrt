@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Writes a spectral skin scene for spectral_pt: OBJ + MTL + .cam + .env.
+
+The skin is a subsurface medium (tinyobjloader doc/spectral-mtl.md,
+"Subsurface medium"): `build/skin_mtl` turns the biophysical skin parameters
+(melanin, blood, oxygenation, epidermis; ../mtlxrender/skin.h) into the
+dermis's absorption and reduced scattering spectra, the epidermis
+transmittance and the closed-form albedo as the `Kd_spectral` fallback.
+
+Scenes:
+  default   the "Infinite" head scan by Lee Perry-Smith (CC BY 3.0, fetched by
+            skin/fetch_head.sh), lit by one small torch (CIE illuminant A, an
+            incandescent bulb) held in front of the face and to its right, in a
+            dark room; --backlit puts the torch behind the ear instead
+  --check   a thick 40 cm skin slab under a constant sky, seen straight down,
+            for spectral_pt --check-sss (the slab returns F(0) + albedo)
+  --check-exact  the same slab of an index-matched isotropic medium whose
+            single-scattering albedo runs from 0.5 (380 nm) to 0.995 (780 nm):
+            exact reference 1 - H(1) sqrt(1 - a)
+
+usage: make_skin_scene.py --out DIR [--check] [--skin-mtl build/skin_mtl]
+       [--head skin/deps/LeePerrySmith.glb] [--head-height 0.24]
+       [--melanin 0.05] [--blood 0.02] [--oxygen 0.75] [--epidermis 60]
+       [--torch-power 1] [--ambient 0]
+"""
+import argparse
+import json
+import math
+import pathlib
+import struct
+import subprocess
+
+HERE = pathlib.Path(__file__).resolve().parent.parent
+
+
+def fmt(v):
+    return f"{v:.6g}"
+
+
+def read_glb(path):
+    """Positions, texcoords and triangle indices of a .glb's first mesh, with
+    the node transforms ignored (the head's node has unit scale)."""
+    b = path.read_bytes()
+    if b[:4] != b"glTF":
+        raise SystemExit(f"{path}: not a .glb")
+    n = struct.unpack_from("<I", b, 12)[0]
+    j = json.loads(b[20:20 + n])
+    bin0 = 20 + n + 8
+
+    def acc(i):
+        a = j["accessors"][i]
+        bv = j["bufferViews"][a["bufferView"]]
+        off = bin0 + bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+        f = {5121: "B", 5123: "H", 5125: "I", 5126: "f"}[a["componentType"]]
+        k = {"SCALAR": 1, "VEC2": 2, "VEC3": 3}[a["type"]]
+        if bv.get("byteStride") not in (None, struct.calcsize(f) * k):
+            raise SystemExit(f"{path}: interleaved accessors are not supported")
+        flat = struct.unpack_from("<" + f * (a["count"] * k), b, off)
+        return [flat[q:q + k] for q in range(0, len(flat), k)] if k > 1 else list(flat)
+
+    p = j["meshes"][0]["primitives"][0]
+    if p.get("mode", 4) != 4:
+        raise SystemExit(f"{path}: not a triangle list")
+    pos = acc(p["attributes"]["POSITION"])
+    uv = acc(p["attributes"]["TEXCOORD_0"]) if "TEXCOORD_0" in p["attributes"] else None
+    idx = acc(p["indices"])
+    return pos, uv, idx
+
+
+def weld(verts, tris):
+    """Merges vertices at the same position (the scan splits them at UV seams)."""
+    key, out, remap = {}, [], []
+    for v in verts:
+        k = tuple(round(c, 7) for c in v)
+        if k not in key:
+            key[k] = len(out)
+            out.append(v)
+        remap.append(key[k])
+    return out, [(remap[a], remap[b], remap[c]) for a, b, c in tris]
+
+
+def loop_subdivide(verts, tris):
+    """One step of Loop subdivision of a closed triangle mesh (Loop 1987,
+    Warren's weights for the even vertices)."""
+    edges, nbr = {}, [set() for _ in verts]
+    for t in tris:
+        for a, b, c in ((t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])):
+            edges.setdefault((min(a, b), max(a, b)), []).append(c)
+            nbr[a].add(b)
+            nbr[b].add(a)
+    new = []
+    for i, v in enumerate(verts):
+        n = len(nbr[i])
+        beta = 3.0 / 16.0 if n == 3 else 3.0 / (8.0 * n)
+        acc = [sum(verts[j][k] for j in nbr[i]) for k in range(3)]
+        new.append(tuple((1 - n * beta) * v[k] + beta * acc[k] for k in range(3)))
+    mid = {}
+    for (a, b), opp in edges.items():
+        if len(opp) == 2:
+            p = tuple(0.375 * (verts[a][k] + verts[b][k]) +
+                      0.125 * (verts[opp[0]][k] + verts[opp[1]][k]) for k in range(3))
+        else:  # boundary edge (not in a closed mesh): midpoint
+            p = tuple(0.5 * (verts[a][k] + verts[b][k]) for k in range(3))
+        mid[(a, b)] = len(new)
+        new.append(p)
+    m = lambda a, b: mid[(min(a, b), max(a, b))]
+    out = []
+    for a, b, c in tris:
+        ab, bc, ca = m(a, b), m(b, c), m(c, a)
+        out += [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)]
+    return new, out
+
+
+def planck(nm, t):
+    l = nm * 1e-9
+    return 1.0 / (l ** 5 * (math.exp(1.4388e-2 / (l * t)) - 1.0))
+
+
+def illuminant_a():
+    """CIE illuminant A (Planck, 2856 K, c2 = 1.4388e-2 m K), 380..780 nm in
+    5 nm steps, normalised to 1 at 560 nm."""
+    ref = planck(560.0, 2856.0)
+    return [planck(380.0 + 5.0 * k, 2856.0) / ref for k in range(81)]
+
+
+class Obj:
+    def __init__(self):
+        self.v, self.vt, self.lines = [], [], []
+
+    def tri_mesh(self, mtl, verts, uvs, tris):
+        base, tb = len(self.v) + 1, len(self.vt) + 1
+        self.v += verts
+        self.vt += uvs if uvs else [(0.0, 0.0)] * len(verts)
+        self.lines.append(f"usemtl {mtl}")
+        for a, b, c in tris:
+            self.lines.append(f"f {base + a}/{tb + a} {base + b}/{tb + b} {base + c}/{tb + c}")
+
+    def quad(self, mtl, p0, p1, p2, p3):
+        """Counter-clockwise corners seen from the front (normal side)."""
+        self.tri_mesh(mtl, [p0, p1, p2, p3], [(0, 0), (1, 0), (1, 1), (0, 1)],
+                      [(0, 1, 2), (0, 2, 3)])
+
+    def box(self, mtl, lo, hi):
+        x0, y0, z0 = lo
+        x1, y1, z1 = hi
+        v = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+             (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+        f = [(4, 5, 6), (4, 6, 7), (1, 0, 3), (1, 3, 2), (0, 4, 7), (0, 7, 3),
+             (5, 1, 2), (5, 2, 6), (3, 7, 6), (3, 6, 2), (0, 1, 5), (0, 5, 4)]
+        self.tri_mesh(mtl, v, None, f)
+
+    def write(self, path, mtllib, header):
+        with open(path, "w") as f:
+            f.write(header + f"mtllib {mtllib}\n")
+            for p in self.v:
+                f.write("v " + " ".join(fmt(c) for c in p) + "\n")
+            for t in self.vt:
+                f.write("vt " + " ".join(fmt(c) for c in t) + "\n")
+            f.write("\n".join(self.lines) + "\n")
+
+
+def spectrum(vals):
+    return "380 5 " + " ".join(fmt(v) for v in vals)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--check-exact", action="store_true")
+    ap.add_argument("--skin-mtl", type=pathlib.Path, default=HERE / "build/skin_mtl")
+    ap.add_argument("--head", type=pathlib.Path, default=HERE / "skin/deps/LeePerrySmith.glb")
+    ap.add_argument("--head-height", type=float, default=0.5,
+                    help="height of the scan (a head-and-shoulders bust) in metres "
+                         "(default 0.5)")
+    for k, d in (("melanin", 0.05), ("eumelanin", 0.9), ("epidermis", 60.0),
+                 ("blood", 0.02), ("oxygen", 0.75)):
+        ap.add_argument(f"--{k}", type=float, default=d)
+    ap.add_argument("--subdivide", type=int, default=2,
+                    help="Loop subdivision steps for the head (default 2: 16x the "
+                         "triangles; the renderer shades with face normals)")
+    ap.add_argument("--backlit", action="store_true",
+                    help="put the torch behind the right ear, on the line from the "
+                         "camera through it, instead of in front of the face")
+    ap.add_argument("--torch-power", type=float, default=1.0,
+                    help="multiplies the torch radiance (default 1)")
+    ap.add_argument("--ambient", type=float, default=0.0,
+                    help="constant sky radiance relative to the torch at 560 nm "
+                         "(default 0: the torch only)")
+    args = ap.parse_args()
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+
+    skin = subprocess.run(
+        [str(args.skin_mtl)] + [a for k in ("melanin", "eumelanin", "epidermis", "blood",
+                                            "oxygen")
+                                for a in (f"--{k}", str(getattr(args, k)))],
+        check=True, capture_output=True, text=True).stdout
+    mtl = ["newmtl skin"] + skin.strip().splitlines() + [""]
+    if args.check_exact:
+        st = 2000.0  # m^-1
+        al = [0.5 + 0.495 * k / 80.0 for k in range(81)]
+        mtl = ["newmtl skin", "Kd 0.5 0.5 0.5", "Ni 1",
+               "sss_sigma_a_spectral " + spectrum([st * (1 - a) for a in al]),
+               "sss_sigma_s_spectral " + spectrum([st * a for a in al]), ""]
+        args.check = True
+    obj = Obj()
+    header = "# spectral skin scene (generated by make_skin_scene.py)\n"
+
+    if args.check:
+        obj.box("skin", (-0.2, -0.4, -0.2), (0.2, 0.0, 0.2))
+        cam = "eye 0 0.5 0\ntarget 0 0 0\nup 0 0 -1\nfov 8\n"
+        env = "env_constant 380 400 1 1\n"
+    else:
+        pos, uv, idx = read_glb(args.head)
+        lo = [min(p[k] for p in pos) for k in range(3)]
+        hi = [max(p[k] for p in pos) for k in range(3)]
+        s = args.head_height / (hi[1] - lo[1])
+        c = [(lo[k] + hi[k]) / 2 for k in range(3)]
+        verts = [((p[0] - c[0]) * s, (p[1] - c[1]) * s, (p[2] - c[2]) * s) for p in pos]
+        tris = [tuple(idx[q:q + 3]) for q in range(0, len(idx), 3)]
+        verts, tris = weld(verts, tris)  # no texture is used: UVs are dropped
+        for _ in range(args.subdivide):
+            verts, tris = loop_subdivide(verts, tris)
+        obj.tri_mesh("skin", verts, None, tris)
+        header += ("# head: \"Infinite\" 3D head scan by Lee Perry-Smith, CC BY 3.0,\n"
+                   "# based on a work at www.triplegangers.com (via three.js)\n")
+        h2 = args.head_height / 2
+        # the right ear: the vertex of largest x in the upper half (the head;
+        # the scan faces +Z, its right ear is at +X)
+        ear = max((v for v in verts if v[1] > 0.0), key=lambda v: v[0])
+        # dark room: the bust stands on the floor, a wall behind it
+        g = 3.0
+        obj.quad("room", (-g, -h2, g), (g, -h2, g), (g, -h2, -g), (-g, -h2, -g))
+        obj.quad("room", (-g, -h2, -0.6), (g, -h2, -0.6), (g, g, -0.6), (-g, g, -0.6))
+        mtl += ["newmtl room", "Kd 0.05 0.05 0.05", "Kd_spectral 380 400 0.05 0.05", ""]
+        r = 0.015  # torch: a 3 cm square emitter
+        unit = lambda a: [x / math.sqrt(sum(y * y for y in a)) for x in a]
+        if args.backlit:
+            # camera in front of the head and to its right, at ear height; the
+            # torch 12 cm behind the ear on the line from the camera through
+            # it, aimed back along that line: the camera sees the light that
+            # crosses the ear
+            eye = (ear[0] + 0.30, ear[1] + 0.03, ear[2] + 0.42)
+            target = (ear[0] - 0.08, ear[1] - 0.02, ear[2] + 0.02)
+            look = unit([ear[k] - eye[k] for k in range(3)])
+            tx, ty, tz = (ear[k] + 0.12 * look[k] for k in range(3))
+            d = [-x for x in look]
+        else:
+            # a torch held 35 cm from the face, to its right and a little
+            # above, aimed at the cheek; the camera in front and to the left
+            nose = max(verts, key=lambda v: v[2])
+            aim = (nose[0] + 0.03, nose[1] + 0.01, nose[2] - 0.06)
+            tx, ty, tz = aim[0] + 0.27, aim[1] + 0.10, aim[2] + 0.20
+            d = unit([aim[0] - tx, aim[1] - ty, aim[2] - tz])
+            eye = (nose[0] - 0.24, nose[1] + 0.03, nose[2] + 0.46)
+            target = (nose[0] + 0.01, nose[1] - 0.01, nose[2] - 0.10)
+        dl = math.sqrt(sum(x * x for x in d))
+        d = [x / dl for x in d]
+        a = [0.0, 1.0, 0.0]
+        u = [d[1] * a[2] - d[2] * a[1], d[2] * a[0] - d[0] * a[2], d[0] * a[1] - d[1] * a[0]]
+        ul = math.sqrt(sum(x * x for x in u))
+        u = [x / ul for x in u]
+        v = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]]
+        P = lambda su, sv: tuple(p + r * (su * uu + sv * vv) for p, uu, vv in
+                                 zip((tx, ty, tz), u, v))
+        # corners counter-clockwise seen from the head: the normal (the
+        # emitting side) points along d, at the head
+        obj.quad("torch", P(-1, -1), P(1, -1), P(1, 1), P(-1, 1))
+        ke = illuminant_a()
+        mtl += ["newmtl torch", "Kd 0 0 0", "Ke 1 0.75 0.45", "Ke_spectral " + spectrum(ke),
+                f"Ke_spectral_scale {fmt(2000.0 * args.torch_power)}", ""]
+        cam = (f"eye {' '.join(fmt(x) for x in eye)}\n"
+               f"target {' '.join(fmt(x) for x in target)}\n"
+               "up 0 1 0\nfov 34\n")
+        env = (f"env_constant 380 400 {fmt(2000.0 * args.ambient)} "
+               f"{fmt(2000.0 * args.ambient)}\n") if args.ambient > 0 else ""
+
+    obj.write(out / "skin.obj", "skin.mtl", header)
+    (out / "skin.mtl").write_text(header + "\n".join(mtl) + "\n")
+    (out / "skin.cam").write_text("# eye, target, up, vertical fov (degrees)\n" + cam)
+    if env:
+        (out / "skin.env").write_text(env)
+    elif (out / "skin.env").exists():
+        (out / "skin.env").unlink()
+    print(f"wrote {out}/skin.{{obj,mtl,cam}}" + (" and skin.env" if env else "") +
+          (" (check slab)" if args.check else ""))
+
+
+if __name__ == "__main__":
+    main()
