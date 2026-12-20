@@ -62,10 +62,11 @@ static void write_sphere(const char *path) {
 
 static void write_mtlx_spectral(const char *path, const char *inputs) {
     FILE *f = fopen(path, "w");
+    const char *node = strstr(inputs, "wave_weight") ? "lightbsdf_wave_surface" : "lightbsdf_spectral_surface";
     fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
-               "<lightbsdf_spectral_surface name=\"s\" type=\"surfaceshader\">%s</lightbsdf_spectral_surface>"
+               "<%s name=\"s\" type=\"surfaceshader\">%s</%s>"
                "<surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"
-               "</materialx>", inputs);
+               "</materialx>", node, inputs, node);
     fclose(f);
 }
 
@@ -636,6 +637,40 @@ int main(int argc, char **argv) {
         world_close(&wp); world_close(&wd);
     }
 
+    {
+        const char *base = "<input name=\"base_metalness\" type=\"float\" value=\"1\"/>"
+                           "<input name=\"base_color\" type=\"spectrum8\" value=\"0.8\"/>"
+                           "<input name=\"specular_roughness\" type=\"float\" value=\"0.6\"/>";
+        char off[1024], on[1024];
+        snprintf(off, sizeof off, "%s<input name=\"wave_weight\" type=\"float\" value=\"0\"/>", base);
+        snprintf(on, sizeof on, "%s<input name=\"wave_weight\" type=\"float\" value=\"1\"/><input name=\"height_rms_nm\" type=\"float\" value=\"0\"/>", base);
+        World legacy, disabled, enabled;
+        if (world_open_doc(&legacy, dir, NULL, base) || world_open_doc(&disabled, dir, NULL, off) ||
+            world_open_doc(&enabled, dir, NULL, on)) return 1;
+        v3 a = render_mean(&legacy, 1, 2, SC_E, 0, 128, 53, NULL, NULL, NULL);
+        v3 b = render_mean(&disabled, 1, 2, SC_E, 0, 128, 53, NULL, NULL, NULL);
+        v3 c = render_mean(&enabled, 1, 2, SC_E, 0, 128, 53, NULL, NULL, NULL);
+        printf("wave renderer legacy %.5f disabled %.5f smooth %.5f\n", luminance(a), luminance(b), luminance(c));
+        CHECK(rel(a,b) < 1e-6, "zero wave weight differs from spectral node");
+        CHECK(v3_is_finite(c) && luminance(c)>0.1f && rel(a,c)>0.02, "wave node was not exercised");
+        world_close(&legacy); world_close(&disabled); world_close(&enabled);
+    }
+    {
+        const char *skin = "<input name=\"subsurface_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"skin_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"skin_units_per_mm\" type=\"float\" value=\"0.01\"/>"
+            "<input name=\"coat_weight\" type=\"float\" value=\"1\"/>"
+            "<input name=\"coat_roughness\" type=\"float\" value=\"0.3\"/>"
+            "<input name=\"coat_wave_weight\" type=\"float\" value=\"1\"/>";
+        World w;
+        if (world_open_doc(&w, dir, NULL, skin)) return 1;
+        v3 no = render_mean_opts(&w, 1, 2, SC_E, 0, 128, 59, NULL, NULL, 0, NULL);
+        v3 walk = render_mean_opts(&w, 1, 2, SC_E, 0, 128, 59, NULL, NULL, 1, NULL);
+        printf("wave skin diffusion no walk %.5f walk %.5f rel %.5f\n", luminance(no), luminance(walk), rel(no,walk));
+        CHECK(v3_is_finite(walk) && luminance(walk)>0.02f && rel(no,walk)<0.10,
+              "wave coated skin diffusion disagrees with local response");
+        world_close(&w);
+    }
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

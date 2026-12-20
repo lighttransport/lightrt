@@ -195,10 +195,19 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
         {"subsurface_color", SPEC_SUBSURFACE, 0.8f}, {"coat_color", SPEC_COAT, 1.0f}};
     for (int id = 0; id < doc->nnode; ++id) {
         const MtlxNode *n = &doc->nodes[id];
-        if (strcmp(n->category, "lightbsdf_spectral_surface")) continue;
+        int wave_node = !strcmp(n->category, "lightbsdf_wave_surface");
+        if (!wave_node && strcmp(n->category, "lightbsdf_spectral_surface")) continue;
         SpecNode *sn = &sh->nodes[id];
         SpecSurface *s = &sn->surf;
         memset(s, 0, sizeof *s);
+        if (wave_node) {
+            s->wave[0] = in_float(n, "wave_weight", 0.0f);
+            s->wave[1] = in_float(n, "height_rms_nm", 27.0f);
+            s->wave[2] = in_float(n, "correlation_length_nm", 1000.0f);
+            s->wave[3] = in_float(n, "coat_wave_weight", 0.0f);
+            s->wave[4] = in_float(n, "coat_height_rms_nm", 20.0f);
+            s->wave[5] = in_float(n, "coat_correlation_length_nm", 1000.0f);
+        }
         LbsParams *l = &s->lp;
         l->base_weight = in_float(n, "base_weight", 1.0f);
         l->base_metalness = in_float(n, "base_metalness", 0.0f);

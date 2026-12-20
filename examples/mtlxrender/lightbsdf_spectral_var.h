@@ -17,6 +17,7 @@ typedef struct SpecSurface {
     int use_var[4];
     int any_var;
     int medium_thin;       /* thin-walled: no interior medium */
+    float wave[6];         /* EXT-006 controls */
 } SpecSurface;
 
 SP_FN float spec_colour(const SpecSurface *s, int slot, float nm) {

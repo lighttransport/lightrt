@@ -10,7 +10,7 @@ typedef struct {
 
 static inline float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
     if (v.z <= 0 || p->transmission_weight > 0 || p->fluor_yield > 0) return 0;
-    int c = p->skin.weight > 0;
+    int c = p->base_metalness == 0 && p->coat_weight > 0;
     if (c ? (p->base_metalness != 0 || p->coat_weight <= 0)
           : (p->base_metalness != 1 || p->coat_weight > 0)) return 0;
     float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
@@ -25,16 +25,15 @@ static inline float lbs_wave_budget(const LbState *s, float mu, int i) {
 }
 
 /* delta != NULL requests discrete mass only (pass the mirror as wi). */
-static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
-                                   const float *nm, float *out, float *delta) {
+static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi,
+                                   const float *nm, float *out, float *delta, float pdf,
+                                   const LbParams *q_in) {
     float t = lbs_wave_mix(p,w,v);
-    float pdf = delta ? 0 : lbs_eval(p,v,wi,nm,out);
     if (!t || wi.z <= 0) return pdf;
-    LbParams q;
+    LbParams q = *q_in;
     LbState s;
-    lbs_lane_params(p,nm,&q);
     if (!lb_prepare(&q,v,&s)) return 0;
-    int c = p->skin.weight > 0;
+    int c = p->base_metalness == 0 && p->coat_weight > 0;
     float cw = c ? lb_clamp01(q.coat_weight) : 1;
     float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
     float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
@@ -65,6 +64,15 @@ static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
     return pdf/(1+t);
 }
 
+static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
+                                   const float *nm, float *out, float *delta) {
+    float pdf = delta ? 0 : lbs_eval(p,v,wi,nm,out);
+    if (!lbs_wave_mix(p,w,v)) return pdf;
+    LbParams q;
+    lbs_lane_params(p,nm,&q);
+    return lbs_wave_terms_prepared(p,w,v,wi,nm,out,delta,pdf,&q);
+}
+
 static inline float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
                                   const float *nm,float *out) {
     return lbs_wave_terms(p,w,v,wi,nm,out,NULL);
@@ -89,7 +97,7 @@ static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,flo
             return 1;
         }
         o->delta = 0;
-        float l = p->skin.weight > 0 ? w.coat_correlation_length_nm : w.correlation_length_nm;
+        float l = p->base_metalness == 0 ? w.coat_correlation_length_nm : w.correlation_length_nm;
         float r = nm[lbs_dispersive(p)?0:(int)(3*z)]/l*sqrtf(x/(1-x));
         o->wi.x += r*cosf(2*LB_PI*y);
         o->wi.y += r*sinf(2*LB_PI*y);

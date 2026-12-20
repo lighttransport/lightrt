@@ -3,6 +3,58 @@
 #include <string.h>
 
 #include "bsdf.h"
+#include "lightbsdf_wave.h"
+
+static LbsWave spec_wave(const SpecSurface *s) {
+    LbsWave w = {s->wave[0], s->wave[1], s->wave[2],
+                 s->wave[3], s->wave[4], s->wave[5]};
+    return w;
+}
+
+static float spec_wave_eval(const SpecSurface *s, LbV wo, LbV wi,
+                            const float nm[3], float out[3]) {
+    float pdf = spec_eval_local(s, wo, wi, nm, out);
+    if (!lbs_wave_mix(&s->lp, spec_wave(s), wo)) return pdf;
+    LbParams q;
+    spec_lane_params(s, nm, &q);
+    return lbs_wave_terms_prepared(&s->lp, spec_wave(s), wo, wi, nm, out, NULL, pdf, &q);
+}
+
+static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, float y,
+                            float z, uint32_t seed, const float nm[3], LbSample *o) {
+    LbsWave w = spec_wave(s);
+    float t = lbs_wave_mix(&s->lp, w, wo);
+    if (!t) return spec_sample_local(s, wo, u, x, y, z, seed, nm, o);
+    u *= 1+t;
+    if (u < 1) {
+        if (!spec_sample_local(s, wo, u, x, y, z, seed, nm, o)) return 0;
+    } else {
+        wo = lb_normalize(wo);
+        o->transmitted = 0;
+        o->wi = lb_v(-wo.x,-wo.y,wo.z);
+        if (u < 1+t/2) {
+            LbParams q;
+            spec_lane_params(s, nm, &q);
+            o->delta = 1;
+            o->pdf = t/(2*(1+t));
+            lbs_wave_terms_prepared(&s->lp, w, wo, o->wi, nm, NULL, o->weight, 0, &q);
+            for (int i=0; i<3; i++) o->weight[i] /= o->pdf;
+            return 1;
+        }
+        o->delta = 0;
+        float l = s->lp.base_metalness == 0 ? w.coat_correlation_length_nm : w.correlation_length_nm;
+        float r = nm[lbs_dispersive(&s->lp) ? 0 : (int)(3*z)]/l*sqrtf(x/(1-x));
+        o->wi.x += r*cosf(2*LB_PI*y);
+        o->wi.y += r*sinf(2*LB_PI*y);
+        float zz = 1-o->wi.x*o->wi.x-o->wi.y*o->wi.y;
+        if (!(zz>0)) return 0;
+        o->wi.z = sqrtf(zz);
+    }
+    o->pdf = spec_wave_eval(s, wo, o->wi, nm, o->weight);
+    if (!(o->pdf>0)) return 0;
+    for (int i=0; i<3; i++) o->weight[i] /= o->pdf;
+    return 1;
+}
 
 static void clamp3(const v3 c, float out[3]) {
     out[0] = clampf(c.x, 0.0f, 1.0f); out[1] = clampf(c.y, 0.0f, 1.0f); out[2] = clampf(c.z, 0.0f, 1.0f);
@@ -46,7 +98,7 @@ float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], fl
     float cl = fabsf(v3_dot(wi, N));
     if (!(cl > 0.0f)) return 0.0f;
     float val[3];
-    float pdf = spec_eval_local(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)),
+    float pdf = spec_wave_eval(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)),
                                 lb_v(v3_dot(wi, t), v3_dot(wi, b), v3_dot(wi, N)), nm, val);
     for (int i = 0; i < 3; ++i) f[i] = val[i] / cl;
     return pdf;
@@ -58,7 +110,7 @@ int spec_sample(const SpecSurface *s, v3 Ns, v3 wo, pcg32 *rng, const float nm[3
     float r0 = pcg32_f(rng), r1 = pcg32_f(rng), r2 = pcg32_f(rng), r3 = pcg32_f(rng);
     uint32_t seed = s->lp.compensate ? (uint32_t)(pcg32_f(rng) * 16777216.0f) : 0u;
     LbSample ls;
-    if (!spec_sample_local(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, nm, &ls)) return 0;
+    if (!spec_wave_sample(s, lb_v(v3_dot(wo, t), v3_dot(wo, b), v3_dot(wo, N)), r0, r1, r2, r3, seed, nm, &ls)) return 0;
     out->wi = v3_normalize(to_world(v3_make(ls.wi.x, ls.wi.y, ls.wi.z), t, b, N));
     for (int i = 0; i < 3; ++i) out->weight[i] = ls.weight[i];
     out->pdf = ls.pdf;
