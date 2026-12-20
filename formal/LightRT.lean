@@ -17,6 +17,7 @@ import LightRT.Geom.BilinearSurface
 import LightRT.Geom.BezPatchReal
 import LightRT.Geom.BezPatchConvergence
 import LightRT.Geom.BezPatchSubdivision
+import LightRT.Subd.Bezier
 import LightRT.Geom.NURBSReal
 import LightRT.Geom.NURBSKnots
 import LightRT.Geom.Trim

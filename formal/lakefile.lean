@@ -19,3 +19,7 @@ lean_exe «cdiff» where
 /-- BVH validator over C-built trees (see tools/bvhdump.c). -/
 lean_exe «checkbvh» where
   root := `CheckBVH
+
+/-- Subd kernel test vectors (tests/test_subd_lean_vectors.c). -/
+lean_exe «subdvec» where
+  root := `SubdVec

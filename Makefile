@@ -201,6 +201,40 @@ info_vk:
 	@echo "CC: $(CC)"
 	@echo "CFLAGS: $(CFLAGS) $(C_SIMD)"
 
+
+# ---- Subdivision surfaces: direct ray tracing by Bezier clipping (lrt_subd) ----
+#   make subd_test              CPU kernel vs dense-tessellation oracle
+#   make subd_hip_test          HIP vs CPU parity   (./lightrt_c_subd_hip_test)
+#   make subd_cuda_test         CUDA vs CPU parity
+#   make subd_vk_test           Vulkan compute + ray-query (AABB) vs CPU parity
+# The parity tests take optional patch sets (uint32 n, n*48 floats, n wcp bytes).
+SUBD_SRC = lightrt_c_subd.c
+SUBD_CFLAGS = -std=c11 -Wall -Wextra -O2 -ffp-contract=off -D_GNU_SOURCE $(INCLUDES)
+ROCM_LIB ?= $(firstword $(wildcard $(ROCM_PATH)/core-*/lib) $(ROCM_PATH)/lib)
+CUDA_LIB ?= /usr/local/cuda/lib64
+
+subd_test:
+	$(CC) $(SUBD_CFLAGS) -o lightrt_c_subd_test tests/test_lightrt_c_subd.c $(SUBD_SRC) lightrt_c_tri.c -lm -lpthread
+
+subd_lean_vectors_test:
+	$(CC) $(SUBD_CFLAGS) -o lightrt_subd_lean_vectors_test tests/test_subd_lean_vectors.c -lm
+	./lightrt_subd_lean_vectors_test tests/subd_lean_vectors.txt
+
+# regenerate the vectors from the Lean model (needs the formal/ toolchain)
+subd_lean_vectors:
+	cd formal && lake build subdvec && lake exe subdvec > ../tests/subd_lean_vectors.txt
+
+subd_hip_test:
+	$(HIPCC) $(HIP_FLAGS) -x hip -c lightrt_c_subd_gpu.cu -o lightrt_c_subd_hip.o
+	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_HIP -o lightrt_c_subd_hip_test tests/test_lightrt_c_subd_gpu.c $(SUBD_SRC) lightrt_c_subd_hip.o -L$(ROCM_LIB) -Wl,-rpath,$(ROCM_LIB) -lamdhip64 -lstdc++ -lm
+
+subd_cuda_test:
+	$(NVCC) $(CUDA_FLAGS) -c lightrt_c_subd_gpu.cu -o lightrt_c_subd_cuda.o
+	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_CUDA -o lightrt_c_subd_cuda_test tests/test_lightrt_c_subd_gpu.c $(SUBD_SRC) lightrt_c_subd_cuda.o -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcudart -lstdc++ -lm
+
+subd_vk_test:
+	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_VK -o lightrt_c_subd_vk_test tests/test_lightrt_c_subd_gpu.c $(SUBD_SRC) $(VK_SOURCES) -ldl -lm -lpthread
+
 # ---- HIP (ROCm/AMD) GPU backend (opt-in; needs hipcc) ----
 # Build + run the HIP self-test:        make hip_test && ./lightrt_c_hip_test
 # Build the HIP benchmark:              make benchmark_hip && ./bench_hip
@@ -299,7 +333,7 @@ info_cuda:
 	@echo "CUDA_ARCH: $(CUDA_ARCH)"
 	@echo "CUDA_FLAGS: $(CUDA_FLAGS)"
 
-.PHONY: cuda_full_test hip_rtc_test c_tri_parallel_test c_tri_seam_test test_lrt_sqrtf all clean run benchmark obj_bench info vk_test shaders info_vk hip_dev_objs hip_test benchmark_hip info_hip cuda_test info_cuda formal bench_occ
+.PHONY: subd_lean_vectors_test subd_lean_vectors subd_test subd_hip_test subd_cuda_test subd_vk_test cuda_full_test hip_rtc_test c_tri_parallel_test c_tri_seam_test test_lrt_sqrtf all clean run benchmark obj_bench info vk_test shaders info_vk hip_dev_objs hip_test benchmark_hip info_hip cuda_test info_cuda formal bench_occ
 
 # Lean 4 formal verification (formal/): build specs+proofs, check the c2lean
 # translation is up to date, the sorry budget, the axiom allowlist, and run
