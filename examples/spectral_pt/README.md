@@ -86,6 +86,47 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
   lightusd-assets `physlight/` (CC BY-SA 4.0), peak-normalized and written inline
   as `Ke_spectral`. Generated scenes are not committed.
 
+## Sun and sky (Prague Sky Model)
+
+The sky is the Prague Sky Model (Wilkie et al. 2021, "A fitted radiance and
+attenuation model for realistic atmospheres"; Vevoda et al. 2022), the
+successor of Hošek & Wilkie 2012, "An analytic model for full spectral
+sky-dome radiance". Code and dataset are Apache-2.0
+([code](https://github.com/PetrVevoda/pragueskymodel),
+[dataset](https://zenodo.org/records/19140728)); `sky/fetch_prague.sh` puts the
+sources and the 103 MB ground-level dataset in `sky/deps/` (git-ignored).
+
+`sky/bake_sky` evaluates the model once, offline, into the same file types as
+the rest of the scene:
+
+- `sky.exr`: emissive spectral lat-long (sky radiance without the sun);
+  below the horizon each column repeats its horizon value,
+- `sun.exr`: 1×1 emissive spectrum, solar radiance after atmospheric
+  transmittance, for a uniform disc of half-angle 0.2667°,
+- `<name>.env`: `envmap`, `sun`, `sun_dir`, `sun_half_angle`. spectral_pt
+  reads `<scene>.env` next to the OBJ, or `--env file`.
+
+Rays that escape add the sky radiance. Next-event estimation samples the sun
+(a uniform cone) with probability 1, or 0.5 when the scene also has emissive
+triangles. The sky has no next-event estimation of its own. The ground dataset
+has 11 channels of 40 nm (320–760 nm); the model interpolates them to the
+5 nm grid.
+
+```bash
+sky/fetch_prague.sh && make sky
+python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
+    --physlight $PHYSLIGHT_DIR --out build/sunsky --sunsky --mesh dragon.obj
+./build/bake_sky --dataset sky/deps/PragueSkyModelDatasetGround.dat \
+    --out build/sunsky --elevation 45 --azimuth 0 --visibility 50 --albedo 0.2 \
+    --env-name colorchecker.env
+./build/spectral_pt build/sunsky/colorchecker.obj --spp 64 --auto-exposure
+```
+
+`--sunsky` drops the lamp and backdrop, adds a 400 m × 400 m ground plane
+(albedo 0.2, the value given to the sky model) and a camera pitched 30° down at
+the chart, with the horizon at the top of its 60° field of view. Azimuth 0
+puts the sun due south (+Z, behind the camera): a noon sun at 45° elevation.
+
 ## Checks
 
 `TINYEXR_DIR=... PHYSLIGHT_DIR=... ./run_checks.sh build-cuda-vk`:
@@ -95,7 +136,14 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
    compares the mean rendered band radiance over each patch's interior pixels
    with that prediction (pass: relative RMS < 2 % for all 24 patches). At 64 spp
    the worst patch is 1.2 %, at 256 spp 0.6 %: the error is Monte Carlo noise.
-2. `--diff`: CPU against each GPU backend at the same seed. On an RTX 3070
+2. `--check-sunsky`: with `--sunsky --ground-only` (a bare ground seen from
+   above) the ground must reflect a/π (E_sky + E_sun), with E_sky the exact
+   cosine integral of the sky texels and E_sun = L_sun π sin²α cos θ_s. On
+   CPU, CUDA and Vulkan: 0.15 % relative RMS at 64 spp, 0.09 % at 256 spp.
+   The sun term alone converges as noise (0.14 %, 0.09 %, 0.04 % at 64, 256,
+   1024 spp) once 1 − cos α is computed in double on the host; in float,
+   cos(0.27°) loses about 0.3 % of 1 − cos α.
+3. `--diff`: CPU against each GPU backend at the same seed. On an RTX 3070
    (ColorChecker area-light scene, 640×400, 16 spp, depth 8):
 
    | Backend | Time | rel RMSE vs CPU | Pixels differing > 1e-3 |

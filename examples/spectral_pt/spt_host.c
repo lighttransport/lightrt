@@ -21,6 +21,8 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
     }
+    if (s->env.data) ntex += (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
+    if (s->sun.data) ntex += SPT_NB;
     o->ntex = ntex ? ntex : 1;
     o->mats = (SptMatK *)calloc(s->nmats, sizeof(SptMatK));
     o->tex = (float *)calloc(o->ntex, sizeof(float));
@@ -43,10 +45,27 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         }
         d->emissive = (uint32_t)m->emissive;
     }
+    SptKScene *k = &o->k;
+    memset(k, 0, sizeof *k);
+    if (s->env.data) {
+        size_t n = (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
+        memcpy(o->tex + off, s->env.data, n * sizeof(float));
+        k->env_off = (uint32_t)off; k->env_w = (uint32_t)s->env.w; k->env_h = (uint32_t)s->env.h;
+        off += n;
+    }
+    if (s->sun.data) {
+        memcpy(o->tex + off, s->sun.data, SPT_NB * sizeof(float));
+        k->sun_off = (uint32_t)off;
+        k->has_sun = 1u;
+        off += SPT_NB;
+        memcpy(k->sun_dir, s->sun_dir, sizeof k->sun_dir);
+        double sh = sin(0.5 * (double)s->sun_half_angle);
+        k->sun_omc = (float)(2.0 * sh * sh);
+        k->p_sun = s->nlights ? 0.5f : 1.0f;
+    }
     for (int i = 0; i < SPT_NB; i++)
         for (int c = 0; c < 3; c++) o->cmf[i * 3 + c] = SP_CMF[i][c];
 
-    SptKScene *k = &o->k;
     k->verts = s->verts;
     k->uvs = s->uvs;
     k->mat = s->mat;

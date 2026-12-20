@@ -39,4 +39,26 @@ for be in cuda vk cuda-trace vk-trace; do
         echo "skip: backend $be"
     fi
 done
+# 3. sun and sky (Prague Sky Model), if sky/fetch_prague.sh has run: a bare
+#    ground must reflect a/pi (E_sky + E_sun) on every backend (rel RMS < 1 %)
+BAKE="$(dirname "$BIN")/bake_sky"
+[ -x "$BAKE" ] || BAKE="$HERE/build/bake_sky"
+DAT="$HERE/sky/deps/PragueSkyModelDatasetGround.dat"
+if [ -x "$BAKE" ] && [ -f "$DAT" ]; then
+    python3 "$GEN" --tinyexr "$TINYEXR_DIR" --physlight "$PHYSLIGHT_DIR" --out "$OUT/ground" \
+        --sunsky --ground-only
+    "$BAKE" --dataset "$DAT" --out "$OUT/ground" --elevation 45 --azimuth 0 \
+        --env-name colorchecker.env
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/ground/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            "$BIN" "$OUT/ground/colorchecker.obj" --w 320 --h 320 --spp 64 --backend "$be" \
+                --out "$OUT/ground_$be" --check-sunsky
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: sun-sky check (run sky/fetch_prague.sh and make sky)"
+fi
 echo "all checks passed"

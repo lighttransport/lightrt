@@ -264,8 +264,52 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
     return 1;
 }
 
+int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen) {
+    FILE *f = fopen(path, "r");
+    if (!f) { snprintf(err, errlen, "%s: cannot open", path); return 0; }
+    char dir[4096] = "";
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        size_t n = (size_t)(slash - path) + 1;
+        if (n >= sizeof dir) n = sizeof dir - 1;
+        memcpy(dir, path, n);
+        dir[n] = '\0';
+    }
+    char line[4352], file[4096];
+    int ok = 1, seen_dir = 0;
+    s->sun_half_angle = 0.004654793f;
+    while (ok && fgets(line, sizeof line, f)) {
+        float a, b, c;
+        if (sscanf(line, "envmap %4095s", file) == 1) {
+            free(s->env.data);
+            ok = tex_exr(&s->env, dir, file, 1.0, err, errlen);
+        } else if (sscanf(line, "sun_dir %f %f %f", &a, &b, &c) == 3) {
+            float l = sqrtf(a * a + b * b + c * c);
+            ok = l > 0.0f;
+            if (ok) { s->sun_dir[0] = a / l; s->sun_dir[1] = b / l; s->sun_dir[2] = c / l; }
+            seen_dir = 1;
+        } else if (sscanf(line, "sun_half_angle %f", &a) == 1) {
+            ok = a > 0.0f && a < 0.5f;
+            s->sun_half_angle = a;
+        } else if (sscanf(line, "sun %4095s", file) == 1) {
+            free(s->sun.data);
+            ok = tex_exr(&s->sun, dir, file, 1.0, err, errlen) && s->sun.w == 1 && s->sun.h == 1;
+            if (!ok && !err[0]) snprintf(err, errlen, "%s: sun EXR must be 1x1", file);
+        }
+    }
+    fclose(f);
+    if (ok && s->sun.data && !seen_dir) {
+        snprintf(err, errlen, "%s: sun without sun_dir", path);
+        ok = 0;
+    }
+    if (!ok && !err[0]) snprintf(err, errlen, "%s: bad value", path);
+    return ok;
+}
+
 void spt_scene_free(SptScene *s) {
     if (s->bvh) lrt_tri_scene_free(s->bvh);
+    free(s->env.data);
+    free(s->sun.data);
     for (size_t i = 0; s->mats && i < s->nmats; i++) {
         free(s->mats[i].kd.data);
         free(s->mats[i].ke.data);

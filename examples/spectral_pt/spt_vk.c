@@ -30,7 +30,9 @@ typedef struct {
     char name[160];
 } VkRenderer;
 
-/* Packs the kernel scene: floats into SF, uints into SU (10-word offset header). */
+/* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
+ * 20-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits). */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
@@ -42,18 +44,25 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
     for (int i = 0; i < 7; i++) *nf += fsz[i];
-    *nu = 10;
+    *nu = 20;
     for (int i = 0; i < 3; i++) *nu += usz[i];
     *pf = (float *)malloc(*nf * sizeof(float));
     *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
     if (!*pf || !*pu) return 0;
-    size_t of = 0, ou = 10;
+    size_t of = 0, ou = 20;
     for (int i = 0; i < 7; i++) {
         (*pu)[i] = (uint32_t)of;
         if (kh->nlights == 0 && (i == 3 || i == 4)) memset(*pf + of, 0, sizeof(float));
         else memcpy(*pf + of, fsrc[i], fsz[i] * sizeof(float));
         of += fsz[i];
     }
+    const SptKScene *k = &kh->k;
+    uint32_t *hd = *pu;
+    hd[10] = k->env_off; hd[11] = k->env_w; hd[12] = k->env_h;
+    hd[13] = k->sun_off; hd[14] = k->has_sun;
+    memcpy(&hd[15], k->sun_dir, 3 * sizeof(float));
+    memcpy(&hd[18], &k->sun_omc, sizeof(float));
+    memcpy(&hd[19], &k->p_sun, sizeof(float));
     for (int i = 0; i < 3; i++) {
         (*pu)[7 + i] = (uint32_t)ou;
         if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;

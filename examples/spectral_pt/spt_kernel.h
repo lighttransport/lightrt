@@ -74,6 +74,14 @@ typedef struct SptKScene {
     const float *tri_light;  /* per triangle: light index, -1 if none */
     const float *cmf;        /* SPT_NB * 3, CIE 1931 2 deg, 380..780 nm */
     uint32_t nlights;
+    /* environment (lat-long spectral texture in tex, 0 = none) and sun:
+     * a uniform disc of half-angle acos(1 - sun_omc), radiance at tex[sun_off] */
+    uint32_t env_off, env_w, env_h;
+    uint32_t sun_off, has_sun;
+    float sun_dir[3];
+    float sun_omc;   /* 1 - cos(half-angle), precomputed in double: in float,
+                        cos(0.27 deg) loses ~0.3 % of 1 - cos */
+    float p_sun;     /* probability that NEE samples the sun, not an area light */
     uint32_t w, h;
     uint32_t seed;
     float eps;
@@ -172,6 +180,23 @@ SPT_FN void spt_surf(const SptKScene *s, uint32_t tri, float b1, float b2,
 
 SPT_FN void spt_inert(SptRay *r) { r->tmin = 0.0f; r->tmax = -1.0f; }
 
+/* Environment radiance seen along unit direction d (Y up; lat-long with
+ * u = atan2(d.x, -d.z) / 2pi + 0.5 and image row 0 at the zenith). */
+SPT_FN float spt_env(const SptKScene *s, const float *d, float nm) {
+    if (s->env_w == 0u) return 0.0f;
+    float u = atan2f(d[0], -d[2]) * (0.5f / SPT_PI) + 0.5f;
+    float v = 1.0f - acosf(fminf(fmaxf(d[1], -1.0f), 1.0f)) / SPT_PI;
+    return spt_tex(s->tex, s->env_off, s->env_w, s->env_h, u, v, nm);
+}
+
+/* Orthonormal tangents of unit n. */
+SPT_FN void spt_frame(const float *n, float *tx, float *ty) {
+    float a[3] = {fabsf(n[0]) > 0.9f ? 0.0f : 1.0f, fabsf(n[0]) > 0.9f ? 1.0f : 0.0f, 0.0f};
+    spt_cross(tx, a, n);
+    spt_normalize(tx);
+    spt_cross(ty, n, tx);
+}
+
 /* ---- kernels --------------------------------------------------------------- */
 SPT_FN void spt_k_raygen(const SptKScene *s, uint32_t i, uint32_t pass,
                          SptPath *P, SptRay *rays) {
@@ -212,7 +237,18 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     spt_inert(sr);
     if (!p->alive) return;
     const SptHit *h = &hits[i];
-    if (h->prim_id == SPT_NO_HIT) { p->alive = 0u; spt_inert(&rays[i]); return; }
+    if (h->prim_id == SPT_NO_HIT) {
+        /* escaped: environment (it holds no sun, so no MIS is needed) */
+        if (s->env_w) {
+            float L[SPT_NLAMBDA];
+            for (int j = 0; j < SPT_NLAMBDA; j++)
+                L[j] = p->T[j] * spt_env(s, rays[i].dir, p->lam[j]);
+            spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
+        }
+        p->alive = 0u;
+        spt_inert(&rays[i]);
+        return;
+    }
     SptRay *r = &rays[i];
     uint32_t tri = h->prim_id;
     const SptMatK *m = &s->mats[s->mat[tri]];
@@ -229,7 +265,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
         float w = 1.0f;
         if (p->pdf_bsdf > 0.0f) {
             uint32_t li = (uint32_t)s->tri_light[tri];
-            float pl = s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
+            float pl = (1.0f - s->p_sun) * s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
             w = p->pdf_bsdf * p->pdf_bsdf / (p->pdf_bsdf * p->pdf_bsdf + pl * pl);
         }
         float L[SPT_NLAMBDA];
@@ -253,8 +289,33 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     for (int c = 0; c < 3; c++) org[c] = sp.p[c] + n[c] * s->eps;
     uint32_t d1 = depth + 1u;
 
-    /* next-event estimation: light by power, point uniform on the triangle */
-    if (s->nlights > 0u) {
+    /* next-event estimation: the sun with probability p_sun (uniform cone),
+     * else an area light by power, point uniform on the triangle */
+    float sel = spt_rnd(i, pass, d1, 6u, s->seed);
+    if (s->has_sun && sel < s->p_sun) {
+        float u1 = spt_rnd(i, pass, d1, 1u, s->seed);
+        float u2 = spt_rnd(i, pass, d1, 2u, s->seed);
+        float t = u1 * s->sun_omc; /* 1 - cos(theta), uniform in solid angle */
+        float ct = 1.0f - t, st = sqrtf(t * (2.0f - t));
+        float ph = 2.0f * SPT_PI * u2;
+        float sx[3], sy[3];
+        spt_frame(s->sun_dir, sx, sy);
+        float wi[3];
+        for (int c = 0; c < 3; c++)
+            wi[c] = st * cosf(ph) * sx[c] + st * sinf(ph) * sy[c] + ct * s->sun_dir[c];
+        float cos_s = spt_dot(n, wi);
+        if (cos_s > 0.0f) {
+            float omega = 2.0f * SPT_PI * s->sun_omc; /* 1 / pdf */
+            for (int j = 0; j < SPT_NLAMBDA; j++)
+                sh->L[j] = p->T[j] * kd[j] / SPT_PI *
+                           spt_tex(s->tex, s->sun_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]) *
+                           cos_s * omega / s->p_sun;
+            sh->valid = 1u;
+            for (int c = 0; c < 3; c++) { sr->org[c] = org[c]; sr->dir[c] = wi[c]; }
+            sr->tmin = 0.0f;
+            sr->tmax = 1e30f;
+        }
+    } else if (s->nlights > 0u) {
         float u0 = spt_rnd(i, pass, d1, 0u, s->seed);
         float u1 = spt_rnd(i, pass, d1, 1u, s->seed);
         float u2 = spt_rnd(i, pass, d1, 2u, s->seed);
@@ -275,7 +336,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
         float cos_s = spt_dot(n, wi), cos_l = -spt_dot(lng, wi);
         if (cos_s > 0.0f && cos_l > 0.0f) {
             const SptMatK *lm = &s->mats[s->mat[lt]];
-            float pl = s->light_pmf[lo] / lp.area * dist2 / cos_l;
+            float pl = (1.0f - s->p_sun) * s->light_pmf[lo] / lp.area * dist2 / cos_l;
             float pb = cos_s / SPT_PI;
             float w = pl * pl / (pl * pl + pb * pb);
             for (int j = 0; j < SPT_NLAMBDA; j++)
@@ -293,11 +354,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, uint32_t pass,
     /* cosine-weighted bounce */
     float r1 = spt_rnd(i, pass, d1, 3u, s->seed);
     float r2 = spt_rnd(i, pass, d1, 4u, s->seed);
-    float a[3] = {fabsf(n[0]) > 0.9f ? 0.0f : 1.0f, fabsf(n[0]) > 0.9f ? 1.0f : 0.0f, 0.0f};
     float tx[3], ty[3];
-    spt_cross(tx, a, n);
-    spt_normalize(tx);
-    spt_cross(ty, n, tx);
+    spt_frame(n, tx, ty);
     float rr = sqrtf(r1), phi = 2.0f * SPT_PI * r2;
     float lx = rr * cosf(phi), ly = rr * sinf(phi), lz = sqrtf(fmaxf(0.0f, 1.0f - r1));
     for (int c = 0; c < 3; c++) {

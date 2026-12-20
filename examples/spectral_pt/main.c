@@ -138,6 +138,60 @@ static int check_uniform(const SptScene *s, const float *bands, const int32_t *p
     return npatch == 24 && worst < 0.02;
 }
 
+/* With an environment and sun and no occluders, a Lambertian ground of
+ * reflectance a reflects L = a/pi (E_sky + E_sun). E_sky: cosine integral of
+ * the lat-long texels above the horizon, exact for the renderer's nearest-
+ * texel lookup (per row, int cos sin dtheta = (sin^2 t1 - sin^2 t0)/2).
+ * E_sun: L_sun * pi sin^2(alpha) * cos(theta_s), the projected solid angle
+ * of the disc. Compares the mean band radiance over the "ground" pixels. */
+static int check_sunsky(const SptScene *s, const float *bands, const int32_t *pm, int w,
+                        int h, int spp) {
+    const SptMaterial *g = NULL;
+    int32_t gid = -1;
+    for (size_t i = 0; i < s->nmats; i++)
+        if (!strcmp(s->mats[i].name, "ground")) { g = &s->mats[i]; gid = (int32_t)i; }
+    if (!g || (!s->env.data && !s->sun.data)) {
+        fprintf(stderr, "check-sunsky: needs a 'ground' material and a sky or sun\n");
+        return 0;
+    }
+    double E[SPT_NB] = {0};
+    const int ew = s->env.w, eh = s->env.h;
+    for (int y = 0; s->env.data && y < eh; y++) {
+        double t0 = SPT_PI * y / eh, t1 = SPT_PI * (y + 1) / eh;
+        if (t0 >= 0.5 * SPT_PI) break;
+        if (t1 > 0.5 * SPT_PI) t1 = 0.5 * SPT_PI;
+        double wrow = 0.5 * (sin(t1) * sin(t1) - sin(t0) * sin(t0)) * (2.0 * SPT_PI / ew);
+        for (int x = 0; x < ew; x++)
+            for (int b = 0; b < SPT_NB; b++)
+                E[b] += wrow * s->env.data[((size_t)y * ew + x) * SPT_NB + b];
+    }
+    double sa = sin(s->sun_half_angle), cs = s->sun_dir[1];
+    for (int b = 0; s->sun.data && b < SPT_NB; b++) E[b] += s->sun.data[b] * SPT_PI * sa * sa * cs;
+    double acc[NBANDS] = {0};
+    size_t cnt = 0;
+    for (int i = 0; i < w * h; i++) {
+        if (pm[i] != gid) continue;
+        for (int b = 0; b < NBANDS; b++) acc[b] += bands[(size_t)i * NBANDS + (size_t)b];
+        cnt++;
+    }
+    if (!cnt) { fprintf(stderr, "check-sunsky: no ground pixels\n"); return 0; }
+    double num = 0, den = 0, maxrel = 0;
+    for (int b = 0; b < NBANDS; b++) {
+        double a = 0.5 * (g->kd.data[b] + g->kd.data[b + 1]);
+        /* kd and E are linear in lambda over the band: mean of the product */
+        double ref = a / SPT_PI * 0.5 * (E[b] + E[b + 1]);
+        double got = acc[b] / (double)cnt / spp;
+        num += (got - ref) * (got - ref);
+        den += ref * ref;
+        if (ref > 0) maxrel = fmax(maxrel, fabs(got - ref) / ref);
+        if (b % 16 == 0)
+            printf("  %5.1f nm  rendered %.5g  expected %.5g\n", 382.5 + 5.0 * b, got, ref);
+    }
+    double rel = sqrt(num / (den > 0 ? den : 1));
+    printf("check-sunsky: %zu ground pixels, rel RMS %.4f, max rel %.4f\n", cnt, rel, maxrel);
+    return rel < 0.01;
+}
+
 static int diff_exr(const char *a, const char *b) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
@@ -178,7 +232,8 @@ static int diff_exr(const char *a, const char *b) {
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--diff") == 0) return diff_exr(argv[2], argv[3]);
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
-    int check = 0;
+    int check = 0, auto_exp = 0;
+    const char *envfile = NULL;
     Opts o = {640, 400, 16, 8, 1u, 1.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -193,6 +248,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--exposure") && more) o.exposure = (float)atof(argv[++i]);
         else if (!strcmp(a, "--out") && more) outp = argv[++i];
         else if (!strcmp(a, "--check-uniform")) check = 1;
+        else if (!strcmp(a, "--check-sunsky")) check = 2;
+        else if (!strcmp(a, "--env") && more) envfile = argv[++i];
+        else if (!strcmp(a, "--auto-exposure")) auto_exp = 1;
         else if (a[0] != '-' && !obj) obj = a;
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
@@ -201,7 +259,8 @@ int main(int argc, char **argv) {
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--out prefix] [--check-uniform]\n"
+                "       [--out prefix] [--check-uniform|--check-sunsky] [--env file.env]\n"
+                "       [--auto-exposure]\n"
                 "       spectral_pt --diff a.exr b.exr\n");
         return 2;
     }
@@ -223,6 +282,24 @@ int main(int argc, char **argv) {
     if (!spt_scene_load(obj, &scene, err, sizeof err)) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
+    }
+    {   /* environment: --env, else <scene>.env next to the OBJ if present */
+        char envbuf[4096];
+        const char *ep = envfile;
+        if (!ep) {
+            snprintf(envbuf, sizeof envbuf, "%s", obj);
+            char *dot = strrchr(envbuf, '.');
+            if (dot && (size_t)(dot - envbuf) + 5 < sizeof envbuf) strcpy(dot, ".env");
+            FILE *t = fopen(envbuf, "r");
+            if (t) { fclose(t); ep = envbuf; }
+        }
+        if (ep && !spt_env_load(ep, &scene, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            spt_scene_free(&scene);
+            return 1;
+        }
+        if (ep) printf("environment: %s (sky %dx%d%s)\n", ep, scene.env.w, scene.env.h,
+                       scene.sun.data ? ", sun" : "");
     }
     SptRenderer *rr = NULL;
     if (!strcmp(backend, "cpu")) rr = spt_renderer_host(spt_tracer_cpu(&scene));
@@ -259,11 +336,19 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s.exr", outp);
     int ok = write_exr(path, bands, o.w, o.h, o.spp);
     printf("%s %s\n", ok ? "wrote" : "FAILED to write", path);
+    if (auto_exp) {   /* mean Y of the image -> 0.18 */
+        double ysum = 0.0;
+        for (size_t i = 0; i < npix; i++) ysum += xyz[i * 3 + 1];
+        double ymean = ysum / (double)npix / o.spp / SP_YBAR_INTEGRAL;
+        if (ymean > 0.0) o.exposure = (float)(0.18 / ymean);
+        printf("auto exposure: %.4g\n", o.exposure);
+    }
     snprintf(path, sizeof path, "%s.ppm", outp);
     ok = write_ppm(path, xyz, o.w, o.h, o.spp, o.exposure) && ok;
     printf("%s %s\n", ok ? "wrote" : "FAILED to write", path);
     int rc = ok ? 0 : 1;
-    if (check && !check_uniform(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
+    if (check == 1 && !check_uniform(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
+    if (check == 2 && !check_sunsky(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     rr->destroy(rr);
     spt_khost_free(&kh);
     spt_scene_free(&scene);

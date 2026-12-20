@@ -43,6 +43,11 @@ typedef struct SptScene {
     float *light_pmf;   /* probability of choosing light i */
     size_t nlights;
     float *tri_light_index; /* ntris: index into light arrays, -1 if none */
+    /* environment (sky) and sun, from an .env file (spt_env_load) */
+    SptTexture env;         /* lat-long, data NULL if none */
+    SptTexture sun;         /* 1x1 spectral radiance, data NULL if none */
+    float sun_dir[3];       /* unit, towards the sun */
+    float sun_half_angle;   /* radians */
 } SptScene;
 
 typedef struct SptCamera {
@@ -52,6 +57,9 @@ typedef struct SptCamera {
 int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen);
 void spt_scene_free(SptScene *s);
 int spt_camera_load(const char *path, SptCamera *cam);
+/* Reads an .env file (envmap <exr>, sun <exr>, sun_dir x y z,
+ * sun_half_angle rad; paths relative to the file). 0 on error. */
+int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen);
 
 /* Evaluates a spectral texture at uv for wavelength nm (linear in lambda,
  * nearest texel). */

@@ -61,6 +61,15 @@ $(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h | $(BUILD)/tp
 $(BUILD)/tp:
 	mkdir -p $@
 
+# Prague Sky Model baker (run sky/fetch_prague.sh first)
+CXX ?= c++
+SKY_TP_O = $(filter-out $(BUILD)/tp/lightrt_%.o $(BUILD)/tp/tiny_obj_c.o $(BUILD)/tp/tobj_%.o,$(TP_O))
+.PHONY: sky
+sky: $(BUILD)/bake_sky
+$(BUILD)/bake_sky: sky/bake_sky.cc sky/deps/PragueSkyModel.cpp $(SKY_TP_O)
+	$(CXX) -std=c++17 -O2 -fopenmp -DEXR_NO_ZSTD -Isky/deps -I$(TINYEXR)/include -o $@ \
+		sky/bake_sky.cc sky/deps/PragueSkyModel.cpp $(SKY_TP_O) -lm
+
 .PHONY: clean
 clean:
 	rm -rf build build-cuda build-vk build-cuda-vk
