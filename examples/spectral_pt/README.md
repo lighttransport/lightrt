@@ -117,15 +117,16 @@ sky/fetch_prague.sh && make sky
 python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
     --physlight $PHYSLIGHT_DIR --out build/sunsky --sunsky --mesh dragon.obj
 ./build/bake_sky --dataset sky/deps/PragueSkyModelDatasetGround.dat \
-    --out build/sunsky --elevation 45 --azimuth 0 --visibility 50 --albedo 0.2 \
+    --out build/sunsky --elevation 45 --azimuth 60 --visibility 50 --albedo 0.2 \
     --env-name colorchecker.env
 ./build/spectral_pt build/sunsky/colorchecker.obj --spp 64 --auto-exposure
 ```
 
 `--sunsky` drops the lamp and backdrop, adds a 400 m × 400 m ground plane
 (albedo 0.2, the value given to the sky model) and a camera pitched 30° down at
-the chart, with the horizon at the top of its 60° field of view. Azimuth 0
-puts the sun due south (+Z, behind the camera): a noon sun at 45° elevation.
+the chart, with the horizon at the top of its 60° field of view. Azimuth 0 puts the sun due south (+Z, behind the camera), where the
+dragon hides its own shadow; azimuth 60 swings it 60° towards +X, so the
+shadows of the dragon and the chart fall to the left.
 
 ## Checks
 
