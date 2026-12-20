@@ -184,12 +184,15 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
     out->ntris = ntris;
     out->verts = (float *)malloc(ntris * 9 * sizeof(float));
     out->uvs = (float *)calloc(ntris * 6, sizeof(float));
+    out->nrm = (float *)calloc(ntris * 9, sizeof(float));
     out->mat = (uint32_t *)malloc(ntris * sizeof(uint32_t));
-    ok = ok && ntris > 0 && out->verts && out->uvs && out->mat;
+    ok = ok && ntris > 0 && out->verts && out->uvs && out->nrm && out->mat;
     if (ok) {
         const tobj_real *V = sc.attrib.vertices.ptr;
         const tobj_real *T = sc.attrib.texcoords.ptr;
+        const tobj_real *Nn = sc.attrib.normals.ptr;
         size_t nv = sc.attrib.vertices.count / 3, nt = sc.attrib.texcoords.count / 2;
+        size_t nn = sc.attrib.normals.count / 3;
         size_t t = 0;
         for (size_t s = 0; ok && s < sc.num_shapes; s++) {
             const tobj_mesh *mesh = &sc.shapes[s].mesh;
@@ -211,6 +214,10 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
                             for (int c = 0; c < 2; c++)
                                 out->uvs[t * 6 + (size_t)k * 2 + (size_t)c] =
                                     (float)T[(size_t)ix.texcoord_index * 2 + (size_t)c];
+                        if (ix.normal_index >= 0 && (size_t)ix.normal_index < nn)
+                            for (int c = 0; c < 3; c++)
+                                out->nrm[t * 9 + (size_t)k * 3 + (size_t)c] =
+                                    (float)Nn[(size_t)ix.normal_index * 3 + (size_t)c];
                     }
                     int mid = mesh->material_ids ? mesh->material_ids[f] : -1;
                     out->mat[t] = (mid >= 0 && (size_t)mid < sc.num_materials)
@@ -346,6 +353,7 @@ void spt_scene_free(SptScene *s) {
     free(s->mats);
     free(s->verts);
     free(s->uvs);
+    free(s->nrm);
     free(s->mat);
     free(s->light_tris);
     free(s->light_cdf);

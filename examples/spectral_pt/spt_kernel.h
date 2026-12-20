@@ -95,6 +95,7 @@ typedef struct SptCamK {
 typedef struct SptKScene {
     const float *verts;      /* 9 per triangle */
     const float *uvs;        /* 6 per triangle */
+    const float *nrm;        /* 9 per triangle: vertex normals, 0 = use the face normal */
     const uint32_t *mat;     /* per triangle */
     const SptMatK *mats;
     const float *tex;
@@ -210,6 +211,25 @@ SPT_FN void spt_surf(const SptKScene *s, uint32_t tri, float b1, float b2,
 }
 
 SPT_FN void spt_inert(SptRay *r) { r->tmin = 0.0f; r->tmax = -1.0f; }
+
+/* Shading normal at barycentrics (b1, b2) of tri: the interpolated vertex
+ * normals (OBJ vn), on the side of the unit geometric normal ng; ng itself if
+ * the triangle has none. The geometric normal still decides sides and
+ * offsets: a direction that the shading normal sends through the surface is
+ * rejected or falls back to ng where it is used. */
+SPT_FN void spt_shading_normal(const SptKScene *s, uint32_t tri, float b1, float b2,
+                               const float *ng, float *ns) {
+    const float *v = s->nrm + tri * 9u;
+    float b0 = 1.0f - b1 - b2;
+    for (int c = 0; c < 3; c++) ns[c] = b0 * v[c] + b1 * v[3 + c] + b2 * v[6 + c];
+    float l = sqrtf(spt_dot(ns, ns));
+    if (!(l > 1e-12f)) {
+        for (int c = 0; c < 3; c++) ns[c] = ng[c];
+        return;
+    }
+    float sg = spt_dot(ns, ng) < 0.0f ? -1.0f / l : 1.0f / l;
+    for (int c = 0; c < 3; c++) ns[c] *= sg;
+}
 
 /* Environment radiance seen along unit direction d (Y up; lat-long with
  * u = atan2(d.x, -d.z) / 2pi + 0.5 and image row 0 at the zenith). */
@@ -349,7 +369,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     /* inside a medium: the flight ended in a scattering event (no hit) or at
      * the boundary */
     int exiting = 0;
-    float n_ex[3] = {0.0f, 0.0f, 0.0f}, bt[SPT_NLAMBDA];
+    float n_ex[3] = {0.0f, 0.0f, 0.0f}, ns_ex[3] = {0.0f, 0.0f, 0.0f}, bt[SPT_NLAMBDA];
     if (p->medium) {
         const SptMatK *mm = &s->mats[p->medium - 1u];
         int scatter = h->prim_id == SPT_NO_HIT;
@@ -380,20 +400,26 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         spt_surf(s, h->prim_id, h->u, h->v, &sb);
         float no[3] = {sb.ng[0], sb.ng[1], sb.ng[2]};
         spt_normalize(no);
-        float ci = spt_dot(no, r->dir);
-        if (ci < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; ci = -ci; }
+        if (spt_dot(no, r->dir) < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; }
+        float ns[3];
+        spt_shading_normal(s, h->prim_id, h->u, h->v, no, ns);
+        float ci = spt_dot(ns, r->dir);
+        if (!(ci > 0.0f)) { for (int c = 0; c < 3; c++) ns[c] = no[c]; ci = spt_dot(no, r->dir); }
         if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, mm->eta, 1.0f)) {
-            /* internal reflection */
+            /* internal reflection (about the geometric normal if the shading
+             * normal would send it out) */
             float o[3], wr[3], em = spt_medium_eps(s, mm, p->lam);
-            for (int c = 0; c < 3; c++) {
-                o[c] = sb.p[c] - no[c] * em;
-                wr[c] = r->dir[c] - 2.0f * ci * no[c];
+            for (int c = 0; c < 3; c++) wr[c] = r->dir[c] - 2.0f * ci * ns[c];
+            if (spt_dot(wr, no) >= 0.0f) {
+                float cg = spt_dot(no, r->dir);
+                for (int c = 0; c < 3; c++) wr[c] = r->dir[c] - 2.0f * cg * no[c];
             }
+            for (int c = 0; c < 3; c++) o[c] = sb.p[c] - no[c] * em;
             spt_set_ray(r, o, wr, spt_flight(s, mm, p->lam, u0, u7));
             return;
         }
         exiting = 1;
-        for (int c = 0; c < 3; c++) n_ex[c] = no[c];
+        for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
         for (int j = 0; j < SPT_NLAMBDA; j++)
             bt[j] = spt_tex(s->tex, mm->bt_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
         p->medium = 0u;
@@ -422,8 +448,12 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     /* entering a medium: Fresnel reflection or refraction through the
      * boundary layer */
     if (!exiting && m->sss) {
-        float no[3] = {ng[0], ng[1], ng[2]}, ci = cos_front;
-        if (ci < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; ci = -ci; }
+        float no[3] = {ng[0], ng[1], ng[2]};
+        if (cos_front < 0.0f) { no[0] = -no[0]; no[1] = -no[1]; no[2] = -no[2]; }
+        float ns[3];
+        spt_shading_normal(s, tri, h->u, h->v, no, ns);
+        float ci = -spt_dot(ns, r->dir);
+        if (!(ci > 0.0f)) { for (int c = 0; c < 3; c++) ns[c] = no[c]; ci = -spt_dot(no, r->dir); }
         float o[3], w2[3], br[SPT_NLAMBDA], tb[SPT_NLAMBDA], pr = 0.0f;
         for (int j = 0; j < SPT_NLAMBDA; j++) {
             br[j] = spt_tex(s->tex, m->br_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
@@ -432,24 +462,29 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         }
         pr = fminf(pr, 0.95f);
         if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, 1.0f, m->eta)) {
-            for (int c = 0; c < 3; c++) {
-                o[c] = sp.p[c] + no[c] * s->eps;
-                w2[c] = r->dir[c] + 2.0f * ci * no[c];
+            for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * ci * ns[c];
+            if (spt_dot(w2, no) <= 0.0f) {
+                float cg = -spt_dot(no, r->dir);
+                for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * cg * no[c];
             }
+            for (int c = 0; c < 3; c++) o[c] = sp.p[c] + no[c] * s->eps;
             spt_set_ray(r, o, w2, 1e30f);
             p->pdf_bsdf = 0.0f; /* specular: emission is taken without MIS */
         } else if (pr > 0.0f && spt_rnd(i, pass, d1, 8u, s->seed) < pr) {
             /* scattered back by the boundary layer: a Lambertian of br / pr */
             exiting = 1;
-            for (int c = 0; c < 3; c++) n_ex[c] = no[c];
+            for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
             for (int j = 0; j < SPT_NLAMBDA; j++) bt[j] = br[j] / pr;
         } else {
             float e = 1.0f / m->eta, ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ci * ci)));
             float em = spt_medium_eps(s, m, p->lam);
-            for (int c = 0; c < 3; c++) {
-                o[c] = sp.p[c] - no[c] * em;
-                w2[c] = e * r->dir[c] + (e * ci - ct) * no[c];
+            for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * ci - ct) * ns[c];
+            if (spt_dot(w2, no) >= 0.0f) { /* refract about the geometric normal */
+                float cg = -spt_dot(no, r->dir);
+                ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - cg * cg)));
+                for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * cg - ct) * no[c];
             }
+            for (int c = 0; c < 3; c++) o[c] = sp.p[c] - no[c] * em;
             spt_normalize(w2);
             for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= tb[j] / (1.0f - pr);
             p->medium = s->mat[tri] + 1u;
@@ -481,9 +516,10 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     }
 
     /* two-sided Lambertian; a medium's exit point is one of reflectance bt */
-    float n[3] = {ng[0], ng[1], ng[2]};
+    float n[3] = {ng[0], ng[1], ng[2]}, ns[3];
     if (cos_front < 0.0f) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
-    if (exiting) for (int c = 0; c < 3; c++) n[c] = n_ex[c];
+    if (exiting) for (int c = 0; c < 3; c++) { n[c] = n_ex[c]; ns[c] = ns_ex[c]; }
+    else spt_shading_normal(s, tri, h->u, h->v, n, ns);
     float kd[SPT_NLAMBDA], kmax = 0.0f;
     for (int j = 0; j < SPT_NLAMBDA; j++) {
         kd[j] = exiting ? bt[j]
@@ -509,8 +545,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float wi[3];
         for (int c = 0; c < 3; c++)
             wi[c] = st * cosf(ph) * sx[c] + st * sinf(ph) * sy[c] + ct * s->sun_dir[c];
-        float cos_s = spt_dot(n, wi);
-        if (cos_s > 0.0f) {
+        float cos_s = spt_dot(ns, wi);
+        if (cos_s > 0.0f && spt_dot(n, wi) > 0.0f) {
             float omega = 2.0f * SPT_PI * s->sun_omc; /* 1 / pdf */
             for (int j = 0; j < SPT_NLAMBDA; j++)
                 sh->L[j] = p->T[j] * kd[j] / SPT_PI *
@@ -539,8 +575,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float wi[3] = {d[0] / dist, d[1] / dist, d[2] / dist};
         float lng[3] = {lp.ng[0], lp.ng[1], lp.ng[2]};
         spt_normalize(lng);
-        float cos_s = spt_dot(n, wi), cos_l = -spt_dot(lng, wi);
-        if (cos_s > 0.0f && cos_l > 0.0f) {
+        float cos_s = spt_dot(ns, wi), cos_l = -spt_dot(lng, wi);
+        if (cos_s > 0.0f && cos_l > 0.0f && spt_dot(n, wi) > 0.0f) {
             const SptMatK *lm = &s->mats[s->mat[lt]];
             float pl = (1.0f - s->p_sun) * s->light_pmf[lo] / lp.area * dist2 / cos_l;
             float pb = cos_s / SPT_PI;
@@ -561,12 +597,12 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     float r1 = spt_rnd(i, pass, d1, 3u, s->seed);
     float r2 = spt_rnd(i, pass, d1, 4u, s->seed);
     float tx[3], ty[3];
-    spt_frame(n, tx, ty);
+    spt_frame(ns, tx, ty);
     float rr = sqrtf(r1), phi = 2.0f * SPT_PI * r2;
     float lx = rr * cosf(phi), ly = rr * sinf(phi), lz = sqrtf(fmaxf(0.0f, 1.0f - r1));
     for (int c = 0; c < 3; c++) {
         r->org[c] = org[c];
-        r->dir[c] = lx * tx[c] + ly * ty[c] + lz * n[c];
+        r->dir[c] = lx * tx[c] + ly * ty[c] + lz * ns[c];
     }
     r->tmin = 0.0f;
     r->tmax = 1e30f;
@@ -574,6 +610,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= kd[j]; /* f cos / pdf */
     if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))
         p->alive = 0u;
+    if (spt_dot(r->dir, n) <= 0.0f) p->alive = 0u; /* below the geometric surface */
     if (p->pdf_bsdf <= 0.0f) p->alive = 0u;
     if (!p->alive) spt_inert(r);
 }

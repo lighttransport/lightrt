@@ -142,6 +142,23 @@ python3 scripts/make_colorchecker_scene.py --tinyexr $TINYEXR_DIR \
     --auto-exposure
 ```
 
+## Shading normals
+
+Faces with OBJ `vn` indices are shaded with the interpolated vertex normal.
+It is used for:
+
+- the Lambertian cosine, next-event estimation and the cosine-weighted
+  bounce;
+- the Fresnel angle, reflection and refraction at a medium's boundary.
+
+The geometric normal still decides which side a ray is on and sets the ray
+offsets. A bounce or a light direction that the shading normal would send
+through the actual surface is rejected. A reflection or refraction that would
+cross it falls back to the geometric normal. Faces without `vn` use the face
+normal, and those scenes render bit-identically to before. Shadow rays start
+from the true, faceted surface, so a coarse mesh still shows a slightly
+stepped shadow terminator.
+
 ## Skin: subsurface scattering
 
 A material with the `sss_*` keys of tinyobjloader's spectral `.mtl`
@@ -189,9 +206,10 @@ python3 scripts/make_skin_scene.py --out build/skin   # [--backlit] [--melanin 0
 The head is the "Infinite" 3D head scan by Lee Perry-Smith (CC BY 3.0, based
 on a work at www.triplegangers.com), fetched from the three.js repository into
 the git-ignored `skin/deps/`. It is a closed head-and-shoulders bust of 17.7k
-triangles, scaled to 0.5 m. The generator subdivides it twice (Loop), because
-the renderer shades with face normals. Its colour and normal maps are not
-used: the skin is uniform.
+triangles, scaled to 0.5 m. The generator subdivides it twice (Loop), for a
+smooth silhouette, and writes area-weighted vertex normals (`vn`; `--flat`
+leaves them out). Its colour and normal maps are not used: the skin is
+uniform.
 
 The scene is a dark room lit only by a 3 cm torch with CIE illuminant A, an
 incandescent bulb, held 35 cm from the face. `--backlit` puts the torch behind

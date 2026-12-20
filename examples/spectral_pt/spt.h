@@ -38,6 +38,7 @@ typedef struct SptScene {
     size_t ntris;
     float *verts;       /* 9 floats per triangle */
     float *uvs;         /* 6 floats per triangle (0 if absent) */
+    float *nrm;         /* 9 floats per triangle: vertex normals (vn), 0 if absent */
     uint32_t *mat;      /* material per triangle */
     SptMaterial *mats;
     size_t nmats;

@@ -61,6 +61,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     CudaRenderer *c = (CudaRenderer *)rr;
     const uint32_t N = kh->k.w * kh->k.h;
     SptKScene d = kh->k; /* device copy: same scalars, device pointers */
+    float *nrm = 0;
     float *verts = 0, *uvs = 0, *tex = 0, *cdf = 0, *pmf = 0, *tril = 0, *cmf = 0;
     uint32_t *mat = 0, *ltris = 0;
     SptMatK *mats = 0;
@@ -74,6 +75,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     size_t nl = kh->nlights ? kh->nlights : 1;
     bool ok = upload(&verts, kh->k.verts, kh->ntris * 9) &&
               upload(&uvs, kh->k.uvs, kh->ntris * 6) &&
+              upload(&nrm, kh->k.nrm, kh->ntris * 9) &&
               upload(&mat, kh->k.mat, kh->ntris) &&
               upload(&mats, kh->mats, kh->nmats) &&
               upload(&tex, kh->tex, kh->ntex) &&
@@ -98,7 +100,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         b_occ = lrt_cuda_dbuffer_alloc(c->e, N, &err);
         ok = b_rays && b_srays && b_hits && b_occ;
     }
-    d.verts = verts; d.uvs = uvs; d.mat = mat; d.mats = mats; d.tex = tex;
+    d.verts = verts; d.uvs = uvs; d.nrm = nrm; d.mat = mat; d.mats = mats; d.tex = tex;
     d.light_tris = ltris; d.light_cdf = cdf; d.light_pmf = pmf; d.tri_light = tril;
     d.cmf = cmf;
     SptRay *rays = ok ? (SptRay *)lrt_cuda_dbuffer_ptr(b_rays) : 0;
@@ -142,7 +144,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     if (b_srays) lrt_cuda_dbuffer_free(c->e, b_srays);
     if (b_hits) lrt_cuda_dbuffer_free(c->e, b_hits);
     if (b_occ) lrt_cuda_dbuffer_free(c->e, b_occ);
-    void *ptrs[] = {verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S, dxyz, dbands, dpm,
+    void *ptrs[] = {nrm, verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S, dxyz, dbands, dpm,
                     dalive};
     for (void *p : ptrs) if (p) cudaFree(p);
     return ok ? 1 : 0;

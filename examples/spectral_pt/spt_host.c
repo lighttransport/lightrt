@@ -82,6 +82,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
 
     k->verts = s->verts;
     k->uvs = s->uvs;
+    k->nrm = s->nrm;
     k->mat = s->mat;
     k->mats = o->mats;
     k->tex = o->tex;

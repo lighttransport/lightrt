@@ -123,17 +123,42 @@ def illuminant_a():
     return [planck(380.0 + 5.0 * k, 2856.0) / ref for k in range(81)]
 
 
+def vertex_normals(verts, tris):
+    """Area-weighted vertex normals (the sum of the unnormalised face normals)."""
+    acc = [[0.0, 0.0, 0.0] for _ in verts]
+    for a, b, c in tris:
+        p, q, r = verts[a], verts[b], verts[c]
+        e1 = [q[k] - p[k] for k in range(3)]
+        e2 = [r[k] - p[k] for k in range(3)]
+        n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+             e1[0] * e2[1] - e1[1] * e2[0])
+        for i in (a, b, c):
+            for k in range(3):
+                acc[i][k] += n[k]
+    out = []
+    for n in acc:
+        l = math.sqrt(sum(x * x for x in n)) or 1.0
+        out.append(tuple(x / l for x in n))
+    return out
+
+
 class Obj:
     def __init__(self):
-        self.v, self.vt, self.lines = [], [], []
+        self.v, self.vt, self.vn, self.lines = [], [], [], []
 
-    def tri_mesh(self, mtl, verts, uvs, tris):
-        base, tb = len(self.v) + 1, len(self.vt) + 1
+    def tri_mesh(self, mtl, verts, uvs, tris, normals=None):
+        base, tb, nb = len(self.v) + 1, len(self.vt) + 1, len(self.vn) + 1
         self.v += verts
         self.vt += uvs if uvs else [(0.0, 0.0)] * len(verts)
+        if normals:
+            self.vn += normals
         self.lines.append(f"usemtl {mtl}")
         for a, b, c in tris:
-            self.lines.append(f"f {base + a}/{tb + a} {base + b}/{tb + b} {base + c}/{tb + c}")
+            if normals:
+                self.lines.append(f"f {base + a}/{tb + a}/{nb + a} {base + b}/{tb + b}/{nb + b} "
+                                  f"{base + c}/{tb + c}/{nb + c}")
+            else:
+                self.lines.append(f"f {base + a}/{tb + a} {base + b}/{tb + b} {base + c}/{tb + c}")
 
     def quad(self, mtl, p0, p1, p2, p3):
         """Counter-clockwise corners seen from the front (normal side)."""
@@ -156,6 +181,8 @@ class Obj:
                 f.write("v " + " ".join(fmt(c) for c in p) + "\n")
             for t in self.vt:
                 f.write("vt " + " ".join(fmt(c) for c in t) + "\n")
+            for n in self.vn:
+                f.write("vn " + " ".join(fmt(c) for c in n) + "\n")
             f.write("\n".join(self.lines) + "\n")
 
 
@@ -179,7 +206,9 @@ def main():
         ap.add_argument(f"--{k}", type=float, default=d)
     ap.add_argument("--subdivide", type=int, default=2,
                     help="Loop subdivision steps for the head (default 2: 16x the "
-                         "triangles; the renderer shades with face normals)")
+                         "triangles, for a smooth silhouette)")
+    ap.add_argument("--flat", action="store_true",
+                    help="write no vertex normals (vn): shade with face normals")
     ap.add_argument("--backlit", action="store_true",
                     help="put the torch behind the right ear, on the line from the "
                          "camera through it, instead of in front of the face")
@@ -223,7 +252,8 @@ def main():
         verts, tris = weld(verts, tris)  # no texture is used: UVs are dropped
         for _ in range(args.subdivide):
             verts, tris = loop_subdivide(verts, tris)
-        obj.tri_mesh("skin", verts, None, tris)
+        obj.tri_mesh("skin", verts, None, tris,
+                     None if args.flat else vertex_normals(verts, tris))
         header += ("# head: \"Infinite\" 3D head scan by Lee Perry-Smith, CC BY 3.0,\n"
                    "# based on a work at www.triplegangers.com (via three.js)\n")
         h2 = args.head_height / 2

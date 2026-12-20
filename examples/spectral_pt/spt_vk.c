@@ -31,27 +31,28 @@ typedef struct {
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 20-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
- * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits). */
+ * 21-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), then the
+ * offset of the vertex normals in SF. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
-    size_t fsz[7] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
-                     (size_t)SPT_NB * 3};
-    const float *fsrc[7] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
-                            kh->k.light_pmf, kh->k.tri_light, kh->cmf};
+    size_t fsz[8] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
+                     (size_t)SPT_NB * 3, kh->ntris * 9};
+    const float *fsrc[8] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
+                            kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm};
     size_t usz[3] = {kh->ntris, kh->nmats * 16, nl};
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
-    for (int i = 0; i < 7; i++) *nf += fsz[i];
-    *nu = 20;
+    for (int i = 0; i < 8; i++) *nf += fsz[i];
+    *nu = 21;
     for (int i = 0; i < 3; i++) *nu += usz[i];
     *pf = (float *)malloc(*nf * sizeof(float));
     *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
     if (!*pf || !*pu) return 0;
-    size_t of = 0, ou = 20;
-    for (int i = 0; i < 7; i++) {
-        (*pu)[i] = (uint32_t)of;
+    size_t of = 0, ou = 21;
+    for (int i = 0; i < 8; i++) {
+        (*pu)[i == 7 ? 20 : i] = (uint32_t)of; /* the normals' offset is word 20 */
         if (kh->nlights == 0 && (i == 3 || i == 4)) memset(*pf + of, 0, sizeof(float));
         else memcpy(*pf + of, fsrc[i], fsz[i] * sizeof(float));
         of += fsz[i];

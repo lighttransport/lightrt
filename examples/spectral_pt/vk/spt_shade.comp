@@ -50,6 +50,7 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define SUN_DIR  vec3(uintBitsToFloat(SU[15]), uintBitsToFloat(SU[16]), uintBitsToFloat(SU[17]))
 #define SUN_OMC  uintBitsToFloat(SU[18])  // 1 - cos(half-angle), from the host in double
 #define P_SUN    uintBitsToFloat(SU[19])
+#define nrm(i)        SF[SU[20] + (i)]  // 9 per triangle: vertex normals, 0 = face normal
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
 layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
@@ -161,6 +162,18 @@ void frame(vec3 n, out vec3 tx, out vec3 ty) {
     ty = cross(n, tx);
 }
 
+// shading normal (spt_shading_normal): interpolated vn on the side of unit ng
+vec3 shading_normal(uint tri, float b1, float b2, vec3 ng) {
+    uint o = tri * 9u;
+    float b0 = 1.0 - b1 - b2;
+    vec3 ns = b0 * vec3(nrm(o), nrm(o + 1u), nrm(o + 2u)) +
+              b1 * vec3(nrm(o + 3u), nrm(o + 4u), nrm(o + 5u)) +
+              b2 * vec3(nrm(o + 6u), nrm(o + 7u), nrm(o + 8u));
+    float l = sqrt(dot(ns, ns));
+    if (!(l > 1e-12)) return ng;
+    return dot(ns, ng) < 0.0 ? -ns / l : ns / l;
+}
+
 void set_ray(inout float r[8], vec3 o, vec3 d, float tmin, float tmax) {
     r[0] = o.x; r[1] = o.y; r[2] = o.z; r[3] = tmin;
     r[4] = d.x; r[5] = d.y; r[6] = d.z; r[7] = tmax;
@@ -266,7 +279,7 @@ void shade(uint i) {
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
 
     bool exiting = false;
-    vec3 n_ex = vec3(0.0);
+    vec3 n_ex = vec3(0.0), ns_ex = vec3(0.0);
     vec4 bt = vec4(0.0);
     if (P[i].medium != 0u) {
         uint mm = (P[i].medium - 1u) * 16u;
@@ -295,16 +308,20 @@ void shade(uint i) {
         }
         Surf sb = surf(prim, hu, hv);
         vec3 no = safe_normalize(sb.ng);
-        float ci = dot(no, rdir);
-        if (ci < 0.0) { no = -no; ci = -ci; }
+        if (dot(no, rdir) < 0.0) no = -no;
+        vec3 ns = shading_normal(prim, hu, hv, no);
+        float ci = dot(ns, rdir);
+        if (!(ci > 0.0)) { ns = no; ci = dot(no, rdir); }
         if (rnd(i, pass_, d1, 9u) < fresnel(ci, matf(mm + 11u), 1.0)) {
-            set_ray(nr, sb.p - no * medium_eps(mm, lam), rdir - 2.0 * ci * no, 0.0,
-                    flight(mm, lam, u0, u7));
+            vec3 wr = rdir - 2.0 * ci * ns;
+            if (dot(wr, no) >= 0.0) wr = rdir - 2.0 * dot(no, rdir) * no;
+            set_ray(nr, sb.p - no * medium_eps(mm, lam), wr, 0.0, flight(mm, lam, u0, u7));
             store_ray(i, nr);
             return;
         }
         exiting = true;
         n_ex = no;
+        ns_ex = ns;
         for (uint j = 0u; j < NL; j++) bt[j] = spec1(mats(mm + 10u), lam[j]);
         P[i].medium = 0u;
     } else if (prim == NO_HIT) {
@@ -325,9 +342,10 @@ void shade(uint i) {
     float cos_front = -dot(ng, rdir);
 
     if (!exiting && mats(mb + 7u) != 0u) {
-        vec3 no = ng;
-        float ci = cos_front;
-        if (ci < 0.0) { no = -no; ci = -ci; }
+        vec3 no = cos_front < 0.0 ? -ng : ng;
+        vec3 ns = shading_normal(tri, hu, hv, no);
+        float ci = -dot(ns, rdir);
+        if (!(ci > 0.0)) { ns = no; ci = -dot(no, rdir); }
         vec4 br, tb;
         float pr = 0.0;
         for (uint j = 0u; j < NL; j++) {
@@ -339,18 +357,27 @@ void shade(uint i) {
         float eta = matf(mb + 11u);
         float nr[8];
         if (rnd(i, pass_, d1, 9u) < fresnel(ci, 1.0, eta)) {
-            set_ray(nr, sp.p + no * pc.eps, rdir + 2.0 * ci * no, 0.0, 1e30);
+            vec3 w2 = rdir + 2.0 * ci * ns;
+            if (dot(w2, no) <= 0.0) w2 = rdir - 2.0 * dot(no, rdir) * no;
+            set_ray(nr, sp.p + no * pc.eps, w2, 0.0, 1e30);
             store_ray(i, nr);
             P[i].pdf_bsdf = 0.0;
         } else if (pr > 0.0 && rnd(i, pass_, d1, 8u) < pr) {
             exiting = true;
             n_ex = no;
+            ns_ex = ns;
             bt = br / pr;
         } else {
             float e = 1.0 / eta, ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - ci * ci)));
             T *= tb / (1.0 - pr);
             P[i].medium = mi + 1u;
-            set_ray(nr, sp.p - no * medium_eps(mb, lam), safe_normalize(e * rdir + (e * ci - ct) * no),
+            vec3 w2 = e * rdir + (e * ci - ct) * ns;
+            if (dot(w2, no) >= 0.0) {
+                float cg = -dot(no, rdir);
+                ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - cg * cg)));
+                w2 = e * rdir + (e * cg - ct) * no;
+            }
+            set_ray(nr, sp.p - no * medium_eps(mb, lam), safe_normalize(w2),
                     0.0, flight(mb, lam, rnd(i, pass_, d1, 0u), rnd(i, pass_, d1, 7u)));
             store_ray(i, nr);
         }
@@ -376,6 +403,7 @@ void shade(uint i) {
     }
 
     vec3 n = cos_front < 0.0 ? -ng : ng;
+    vec3 ns = exiting ? ns_ex : shading_normal(tri, hu, hv, n);
     if (exiting) n = n_ex;
     vec4 kd;
     float kmax = 0.0;
@@ -396,8 +424,8 @@ void shade(uint i) {
         vec3 sdir = SUN_DIR, sx, sy;
         frame(sdir, sx, sy);
         vec3 wi = st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir;
-        float cos_s = dot(n, wi);
-        if (cos_s > 0.0) {
+        float cos_s = dot(ns, wi);
+        if (cos_s > 0.0 && dot(n, wi) > 0.0) {
             float omega = 2.0 * PI * SUN_OMC;
             vec4 L;
             for (uint j = 0u; j < NL; j++)
@@ -422,8 +450,8 @@ void shade(uint i) {
         float dist2 = dot(d, d), dist = sqrt(dist2);
         vec3 wi = d / dist;
         vec3 lng = safe_normalize(lp.ng);
-        float cos_s = dot(n, wi), cos_l = -dot(lng, wi);
-        if (cos_s > 0.0 && cos_l > 0.0) {
+        float cos_s = dot(ns, wi), cos_l = -dot(lng, wi);
+        if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
             uint lb = mat(lt) * 16u;
             float pl = (1.0 - P_SUN) * light_pmf(lo) / lp.area * dist2 / cos_l;
             float pbs = cos_s / PI;
@@ -442,11 +470,12 @@ void shade(uint i) {
 
     float r1 = rnd(i, pass_, d1, 3u), r2 = rnd(i, pass_, d1, 4u);
     vec3 tx, ty;
-    frame(n, tx, ty);
+    frame(ns, tx, ty);
     float rr = sqrt(r1), phi = 2.0 * PI * r2;
     float lx = rr * cos(phi), ly = rr * sin(phi), lz = sqrt(max(0.0, 1.0 - r1));
     float nr[8];
-    set_ray(nr, org, lx * tx + ly * ty + lz * n, 0.0, 1e30);
+    vec3 wb = lx * tx + ly * ty + lz * ns;
+    set_ray(nr, org, wb, 0.0, 1e30);
     store_ray(i, nr);
     float pdf = lz / PI;
     P[i].pdf_bsdf = pdf;
@@ -454,6 +483,7 @@ void shade(uint i) {
     uint alive = 1u;
     if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) alive = 0u;
     if (pdf <= 0.0) alive = 0u;
+    if (dot(wb, n) <= 0.0) alive = 0u; // below the geometric surface
     P[i].T = T;
     P[i].alive = alive;
     if (alive == 0u) inert_ray(i);
