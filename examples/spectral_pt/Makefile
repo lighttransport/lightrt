@@ -31,8 +31,9 @@ APP = main.c spt_scene.c spt_tracer.c spt_host.c $(if $(VK),spt_vk.c,)
 TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(TINYOBJ)/src/tiny_obj_c.c $(TINYOBJ)/src/tobj_tess.c $(TINYOBJ)/src/tobj_spectral.c \
       $(wildcard $(TINYEXR)/src/*.c) \
-      $(if $(VK),$(LIGHTRT)/lightrt_vkew.c,)
-# with VK, spt_vk.c includes lightrt_c_vk.c (for its internal helpers)
+      $(if $(VK),$(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_subd.c,)
+# with VK, spt_vk.c includes lightrt_c_vk.c (for its internal helpers), which
+# calls into lightrt_c_subd.c
 
 APP_O = $(patsubst %.c,$(BUILD)/%.o,$(APP))
 TP_O  = $(patsubst %.c,$(BUILD)/tp/%.o,$(notdir $(TP)))

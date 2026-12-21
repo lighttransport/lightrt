@@ -52,7 +52,7 @@ set_source_files_properties(${SPT_TP_SRC} PROPERTIES COMPILE_OPTIONS -w)
 
 set(SPT_APP_SRC main.c spt_scene.c spt_tracer.c spt_host.c)
 if(SPT_VK)
-    list(APPEND SPT_APP_SRC spt_vk.c) # includes lightrt_c_vk.c
+    list(APPEND SPT_APP_SRC spt_vk.c ${SPT_LIGHTRT}/lightrt_c_subd.c) # spt_vk.c includes lightrt_c_vk.c
     set_source_files_properties(spt_vk.c PROPERTIES COMPILE_OPTIONS -w)
 endif()
 
