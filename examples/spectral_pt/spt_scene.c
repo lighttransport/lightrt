@@ -323,6 +323,19 @@ int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen) {
                 free(sp.values);
             } else
                 snprintf(err, errlen, "%s: env_constant: %s", path, se.message);
+        } else if (!strncmp(line, "sun_constant ", 13)) {
+            /* the sun's radiance as an inline spectrum, like env_constant
+             * (before "sun <exr>", which would also match this line) */
+            tobj_spectrum sp;
+            tobj_spectral_error se;
+            free(s->sun.data);
+            s->sun.data = NULL;
+            ok = tobj_spectrum_parse(line + 13, &sp, &se);
+            if (ok) {
+                ok = tex_const(&s->sun, &sp, 1.0);
+                free(sp.values);
+            } else
+                snprintf(err, errlen, "%s: sun_constant: %s", path, se.message);
         } else if (sscanf(line, "envmap %4095s", file) == 1) {
             free(s->env.data);
             ok = tex_exr(&s->env, dir, file, 1.0, err, errlen);

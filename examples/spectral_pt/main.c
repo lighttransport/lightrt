@@ -193,6 +193,98 @@ static int check_sunsky(const SptScene *s, const float *bands, const int32_t *pm
     return rel < 0.01;
 }
 
+/* A Lambertian sphere ("sphere" material, reflectance a) lit by the sun alone
+ * reflects L = a/pi * L_sun pi sin^2(alpha) * cos(theta), theta between the
+ * true sphere normal and the sun. The sphere is a tessellated mesh: with the
+ * OBJ vn shading normals the image follows the cosine closely, with flat
+ * facets it does not. Pixel-centre camera rays are intersected with the
+ * analytic sphere (centre and radius from the mesh) to get the true normal;
+ * only interior pixels with cos(theta) > 0.3 count (away from the
+ * terminator, where the geometric facet's own shadow dominates). */
+static int check_normals(const SptScene *s, const SptCamera *cam, const float *bands,
+                         const int32_t *pm, int w, int h, int spp) {
+    const SptMaterial *m = NULL;
+    int32_t sid = -1;
+    for (size_t i = 0; i < s->nmats; i++)
+        if (!strcmp(s->mats[i].name, "sphere")) { m = &s->mats[i]; sid = (int32_t)i; }
+    if (!m || !s->sun.data || s->env.data) {
+        fprintf(stderr, "check-normals: needs a 'sphere' material and a sun without sky\n");
+        return 0;
+    }
+    double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+    for (size_t t = 0; t < s->ntris; t++) {
+        if (s->mat[t] != (uint32_t)sid) continue;
+        for (int k = 0; k < 9; k++) {
+            double v = s->verts[t * 9 + (size_t)k];
+            lo[k % 3] = fmin(lo[k % 3], v);
+            hi[k % 3] = fmax(hi[k % 3], v);
+        }
+    }
+    double ctr[3], rad = 0.0;
+    for (int c = 0; c < 3; c++) ctr[c] = 0.5 * (lo[c] + hi[c]);
+    for (size_t t = 0; t < s->ntris; t++) {
+        if (s->mat[t] != (uint32_t)sid) continue;
+        for (int k = 0; k < 3; k++) {
+            const float *v = &s->verts[t * 9 + (size_t)k * 3];
+            double d2 = 0.0;
+            for (int c = 0; c < 3; c++) d2 += (v[c] - ctr[c]) * (v[c] - ctr[c]);
+            rad = fmax(rad, sqrt(d2));
+        }
+    }
+    double fwd[3], up[3], right[3], l;
+    for (int c = 0; c < 3; c++) fwd[c] = cam->target[c] - cam->eye[c];
+    l = sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+    for (int c = 0; c < 3; c++) fwd[c] /= l;
+    right[0] = fwd[1] * cam->up[2] - fwd[2] * cam->up[1];
+    right[1] = fwd[2] * cam->up[0] - fwd[0] * cam->up[2];
+    right[2] = fwd[0] * cam->up[1] - fwd[1] * cam->up[0];
+    l = sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    for (int c = 0; c < 3; c++) right[c] /= l;
+    up[0] = right[1] * fwd[2] - right[2] * fwd[1];
+    up[1] = right[2] * fwd[0] - right[0] * fwd[2];
+    up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+    double th = tan(cam->fov_deg * SPT_PI / 360.0), tw = th * w / h;
+    double sa = sin(s->sun_half_angle);
+    double num = 0.0, den = 0.0, maxrel = 0.0;
+    size_t cnt = 0;
+    for (int i = 0; i < w * h; i++) {
+        int x = i % w, y = i / w;
+        if (pm[i] != sid || x == 0 || y == 0 || x == w - 1 || y == h - 1) continue;
+        if (pm[i - 1] != sid || pm[i + 1] != sid || pm[i - w] != sid || pm[i + w] != sid)
+            continue;
+        double a = (2.0 * (x + 0.5) / w - 1.0) * tw, b = (1.0 - 2.0 * (y + 0.5) / h) * th;
+        double d[3], oc[3], bb = 0.0, cc = 0.0, dd = 0.0;
+        for (int c = 0; c < 3; c++) {
+            d[c] = fwd[c] + a * right[c] + b * up[c];
+            oc[c] = cam->eye[c] - ctr[c];
+            dd += d[c] * d[c];
+            bb += oc[c] * d[c];
+            cc += oc[c] * oc[c];
+        }
+        double disc = bb * bb - dd * (cc - rad * rad);
+        if (disc <= 0.0) continue;
+        double t = (-bb - sqrt(disc)) / dd, cs = 0.0;
+        for (int c = 0; c < 3; c++) cs += (oc[c] + t * d[c]) / rad * s->sun_dir[c];
+        if (cs < 0.3) continue;
+        double got = 0.0, ref = 0.0;
+        for (int bd = 0; bd < NBANDS; bd++) {
+            double kd = 0.5 * (m->kd.data[bd] + m->kd.data[bd + 1]);
+            double ls = 0.5 * (s->sun.data[bd] + s->sun.data[bd + 1]);
+            ref += kd * ls * sa * sa * cs;
+            got += bands[(size_t)i * NBANDS + (size_t)bd] / spp;
+        }
+        num += (got - ref) * (got - ref);
+        den += ref * ref;
+        maxrel = fmax(maxrel, fabs(got - ref) / ref);
+        cnt++;
+    }
+    if (!cnt) { fprintf(stderr, "check-normals: no lit sphere pixels\n"); return 0; }
+    double rel = sqrt(num / den);
+    printf("check-normals: %zu sphere pixels, rel RMS %.4f, max rel %.4f (tolerance 0.010)\n",
+           cnt, rel, maxrel);
+    return rel < 0.01;
+}
+
 /* Chandrasekhar's H-function of isotropic scattering at mu, single-scattering
  * albedo a: 1/H(mu) = sqrt(1 - a) + a/2 int_0^1 mu' H(mu') / (mu + mu') dmu',
  * iterated on 64-point Gauss-Legendre nodes. */
@@ -366,6 +458,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--check-uniform")) check = 1;
         else if (!strcmp(a, "--check-sunsky")) check = 2;
         else if (!strcmp(a, "--check-sss")) check = 3;
+        else if (!strcmp(a, "--check-normals")) check = 4;
         else if (!strcmp(a, "--env") && more) envfile = argv[++i];
         else if (!strcmp(a, "--auto-exposure")) auto_exp = 1;
         else if (a[0] != '-' && !obj) obj = a;
@@ -376,7 +469,7 @@ int main(int argc, char **argv) {
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss]\n"
+                "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n");
         return 2;
@@ -473,6 +566,7 @@ int main(int argc, char **argv) {
     if (check == 1 && !check_uniform(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     if (check == 2 && !check_sunsky(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     if (check == 3 && !check_sss(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
+    if (check == 4 && !check_normals(&scene, &o.cam, bands, pm, o.w, o.h, o.spp)) rc = 1;
     rr->destroy(rr);
     spt_khost_free(&kh);
     spt_scene_free(&scene);

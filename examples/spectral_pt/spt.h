@@ -63,7 +63,7 @@ typedef struct SptCamera {
 int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen);
 void spt_scene_free(SptScene *s);
 int spt_camera_load(const char *path, SptCamera *cam);
-/* Reads an .env file (envmap <exr>, sun <exr>, sun_dir x y z,
+/* Reads an .env file (envmap <exr>, sun <exr>, sun_constant <spectrum>, sun_dir x y z,
  * sun_half_angle rad; paths relative to the file). 0 on error. */
 int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen);
 

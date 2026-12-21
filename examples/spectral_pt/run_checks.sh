@@ -127,4 +127,44 @@ if [ -x "$SKIN_MAPS" ]; then
 else
     echo "skip: mapped boundary check (make skin)"
 fi
+# 7. constant boundary map: one slab whose UVs span a constant 8x8 map must
+#    render the same image as the slab with that colour's layer inline
+#    (rel RMSE < 1e-6)
+if [ -x "$SKIN_MAPS" ]; then
+    python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/sss_map" --check-map-const \
+        --skin-maps "$SKIN_MAPS"
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/sss_map/const_mapped/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            for k in mapped inline; do
+                "$BIN" "$OUT/sss_map/const_$k/skin.obj" --w 64 --h 64 --spp 16 --depth 4096 \
+                    --backend "$be" --out "$OUT/const_${k}_$be"
+            done
+            "$BIN" --diff "$OUT/const_mapped_$be.exr" "$OUT/const_inline_$be.exr" 1e-6
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: constant boundary map check (make skin)"
+fi
+# 8. shading normals: a tessellated Lambertian sphere under the sun alone must
+#    follow cos(theta) of the true normal with its vn normals (rel RMS < 1 %),
+#    and the same sphere without vn (flat facets) must fail that check
+python3 "$HERE/scripts/make_sphere_scene.py" --out "$OUT/sphere"
+python3 "$HERE/scripts/make_sphere_scene.py" --out "$OUT/sphere_flat" --flat
+for be in cpu cuda vk; do
+    if "$BIN" "$OUT/sphere/sphere.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        "$BIN" "$OUT/sphere/sphere.obj" --w 128 --h 128 --spp 64 --backend "$be" \
+            --out "$OUT/sphere_$be" --check-normals
+        if "$BIN" "$OUT/sphere_flat/sphere.obj" --w 128 --h 128 --spp 64 --backend "$be" \
+            --out "$OUT/sphere_flat_$be" --check-normals; then
+            echo "FAIL: flat-faceted sphere passed --check-normals on $be (vn unused?)"
+            exit 1
+        fi
+    else
+        echo "skip: backend $be"
+    fi
+done
 echo "all checks passed"

@@ -103,7 +103,9 @@ the rest of the scene:
   below the horizon each column repeats its horizon value,
 - `sun.exr`: 1×1 emissive spectrum, solar radiance after atmospheric
   transmittance, for a uniform disc of half-angle 0.2667°,
-- `<name>.env`: `envmap`, `sun`, `sun_dir`, `sun_half_angle`. spectral_pt
+- `<name>.env`: `envmap`, `env_constant <spectrum>`, `sun`,
+  `sun_constant <spectrum>` (an inline sun radiance), `sun_dir`,
+  `sun_half_angle`. spectral_pt
   reads `<scene>.env` next to the OBJ, or `--env file`.
 
 Rays that escape add the sky radiance. Next-event estimation samples the sun
@@ -205,7 +207,7 @@ through the actual surface is rejected. A reflection or refraction that would
 cross it falls back to the geometric normal. Faces without `vn` use the face
 normal, and those scenes render bit-identically to before. Shadow rays start
 from the true, faceted surface, so a coarse mesh still shows a slightly
-stepped shadow terminator.
+stepped shadow terminator. Check 8 (see Checks) covers this.
 
 ## Skin: subsurface scattering
 
@@ -342,6 +344,19 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    ... 1e-6`. Both pairs are identical (rel RMSE 0 on CPU, CUDA and Vulkan); a
    wrong texel lookup, UV flip or per-material boundary mismatch fails the
    check.
+7. Constant boundary map: `make_skin_scene.py --check-map-const` writes one
+   slab whose UVs span a constant 8×8 boundary map (`const_mapped/`), so the
+   lookups cross every texel edge, and the same slab with that colour's
+   boundary layer inline (`const_inline/`). Rendered and compared like 6
+   (`--diff ... 1e-6`): identical on CPU, CUDA and Vulkan.
+8. `--check-normals` on `scripts/make_sphere_scene.py`: a 24×48 UV sphere
+   (Lambertian, Kd 0.8) lit only by the sun (`sun_constant` in the `.env`). On
+   interior sphere pixels with cos θ > 0.3, the radiance must be
+   a/π · L_sun π sin²α · cos θ, with θ taken from the true normal (pixel-centre
+   camera ray against the analytic sphere). With `vn`: 0.21 % RMS at 64 spp
+   (tolerance 1 %). The same sphere with `--flat` (no `vn`): 3.1 %.
+   `run_checks.sh` requires the flat sphere to *fail*, which shows that the
+   shading normals are actually used. Same results on CPU, CUDA and Vulkan.
 
 ## Vulkan validation
 
