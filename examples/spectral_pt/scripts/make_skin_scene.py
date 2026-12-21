@@ -513,8 +513,11 @@ def main():
         c = [(lo[k] + hi[k]) / 2 for k in range(3)]
         verts = [((p[0] - c[0]) * s, (p[1] - c[1]) * s, (p[2] - c[2]) * s) for p in pos]
         tris = [tuple(idx[q:q + 3]) for q in range(0, len(idx), 3)]
-        # glTF puts v = 0 at the top of the image, OBJ at the bottom
-        cuv = [tuple((uv[i][0], 1.0 - uv[i][1]) for i in t) for t in tris] if uv else None
+        # glTF puts v = 0 at the top of the image, but this scan's texcoords
+        # already follow the OBJ convention (v = 0 at the bottom row of
+        # Map-COL.jpg): flipping them put the brows on the neck and the lips
+        # on the chin
+        cuv = [tuple((uv[i][0], uv[i][1]) for i in t) for t in tris] if uv else None
         verts, tris = weld(verts, tris)  # UVs stay per corner (cuv)
         for _ in range(args.subdivide):
             verts, tris = loop_subdivide(verts, tris)
