@@ -362,6 +362,9 @@ def main():
     ap.add_argument("--backlit", action="store_true",
                     help="put the torch behind the right ear, on the line from the "
                          "camera through it, instead of in front of the face")
+    ap.add_argument("--front-camera", action="store_true",
+                    help="camera straight in front of the bust (on +Z, 1.2 m), "
+                         "framing all of it")
     ap.add_argument("--torch-power", type=float, default=1.0,
                     help="multiplies the torch radiance (default 1)")
     ap.add_argument("--ambient", type=float, default=0.0,
@@ -623,6 +626,9 @@ def main():
         cam = (f"eye {' '.join(fmt(x) for x in eye)}\n"
                f"target {' '.join(fmt(x) for x in target)}\n"
                "up 0 1 0\nfov 34\n")
+        if args.front_camera:
+            fov = 2.0 * math.degrees(math.atan(0.6 * args.head_height / 1.2))
+            cam = f"eye 0 0 1.2\ntarget 0 0 0\nup 0 1 0\nfov {fmt(fov)}\n"
         env = (f"env_constant 380 400 {fmt(2000.0 * args.ambient)} "
                f"{fmt(2000.0 * args.ambient)}\n") if args.ambient > 0 else ""
 

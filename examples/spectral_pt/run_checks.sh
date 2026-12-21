@@ -221,4 +221,16 @@ if [ -x "$SKIN_MAPS" ]; then
 else
     echo "skip: map detail check (make skin)"
 fi
+# 12. head import UV orientation: a synthetic .glb square in the scan's
+#    texcoord convention, rendered with a colour map and its vertical flip;
+#    the dark half must appear where the map puts it (scripts/check_uv_orientation.py)
+if [ -x "$SKIN_MAPS" ] && [ -x "$SKIN_MTL" ]; then
+    be=cpu
+    "$BIN" "$OUT/furnace_smooth/skin.obj" --spp 1 --w 8 --h 8 --backend cuda \
+        --out "$OUT/probe_cuda" >/dev/null 2>&1 && be=cuda
+    python3 "$HERE/scripts/check_uv_orientation.py" --bin "$BIN" --skin-mtl "$SKIN_MTL" \
+        --skin-maps "$SKIN_MAPS" --out "$OUT/uv" --backend "$be"
+else
+    echo "skip: UV orientation check (make skin)"
+fi
 echo "all checks passed"

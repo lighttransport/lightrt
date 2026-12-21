@@ -244,10 +244,14 @@ random walk, the same code on CPU, CUDA and Vulkan:
   which either transmits the light into the medium or scatters it back
   diffusely. With `Pr` > 0 the outer reflection is a GGX microfacet lobe
   (α = Pr², separable Smith G, Fresnel at the half vector). It is sampled from
-  the visible normals and gets next-event estimation with MIS. Refraction
-  stays smooth. The reflect/refract choice still uses F at the shading normal,
-  but the transmitted side is weighted by 1 − E(cos), where E is the lobe's
-  directional albedo. E is tabulated per material at load (32 cosines, the
+  the visible normals and gets next-event estimation with MIS. Light that
+  enters refracts about a visible microfacet normal of the same lobe. The
+  reflect/refract choice still uses F at the shading normal, but the
+  transmitted side is weighted by 1 − E(cos), where E is the lobe's
+  directional albedo. The rough refraction's direction does not include the
+  microfacet's Fresnel and masking factors, which only slightly reshape it.
+  Light leaving the medium already leaves as a Lambertian, and internal
+  reflection stays smooth. E is tabulated per material at load (32 cosines, the
   mean of the sampler's weight over 128² strata), so reflection plus
   transmission conserves energy (check 10). A smooth reflection (Pr 0) cannot be light-sampled. A small torch
   seen in the skin's sheen after a diffuse bounce was therefore found only by
@@ -410,6 +414,14 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     bilinear filtering alone and is reported but not checked. With the
     `--texel-mm` split, red is −0.3 % (1 texel) and −3.4 % (3 texels); with the
     plain square-root split it is +5.2 % on 3-texel stripes and fails.
+12. Head import UV orientation: `scripts/check_uv_orientation.py` writes a
+    `.glb` of a flat square whose texcoords follow the scan's convention (v = 0
+    at the bottom row of the map). It renders the square through
+    `make_skin_scene.py --head --albedo-map --front-camera` with a two-tone map
+    and again with the map flipped vertically. The dark half must show where
+    the map puts it: the upper/lower half luminance ratios must be below 0.8.
+    They are 0.33/0.27; reintroducing the old v flip gives 3.0/3.7 and fails.
+    No scan asset is needed.
 
 ## Vulkan validation
 

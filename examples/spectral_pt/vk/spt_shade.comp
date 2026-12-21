@@ -300,7 +300,8 @@ float ggx_eval(float a, float eta, vec3 ns, vec3 wv, vec3 wl, out float pdf) {
     pdf = g1v * d / (4.0 * cv);
     return d * g1v * g1l * fresnel(max(dot(wv, hv), 0.0), 1.0, eta) / (4.0 * cv);
 }
-float ggx_sample(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out vec3 wl) {
+// a visible microfacet normal of the GGX lobe about ns, seen from wv (Heitz 2018)
+vec3 ggx_vndf(float a, vec3 ns, vec3 wv, float u1, float u2) {
     vec3 tx, ty;
     frame(ns, tx, ty);
     vec3 sv = vec3(a * dot(wv, tx), a * dot(wv, ty), dot(wv, ns));
@@ -315,7 +316,10 @@ float ggx_sample(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out v
     vec3 hl = p1 * t1 + p2 * t2 + p3 * sv;
     hl = vec3(a * hl.x, a * hl.y, max(0.0, hl.z));
     hl = hl / sqrt(dot(hl, hl));
-    vec3 hv = hl.x * tx + hl.y * ty + hl.z * ns;
+    return hl.x * tx + hl.y * ty + hl.z * ns;
+}
+float ggx_sample(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out vec3 wl) {
+    vec3 hv = ggx_vndf(a, ns, wv, u1, u2);
     float vh = dot(wv, hv);
     wl = 2.0 * vh * hv - wv;
     float cl = dot(ns, wl);
@@ -510,6 +514,16 @@ void shade(uint i) {
                     T *= tb / (1.0 - pr);
                     P[i].medium = mi + 1u;
                     vec3 w2 = e * rdir + (e * ci - ct) * ns;
+                    if (alpha > 0.0) { // rough: refract about a visible microfacet normal
+                        vec3 hv = ggx_vndf(alpha, ns, -rdir, rnd(i, pass_, d1, 3u),
+                                           rnd(i, pass_, d1, 4u));
+                        float ch = dot(-rdir, hv);
+                        if (ch > 0.0) {
+                            float cth = sqrt(max(0.0, 1.0 - e * e * (1.0 - ch * ch)));
+                            vec3 wr = e * rdir + (e * ch - cth) * hv;
+                            if (dot(wr, no) < 0.0) w2 = wr;
+                        }
+                    }
                     if (dot(w2, no) >= 0.0) {
                         float cg = -dot(no, rdir);
                         ct = sqrt(max(0.0, 1.0 - e * e * (1.0 - cg * cg)));

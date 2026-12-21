@@ -362,8 +362,10 @@ SPT_FN float spt_ggx_eval(float a, float eta, const float *ns, const float *wv,
 }
 /* Samples the reflected direction wl from the visible normals of wv; returns
  * the weight f cos / pdf = F(wv.h) G1(wl), 0 if wl falls below ns. */
-SPT_FN float spt_ggx_sample(float a, float eta, const float *ns, const float *wv, float u1,
-                            float u2, float *wl) {
+/* a visible microfacet normal hv of the GGX lobe about ns, seen from wv
+ * (Heitz 2018) */
+SPT_FN void spt_ggx_vndf(float a, const float *ns, const float *wv, float u1, float u2,
+                         float *hv) {
     float tx[3], ty[3];
     spt_frame(ns, tx, ty);
     float vx = spt_dot(wv, tx), vy = spt_dot(wv, ty), vz = spt_dot(wv, ns);
@@ -383,8 +385,13 @@ SPT_FN float spt_ggx_sample(float a, float eta, const float *ns, const float *wv
     float hy = a * (p1 * t1y + p2 * t2y + p3 * sy);
     float hz = fmaxf(0.0f, p1 * t1z + p2 * t2z + p3 * sz);
     float hl = sqrtf(hx * hx + hy * hy + hz * hz);
-    float hv[3];
     for (int c = 0; c < 3; c++) hv[c] = (hx * tx[c] + hy * ty[c] + hz * ns[c]) / hl;
+}
+
+SPT_FN float spt_ggx_sample(float a, float eta, const float *ns, const float *wv, float u1,
+                            float u2, float *wl) {
+    float hv[3];
+    spt_ggx_vndf(a, ns, wv, u1, u2, hv);
     float vh = spt_dot(wv, hv);
     for (int c = 0; c < 3; c++) wl[c] = 2.0f * vh * hv[c] - wv[c];
     float cl = spt_dot(ns, wl);
@@ -660,6 +667,25 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
                     float ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ci * ci)));
                     float em = spt_medium_eps(s, m, p->lam);
                     for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * ci - ct) * ns[c];
+                    if (m->alpha > 0.0f) {
+                        /* rough: refract about a visible microfacet normal. The
+                         * energy stays (1 - E) / (1 - q) above, so only the
+                         * direction follows the lobe (its Fresnel and masking
+                         * shape it only slightly) */
+                        float hv[3], wv2[3];
+                        for (int c = 0; c < 3; c++) wv2[c] = -r->dir[c];
+                        spt_ggx_vndf(m->alpha, ns, wv2, spt_rnd(i, pass, d1, 3u, s->seed),
+                                     spt_rnd(i, pass, d1, 4u, s->seed), hv);
+                        float ch = spt_dot(wv2, hv);
+                        if (ch > 0.0f) {
+                            float cth = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ch * ch)));
+                            float wr[3];
+                            for (int c = 0; c < 3; c++)
+                                wr[c] = e * r->dir[c] + (e * ch - cth) * hv[c];
+                            if (spt_dot(wr, no) < 0.0f)
+                                for (int c = 0; c < 3; c++) w2[c] = wr[c];
+                        }
+                    }
                     if (spt_dot(w2, no) >= 0.0f) { /* refract about the geometric normal */
                         float cg = -spt_dot(no, r->dir);
                         ct = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - cg * cg)));
