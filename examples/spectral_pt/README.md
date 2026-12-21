@@ -245,15 +245,18 @@ random walk, the same code on CPU, CUDA and Vulkan:
   diffusely. With `Pr` > 0 the outer reflection is a GGX microfacet lobe
   (α = Pr², separable Smith G, Fresnel at the half vector). It is sampled from
   the visible normals and gets next-event estimation with MIS. Light that
-  enters refracts about a visible microfacet normal of the same lobe. The
-  reflect/refract choice still uses F at the shading normal, but the
-  transmitted side is weighted by 1 − E(cos), where E is the lobe's
-  directional albedo. The rough refraction's direction does not include the
-  microfacet's Fresnel and masking factors, which only slightly reshape it.
+  enters follows the same surface's single-scatter transmission lobe (Walter
+  et al. 2007): refraction about a visible microfacet normal, weighted
+  (1 − F)·G1(wt). The reflect/refract choice still uses F at the shading
+  normal. To conserve energy, the transmitted side carries 1 − E(cos) in all,
+  where E is the reflection lobe's directional albedo: the weight is
+  (1 − E)/T times the lobe's own, with T the transmission lobe's albedo.
   Light leaving the medium already leaves as a Lambertian, and internal
-  reflection stays smooth. E is tabulated per material at load (32 cosines, the
-  mean of the sampler's weight over 128² strata), so reflection plus
-  transmission conserves energy (check 10). A smooth reflection (Pr 0) cannot be light-sampled. A small torch
+  reflection stays smooth. E and T are tabulated per material at load (32
+  cosines each, the mean of each sampler's weight over 128² strata), so
+  reflection plus transmission conserves energy (check 10). The transmission
+  lobe itself is checked against the analytic BTDF (check 13). A smooth
+  reflection (Pr 0) cannot be light-sampled. A small torch
   seen in the skin's sheen after a diffuse bounce was therefore found only by
   chance: in the torch-lit head these caustic paths were the remaining
   fireflies. The head scene uses Pr 0.55 (`--roughness`); with it, `--clamp`
@@ -422,6 +425,13 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     the map puts it: the upper/lower half luminance ratios must be below 0.8.
     They are 0.33/0.27; reintroducing the old v flip gives 3.0/3.7 and fails.
     No scan asset is needed.
+13. Rough transmission lobe: `spectral_pt --check-btdf` bins the weighted
+    samples of `spt_ggx_refract` (1024² strata) over 18 θ × 16 φ cells and
+    compares them with Walter's analytic BTDF integrated over each cell. It
+    covers α 0.1, 0.3 and 0.6 and cos θv 1, 0.7 and 0.3, at η 1.4. The L1
+    distance must stay under 2 % and the totals within 0.5 %; the results are
+    ≤ 0.34 % and ≤ 0.07 %. The earlier direction-only sampler gives up to
+    11 % at grazing incidence and would fail.
 
 ## Vulkan validation
 

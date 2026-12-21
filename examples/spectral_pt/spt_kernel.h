@@ -87,7 +87,7 @@ typedef struct SptMatK {
     uint32_t br_off;
     uint32_t bt_wh, br_wh;
     float alpha;     /* GGX roughness of the medium's outer reflection (Pr^2); 0 = smooth */
-    uint32_t e_off;  /* alpha > 0: SPT_GGX_NE floats at tex[e_off], spt_ggx_albedo */
+    uint32_t e_off;  /* alpha > 0: tables E, T (2 SPT_GGX_NE floats) at tex[e_off] */
     uint32_t pad[2];
 } SptMatK; /* 20 words */
 
@@ -320,13 +320,13 @@ SPT_FN float spt_fresnel(float ci, float ni, float nt) {
     return 0.5f * (rs * rs + rp * rp);
 }
 
-/* GGX (Trowbridge-Reitz) microfacet reflection with the separable Smith
- * shadowing G = G1(wv) G1(wl), in the frame of the shading normal (z = cos).
- * Lambda of a direction with cosine c to the normal. */
-/* The rough lobe's directional albedo E(cos) = E[spt_ggx_sample's weight],
- * tabulated at cos = k / (SPT_GGX_NE - 1) by spt_khost_build. The light it
- * does not reflect is transmitted, so the entering side is weighted by 1 - E
- * and a lossless medium returns everything (the furnace check). */
+/* The rough lobe's tables at cos = k / (SPT_GGX_NE - 1), written by
+ * spt_khost_build at tex[e_off]: E(cos) = E[spt_ggx_sample's weight], the
+ * reflection's directional albedo, then T(cos) = E[spt_ggx_refract's weight],
+ * the single-scatter transmission's. The light not reflected is transmitted:
+ * the entering side carries 1 - E in all, in the exact shape of the
+ * single-scatter transmission lobe (weight (1 - E) / T times its own), so a
+ * lossless medium returns everything (the furnace check). */
 #define SPT_GGX_NE 32
 SPT_FN float spt_ggx_albedo(const float *tex, uint32_t off, float c) {
     float f = fminf(fmaxf(c, 0.0f), 1.0f) * (float)(SPT_GGX_NE - 1);
@@ -336,6 +336,9 @@ SPT_FN float spt_ggx_albedo(const float *tex, uint32_t off, float c) {
     return (1.0f - t) * tex[off + k] + t * tex[off + k + 1];
 }
 
+/* GGX (Trowbridge-Reitz) microfacets with the separable Smith shadowing
+ * G = G1(wv) G1(wl), in the frame of the shading normal (z = cos).
+ * Lambda of a direction with cosine c to the normal (|c| below). */
 SPT_FN float spt_ggx_lambda(float a, float c) {
     float c2 = c * c, t2 = fmaxf(0.0f, 1.0f - c2) / fmaxf(c2, 1e-12f);
     return 0.5f * (-1.0f + sqrtf(1.0f + a * a * t2));
@@ -397,6 +400,24 @@ SPT_FN float spt_ggx_sample(float a, float eta, const float *ns, const float *wv
     float cl = spt_dot(ns, wl);
     if (!(cl > 0.0f)) return 0.0f;
     return spt_fresnel(fmaxf(vh, 0.0f), 1.0f, eta) / (1.0f + spt_ggx_lambda(a, cl));
+}
+
+/* Samples the refracted direction wt (into the side opposite ns) of the
+ * visible normals of wv, from outside (index 1) into index eta: refraction
+ * about h. Returns the weight f_t |cos wt| / pdf = (1 - F(wv.h)) G1(wt)
+ * (Walter et al. 2007, with Heitz's visible-normal pdf), 0 if wt does not
+ * cross ns. */
+SPT_FN float spt_ggx_refract(float a, float eta, const float *ns, const float *wv, float u1,
+                             float u2, float *wt) {
+    float hv[3];
+    spt_ggx_vndf(a, ns, wv, u1, u2, hv);
+    float ch = spt_dot(wv, hv);
+    if (!(ch > 0.0f)) return 0.0f;
+    float e = 1.0f / eta, cth = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ch * ch)));
+    for (int c = 0; c < 3; c++) wt[c] = -e * wv[c] + (e * ch - cth) * hv[c];
+    float ct = -spt_dot(ns, wt);
+    if (!(ct > 0.0f)) return 0.0f;
+    return (1.0f - spt_fresnel(ch, 1.0f, eta)) / (1.0f + spt_ggx_lambda(a, ct));
 }
 
 /* sigma_a, sigma_s of a medium at nm */
@@ -668,22 +689,19 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
                     float em = spt_medium_eps(s, m, p->lam);
                     for (int c = 0; c < 3; c++) w2[c] = e * r->dir[c] + (e * ci - ct) * ns[c];
                     if (m->alpha > 0.0f) {
-                        /* rough: refract about a visible microfacet normal. The
-                         * energy stays (1 - E) / (1 - q) above, so only the
-                         * direction follows the lobe (its Fresnel and masking
-                         * shape it only slightly) */
-                        float hv[3], wv2[3];
+                        /* rough: the single-scatter transmission lobe, scaled to
+                         * carry the 1 - E applied above ((1 - E) / T in all). A
+                         * sample the shading normal sends back out falls back to
+                         * the smooth direction below */
+                        float wv2[3], wr[3];
                         for (int c = 0; c < 3; c++) wv2[c] = -r->dir[c];
-                        spt_ggx_vndf(m->alpha, ns, wv2, spt_rnd(i, pass, d1, 3u, s->seed),
-                                     spt_rnd(i, pass, d1, 4u, s->seed), hv);
-                        float ch = spt_dot(wv2, hv);
-                        if (ch > 0.0f) {
-                            float cth = sqrtf(fmaxf(0.0f, 1.0f - e * e * (1.0f - ch * ch)));
-                            float wr[3];
-                            for (int c = 0; c < 3; c++)
-                                wr[c] = e * r->dir[c] + (e * ch - cth) * hv[c];
-                            if (spt_dot(wr, no) < 0.0f)
-                                for (int c = 0; c < 3; c++) w2[c] = wr[c];
+                        float gt = spt_ggx_refract(m->alpha, m->eta, ns, wv2,
+                                                   spt_rnd(i, pass, d1, 3u, s->seed),
+                                                   spt_rnd(i, pass, d1, 4u, s->seed), wr);
+                        float tt = spt_ggx_albedo(s->tex, m->e_off + SPT_GGX_NE, ci);
+                        if (gt > 0.0f && tt > 0.0f && spt_dot(wr, no) < 0.0f) {
+                            for (int c = 0; c < 3; c++) w2[c] = wr[c];
+                            for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= gt / tt;
                         }
                     }
                     if (spt_dot(w2, no) >= 0.0f) { /* refract about the geometric normal */

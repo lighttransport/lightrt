@@ -233,4 +233,7 @@ if [ -x "$SKIN_MAPS" ] && [ -x "$SKIN_MTL" ]; then
 else
     echo "skip: UV orientation check (make skin)"
 fi
+# 13. rough transmission lobe: spt_ggx_refract's weighted samples against
+#    Walter's analytic BTDF per (theta, phi) cell (spectral_pt --check-btdf)
+"$BIN" --check-btdf
 echo "all checks passed"

@@ -21,7 +21,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
         if (m->sss) {
-            if (m->rough > 0.0f) ntex += SPT_GGX_NE;
+            if (m->rough > 0.0f) ntex += 2 * SPT_GGX_NE;
             ntex += (2 + (size_t)m->boundary_t.w * (size_t)m->boundary_t.h +
                      (size_t)m->boundary_r.w * (size_t)m->boundary_r.h) * SPT_NB;
         }
@@ -65,22 +65,29 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             d->eta = m->eta;
             d->g = m->g;
             d->alpha = m->rough * m->rough;
-            if (d->alpha > 0.0f) { /* E(cos): the mean VNDF weight, 128^2 strata */
+            if (d->alpha > 0.0f) {
+                /* E(cos), T(cos): mean VNDF weights over 128^2 strata, with
+                 * u1 = 1 - v^2 (weight 2 v): the weights have a square-root
+                 * edge at u1 = 1 (grazing microfacets), where plain midpoints
+                 * overestimate T by 4e-4; this converges to 1e-5 */
                 d->e_off = (uint32_t)off;
                 for (int k = 0; k < SPT_GGX_NE; k++) {
                     float c = fmaxf((float)k / (float)(SPT_GGX_NE - 1), 1e-3f);
                     float ns[3] = {0.0f, 0.0f, 1.0f}, wv[3] = {sqrtf(1.0f - c * c), 0.0f, c};
-                    double acc = 0.0;
+                    double acc = 0.0, acct = 0.0;
                     for (int a = 0; a < 128; a++)
                         for (int b = 0; b < 128; b++) {
-                            float wl[3];
-                            float gw = spt_ggx_sample(d->alpha, d->eta, ns, wv, (a + 0.5f) / 128.0f,
-                                                      (b + 0.5f) / 128.0f, wl);
-                            if (gw > 0.0f) acc += gw;
+                            float v = (a + 0.5f) / 128.0f, wl[3];
+                            float u1 = 1.0f - v * v, u2 = (b + 0.5f) / 128.0f;
+                            float gw = spt_ggx_sample(d->alpha, d->eta, ns, wv, u1, u2, wl);
+                            if (gw > 0.0f) acc += 2.0 * v * gw;
+                            float gt = spt_ggx_refract(d->alpha, d->eta, ns, wv, u1, u2, wl);
+                            if (gt > 0.0f) acct += 2.0 * v * gt;
                         }
                     o->tex[off + k] = (float)(acc / (128.0 * 128.0));
+                    o->tex[off + SPT_GGX_NE + k] = (float)(acct / (128.0 * 128.0));
                 }
-                off += SPT_GGX_NE;
+                off += 2 * SPT_GGX_NE;
             }
         }
     }

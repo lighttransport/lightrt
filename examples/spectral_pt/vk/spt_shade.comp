@@ -318,6 +318,19 @@ vec3 ggx_vndf(float a, vec3 ns, vec3 wv, float u1, float u2) {
     hl = hl / sqrt(dot(hl, hl));
     return hl.x * tx + hl.y * ty + hl.z * ns;
 }
+// spt_ggx_refract: refraction about a visible normal into index eta; returns
+// (1 - F(wv.h)) G1(wt), 0 if wt does not cross ns
+float ggx_refract(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out vec3 wt) {
+    vec3 hv = ggx_vndf(a, ns, wv, u1, u2);
+    float ch = dot(wv, hv);
+    wt = vec3(0.0);
+    if (!(ch > 0.0)) return 0.0;
+    float e = 1.0 / eta, cth = sqrt(max(0.0, 1.0 - e * e * (1.0 - ch * ch)));
+    wt = -e * wv + (e * ch - cth) * hv;
+    float ct = -dot(ns, wt);
+    if (!(ct > 0.0)) return 0.0;
+    return (1.0 - fresnel(ch, 1.0, eta)) / (1.0 + ggx_lambda(a, ct));
+}
 float ggx_sample(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out vec3 wl) {
     vec3 hv = ggx_vndf(a, ns, wv, u1, u2);
     float vh = dot(wv, hv);
@@ -514,14 +527,14 @@ void shade(uint i) {
                     T *= tb / (1.0 - pr);
                     P[i].medium = mi + 1u;
                     vec3 w2 = e * rdir + (e * ci - ct) * ns;
-                    if (alpha > 0.0) { // rough: refract about a visible microfacet normal
-                        vec3 hv = ggx_vndf(alpha, ns, -rdir, rnd(i, pass_, d1, 3u),
-                                           rnd(i, pass_, d1, 4u));
-                        float ch = dot(-rdir, hv);
-                        if (ch > 0.0) {
-                            float cth = sqrt(max(0.0, 1.0 - e * e * (1.0 - ch * ch)));
-                            vec3 wr = e * rdir + (e * ch - cth) * hv;
-                            if (dot(wr, no) < 0.0) w2 = wr;
+                    if (alpha > 0.0) { // rough: the transmission lobe, (1 - E) / T in all
+                        vec3 wr;
+                        float gt = ggx_refract(alpha, eta, ns, -rdir, rnd(i, pass_, d1, 3u),
+                                               rnd(i, pass_, d1, 4u), wr);
+                        float tt = ggx_albedo(mats(mb + 17u) + uint(GGX_NE), ci);
+                        if (gt > 0.0 && tt > 0.0 && dot(wr, no) < 0.0) {
+                            w2 = wr;
+                            T *= gt / tt;
                         }
                     }
                     if (dot(w2, no) >= 0.0) {

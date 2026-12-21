@@ -427,6 +427,107 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
     return rel < tol;
 }
 
+/* --check-btdf: the rough transmission sampler against the analytic lobe.
+ * For a GGX interface (index 1 into eta) seen from wv, Walter et al. 2007:
+ *   f_t |cos t| = |wv.h| |wt.h| / cos v * eta^2 (1 - F(wv.h)) D(h) G1(v) G1(t)
+ *                 / (wv.h + eta wt.h)^2,   h = -(wv + eta wt) / |.|
+ * Each case bins spt_ggx_refract's weight over 1024^2 stratified samples into
+ * 18 theta_t x 16 phi_t cells and compares with the formula integrated over
+ * each cell (32^2 midpoints, d omega = sin theta d theta d phi): the L1
+ * distance over the lobe must stay under 2 % and the totals within 0.5 %.
+ * The direction-only sampler (refraction about a visible normal, constant
+ * weight) is shown for comparison. */
+static double btdf_ref(double a, double eta, double cv, double th, double ph) {
+    double sv = sqrt(fmax(0.0, 1.0 - cv * cv)), st = sin(th), ct = cos(th);
+    double wv[3] = {sv, 0.0, cv}, wt[3] = {st * cos(ph), st * sin(ph), -ct};
+    double h[3] = {-(wv[0] + eta * wt[0]), -(wv[1] + eta * wt[1]), -(wv[2] + eta * wt[2])};
+    double hl = sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    if (!(hl > 0.0)) return 0.0;
+    for (int c = 0; c < 3; c++) h[c] /= hl;
+    if (h[2] < 0.0) for (int c = 0; c < 3; c++) h[c] = -h[c];
+    double vh = wv[0] * h[0] + wv[1] * h[1] + wv[2] * h[2];
+    double tht = wt[0] * h[0] + wt[1] * h[1] + wt[2] * h[2];
+    if (!(vh > 0.0) || !(tht < 0.0)) return 0.0;
+    double a2 = a * a, k = h[2] * h[2] * (a2 - 1.0) + 1.0, d = a2 / (SPT_PI * k * k);
+    double lv = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - cv * cv) / (cv * cv)));
+    double lt = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - ct * ct) / (ct * ct)));
+    double e = 1.0 / eta, s2 = e * e * (1.0 - vh * vh);
+    double f = 1.0;
+    if (s2 < 1.0) {
+        double c2 = sqrt(1.0 - s2);
+        double rs = (vh - eta * c2) / (vh + eta * c2), rp = (eta * vh - c2) / (eta * vh + c2);
+        f = 0.5 * (rs * rs + rp * rp);
+    }
+    double den = vh + eta * tht;
+    return vh * -tht / cv * eta * eta * (1.0 - f) * d / ((1.0 + lv) * (1.0 + lt)) / (den * den);
+}
+
+static int check_btdf(void) {
+    enum { NT = 18, NP = 16, NS = 1024, NQ = 32 };
+    const double alphas[3] = {0.1, 0.3, 0.6}, cvs[3] = {1.0, 0.7, 0.3}, eta = 1.4;
+    int ok = 1;
+    static double mc[NT * NP], mo[NT * NP], ref[NT * NP];
+    for (int ia = 0; ia < 3; ia++)
+        for (int ic = 0; ic < 3; ic++) {
+            double a = alphas[ia], cv = cvs[ic];
+            memset(mc, 0, sizeof mc);
+            memset(mo, 0, sizeof mo);
+            float ns[3] = {0.0f, 0.0f, 1.0f};
+            float wv[3] = {(float)sqrt(fmax(0.0, 1.0 - cv * cv)), 0.0f, (float)cv};
+            double tot_mc = 0.0;
+            size_t nvalid = 0;
+            for (int x = 0; x < NS; x++)
+                for (int y = 0; y < NS; y++) {
+                    float wt[3];
+                    float g = spt_ggx_refract((float)a, (float)eta, ns, wv, (x + 0.5f) / NS,
+                                              (y + 0.5f) / NS, wt);
+                    if (!(g > 0.0f)) continue;
+                    double th = acos(fmin(1.0, fmax(-1.0, -(double)wt[2])));
+                    double ph = atan2((double)wt[1], (double)wt[0]);
+                    if (ph < 0.0) ph += 2.0 * SPT_PI;
+                    int bt = (int)(th / (0.5 * SPT_PI) * NT), bp = (int)(ph / (2.0 * SPT_PI) * NP);
+                    if (bt >= NT) bt = NT - 1;
+                    if (bp >= NP) bp = NP - 1;
+                    mc[bt * NP + bp] += g;
+                    mo[bt * NP + bp] += 1.0;
+                    tot_mc += g;
+                    nvalid++;
+                }
+            for (int b = 0; b < NT * NP; b++) {
+                mc[b] /= (double)NS * NS;
+                mo[b] *= tot_mc / (double)NS / NS / (double)(nvalid ? nvalid : 1);
+            }
+            tot_mc /= (double)NS * NS;
+            double tot_ref = 0.0;
+            for (int bt = 0; bt < NT; bt++)
+                for (int bp = 0; bp < NP; bp++) {
+                    double acc = 0.0, dt = 0.5 * SPT_PI / NT / NQ, dp = 2.0 * SPT_PI / NP / NQ;
+                    for (int qt = 0; qt < NQ; qt++)
+                        for (int qp = 0; qp < NQ; qp++) {
+                            double th = (bt * NQ + qt + 0.5) * dt, ph = (bp * NQ + qp + 0.5) * dp;
+                            acc += btdf_ref(a, eta, cv, th, ph) * sin(th) * dt * dp;
+                        }
+                    ref[bt * NP + bp] = acc;
+                    tot_ref += acc;
+                }
+            double l1 = 0.0, l1o = 0.0;
+            for (int b = 0; b < NT * NP; b++) {
+                l1 += fabs(mc[b] - ref[b]);
+                l1o += fabs(mo[b] - ref[b]);
+            }
+            l1 /= tot_ref;
+            l1o /= tot_ref;
+            double dtot = tot_mc / tot_ref - 1.0;
+            int pass = l1 < 0.02 && fabs(dtot) < 0.005;
+            ok = ok && pass;
+            printf("  alpha %.1f cos_v %.1f: T %.4f (formula %.4f, %+.2f %%), L1 %.4f "
+                   "(direction-only sampler %.4f)%s\n",
+                   a, cv, tot_mc, tot_ref, 100.0 * dtot, l1, l1o, pass ? "" : "  FAIL");
+        }
+    printf("check-btdf (eta %.1f): %s\n", eta, ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 static int diff_exr(const char *a, const char *b, double tol) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
@@ -468,6 +569,7 @@ static int diff_exr(const char *a, const char *b, double tol) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--check-btdf") == 0) return check_btdf();
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
         double tol = 1e-2;
         if (argc == 5) {
