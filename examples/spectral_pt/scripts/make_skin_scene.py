@@ -23,12 +23,15 @@ Scenes:
   --check-map-const  one slab whose UVs span a constant 8x8 boundary map,
             against the same slab with the colour's boundary layer inline;
             images must match (filtering across texel edges keeps a constant)
+  --check-rough PR  the slab of a purely absorbing medium (Ni 1.4) whose outer
+            reflection has GGX roughness Pr = PR: returns the GGX directional
+            albedo at normal incidence (spectral_pt --check-sss)
 
 usage: make_skin_scene.py --out DIR [--check] [--check-map] [--check-map-const]
        [--skin-mtl build/skin_mtl] [--skin-maps build/skin_maps]
        [--head skin/deps/LeePerrySmith.glb] [--head-height 0.24]
        [--melanin 0.05] [--blood 0.02] [--oxygen 0.75] [--epidermis 60]
-       [--torch-power 1] [--ambient 0]
+       [--torch-power 1] [--ambient 0] [--roughness 0.55] [--check-rough PR]
 """
 import argparse
 import json
@@ -298,6 +301,12 @@ def main():
     ap.add_argument("--check-exact", action="store_true")
     ap.add_argument("--check-map", action="store_true")
     ap.add_argument("--check-map-const", action="store_true")
+    ap.add_argument("--check-rough", type=float, default=None, metavar="PR",
+                    help="slab of a purely absorbing medium (Ni 1.4) with skin roughness "
+                         "Pr = PR under a constant sky: returns the GGX albedo")
+    ap.add_argument("--roughness", type=float, default=0.55,
+                    help="head scene: Pr of the skin's outer reflection, GGX alpha = Pr^2 "
+                         "(default 0.55; 0 = smooth)")
     ap.add_argument("--skin-mtl", type=pathlib.Path, default=HERE / "build/skin_mtl")
     ap.add_argument("--head", type=pathlib.Path, default=HERE / "skin/deps/LeePerrySmith.glb")
     ap.add_argument("--head-height", type=float, default=0.5,
@@ -477,6 +486,12 @@ def main():
         lines = maps.strip().splitlines()
         print("\n".join(l[2:] for l in lines if l.startswith("# ")))
         mtl = (["newmtl skin", f"Kd {fmt(r)} {fmt(g)} {fmt(b)}"] + lines + [""])
+    if args.check_rough is not None:
+        mtl = ["newmtl skin", "Kd_spectral 380 400 0 0", "Ni 1.4",
+               f"Pr {fmt(args.check_rough)}",
+               "sss_sigma_a_spectral 380 400 2000 2000",
+               "sss_sigma_s_spectral 380 400 0 0", ""]
+        args.check = True
     if args.check_exact:
         st = 2000.0  # m^-1
         al = [0.5 + 0.495 * k / 80.0 for k in range(81)]
@@ -551,6 +566,11 @@ def main():
         # corners counter-clockwise seen from the head: the normal (the
         # emitting side) points along d, at the head
         obj.quad("torch", P(-1, -1), P(1, -1), P(1, 1), P(-1, 1))
+        if args.roughness > 0:
+            # rough outer reflection (GGX alpha = Pr^2): light-sampled, so a
+            # small torch seen in the skin's sheen after a diffuse bounce is
+            # no longer a firefly
+            mtl.insert(mtl.index("newmtl skin") + 1, f"Pr {fmt(args.roughness)}")
         ke = illuminant_a()
         mtl += ["newmtl torch", "Kd 0 0 0", "Ke 1 0.75 0.45", "Ke_spectral " + spectrum(ke),
                 f"Ke_spectral_scale {fmt(2000.0 * args.torch_power)}", ""]

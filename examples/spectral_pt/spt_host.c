@@ -62,6 +62,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             d->sss = 1u;
             d->eta = m->eta;
             d->g = m->g;
+            d->alpha = m->rough * m->rough;
         }
     }
     SptKScene *k = &o->k;
@@ -173,6 +174,7 @@ typedef struct {
 
 _Static_assert(sizeof(SptRay) == sizeof(lrt_ray), "SptRay must match lrt_ray");
 _Static_assert(sizeof(SptHit) == sizeof(lrt_hit), "SptHit must match lrt_hit");
+_Static_assert(sizeof(SptMatK) == 80, "SptMatK is 20 words: vk/spt_shade.comp mats(i) stride");
 
 static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
                        float *xyz, float *bands, int32_t *prim_mat) {

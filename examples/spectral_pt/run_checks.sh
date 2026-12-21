@@ -167,4 +167,23 @@ for be in cpu cuda vk; do
         echo "skip: backend $be"
     fi
 done
+# 9. rough skin reflection: a slab of a purely absorbing medium (Ni 1.4) with
+#    Pr 0.55 under a constant sky returns only its GGX reflection, whose
+#    directional albedo main.c integrates (< 1 % RMS): NEE, BSDF sampling and
+#    their MIS at the rough boundary
+if [ -x "$SKIN_MTL" ]; then
+    python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/sss_rough" --check-rough 0.55 \
+        --skin-mtl "$SKIN_MTL"
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/sss_rough/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            "$BIN" "$OUT/sss_rough/skin.obj" --w 96 --h 96 --spp 128 --depth 4096 \
+                --backend "$be" --out "$OUT/sss_rough_$be" --check-sss
+        else
+            echo "skip: backend $be"
+        fi
+    done
+else
+    echo "skip: rough reflection check (make skin)"
+fi
 echo "all checks passed"

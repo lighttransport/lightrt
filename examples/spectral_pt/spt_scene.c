@@ -160,6 +160,7 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
             d->sss = 1;
             d->eta = m->ior > 0.0f ? m->ior : 1.0f;
             d->g = (float)sm.sss_g;
+            d->rough = fminf(fmaxf((float)m->roughness, 0.0f), 1.0f);
             ok = tex_const(&d->sigma_a, &sm.sss_sigma_a, sm.sss_unit_m) &&
                  tex_const(&d->sigma_s, &sm.sss_sigma_s, sm.sss_unit_m) &&
                  (sm.map_sss_boundary_t

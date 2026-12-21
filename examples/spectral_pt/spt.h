@@ -32,6 +32,7 @@ typedef struct SptMaterial {
     int sss;
     SptTexture sigma_a, sigma_s, boundary_t, boundary_r;
     float eta, g;
+    float rough; /* Pr of a medium: GGX alpha = Pr^2 for its outer reflection */
 } SptMaterial;
 
 typedef struct SptScene {

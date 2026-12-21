@@ -45,7 +45,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     const float *fsrc[9] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
                             kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm,
                             kh->k.env_cdf ? kh->k.env_cdf : &zero_env};
-    size_t usz[3] = {kh->ntris, kh->nmats * 16, nl};
+    size_t usz[3] = {kh->ntris, kh->nmats * (sizeof(SptMatK) / 4), nl};
     const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
     *nf = 0;
     for (int i = 0; i < 9; i++) *nf += fsz[i];

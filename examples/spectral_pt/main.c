@@ -327,10 +327,31 @@ static double h_function(double a, double mu) {
     return 1.0 / (sq + 0.5 * a * sacc);
 }
 
+/* Directional albedo at normal incidence of the GGX reflection lobe of
+ * spt_ggx_eval (separable Smith G, Fresnel at the half vector): with wv = n
+ * the lobe is isotropic, 2 pi int f cos sin(theta) dtheta. */
+static double ggx_albedo_normal(double a, double eta) {
+    enum { N = 20000 };
+    double acc = 0.0, a2 = a * a;
+    for (int k = 0; k < N; k++) {
+        double th = 0.5 * SPT_PI * (k + 0.5) / N, cl = cos(th), ch = cos(0.5 * th);
+        double kk = ch * ch * (a2 - 1.0) + 1.0, d = a2 / (SPT_PI * kk * kk);
+        double t2 = (1.0 - cl * cl) / (cl * cl);
+        double g1l = 1.0 / (1.0 + 0.5 * (-1.0 + sqrt(1.0 + a2 * t2)));
+        double ct = sqrt(fmax(0.0, 1.0 - (1.0 - ch * ch) / (eta * eta)));
+        double rs = (ch - eta * ct) / (ch + eta * ct), rp = (eta * ch - ct) / (eta * ch + ct);
+        double f = 0.5 * (rs * rs + rp * rp);
+        acc += d * g1l * f / 4.0 * sin(th);
+    }
+    return 2.0 * SPT_PI * acc * (0.5 * SPT_PI / N);
+}
+
 /* With a constant sky L_e and a thick, wide slab of a medium seen straight
  * down, the slab returns L_e times its directional albedo at normal incidence:
  *   exact   index-matched (Ni 1), isotropic, no boundary layer: 1 - H(1)
  *           sqrt(1 - a), a = sigma_s / sigma_t (Chandrasekhar)
+ *   absorbing  sigma_s = 0, no boundary layer: only the outer reflection
+ *           returns, F(0) if smooth, else its GGX albedo (alpha = Pr^2)
  *   skin    otherwise F(0) + A with F(0) = ((eta - 1) / (eta + 1))^2 and A the
  *           material's Kd_spectral (skin_mtl writes the skin model's closed
  *           form there, a fit to Monte Carlo with other optics: a looser
@@ -348,10 +369,16 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
     const SptMaterial *m = &s->mats[mid];
     double f0 = (m->eta - 1.0) / (m->eta + 1.0);
     f0 *= f0;
-    int exact = fabsf(m->eta - 1.0f) < 1e-6f && fabsf(m->g) < 1e-3f;
-    for (int b = 0; b < SPT_NB; b++)
-        exact = exact && m->boundary_t.data[b] == 1.0f && m->boundary_r.data[b] == 0.0f;
-    double tol = exact ? 0.01 : 0.10;
+    double alpha = (double)m->rough * m->rough;
+    if (alpha > 0.0) f0 = ggx_albedo_normal(alpha, m->eta);
+    int layer0 = 1, absorbing = 1;
+    for (int b = 0; b < SPT_NB; b++) {
+        layer0 = layer0 && m->boundary_t.data[b] == 1.0f && m->boundary_r.data[b] == 0.0f;
+        absorbing = absorbing && m->sigma_s.data[b] == 0.0f;
+    }
+    absorbing = absorbing && layer0;
+    int exact = !absorbing && layer0 && fabsf(m->eta - 1.0f) < 1e-6f && fabsf(m->g) < 1e-3f;
+    double tol = exact || absorbing ? 0.01 : 0.10;
     double acc[NBANDS] = {0};
     size_t cnt = 0;
     for (int i = 0; i < w * h; i++) {
@@ -371,20 +398,25 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
                 double al = st > 0.0 ? m->sigma_s.data[e] / st : 0.0;
                 a += 0.5 * (1.0 - h_function(al, 1.0) * sqrt(1.0 - al));
             }
-        } else
+        } else if (absorbing)
+            a = 0.0;
+        else
             a = 0.5 * (m->kd.data[b] + m->kd.data[b + 1]);
         double ref = le * (f0 + a), got = acc[b] / (double)cnt / spp;
         num += (got - ref) * (got - ref);
         den += ref * ref;
         if (ref > 0) maxrel = fmax(maxrel, fabs(got - ref) / ref);
         if (b % 8 == 0)
-            printf("  %5.1f nm  rendered %.5f  expected %.5f (F0 %.4f + %s %.5f)\n",
-                   382.5 + 5.0 * b, got / le, ref / le, f0, exact ? "1 - H sqrt(1-a)" : "albedo",
-                   a);
+            printf("  %5.1f nm  rendered %.5f  expected %.5f (%s %.4f + %s %.5f)\n",
+                   382.5 + 5.0 * b, got / le, ref / le, alpha > 0.0 ? "GGX" : "F0", f0,
+                   exact ? "1 - H sqrt(1-a)" : "albedo", a);
     }
     double rel = sqrt(num / (den > 0 ? den : 1));
     printf("check-sss (%s): %zu pixels, rel RMS %.4f, max rel %.4f (tolerance %.3f)\n",
-           exact ? "exact, Chandrasekhar H" : "skin closed form", cnt, rel, maxrel, tol);
+           exact       ? "exact, Chandrasekhar H"
+           : absorbing ? (alpha > 0.0 ? "exact, GGX reflection" : "exact, Fresnel F(0)")
+                       : "skin closed form",
+           cnt, rel, maxrel, tol);
     return rel < tol;
 }
 

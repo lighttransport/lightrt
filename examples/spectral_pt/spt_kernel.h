@@ -86,7 +86,9 @@ typedef struct SptMatK {
     float eta, g;
     uint32_t br_off;
     uint32_t bt_wh, br_wh;
-} SptMatK; /* 16 words */
+    float alpha;     /* GGX roughness of the medium's outer reflection (Pr^2); 0 = smooth */
+    uint32_t pad[3];
+} SptMatK; /* 20 words */
 
 typedef struct SptCamK {
     float eye[3], fwd[3], right[3], up[3];
@@ -317,6 +319,65 @@ SPT_FN float spt_fresnel(float ci, float ni, float nt) {
     return 0.5f * (rs * rs + rp * rp);
 }
 
+/* GGX (Trowbridge-Reitz) microfacet reflection with the separable Smith
+ * shadowing G = G1(wv) G1(wl), in the frame of the shading normal (z = cos).
+ * Lambda of a direction with cosine c to the normal. */
+SPT_FN float spt_ggx_lambda(float a, float c) {
+    float c2 = c * c, t2 = fmaxf(0.0f, 1.0f - c2) / fmaxf(c2, 1e-12f);
+    return 0.5f * (-1.0f + sqrtf(1.0f + a * a * t2));
+}
+SPT_FN float spt_ggx_d(float a, float ch) {
+    float a2 = a * a, k = ch * ch * (a2 - 1.0f) + 1.0f;
+    return a2 / (SPT_PI * k * k);
+}
+/* Reflection lobe toward wl seen from wv (both unit, away from the surface):
+ * returns f cos(wl) and sets *pdf, the solid-angle pdf of spt_ggx_sample
+ * (visible normals, Heitz 2018): G1(wv) D(h) / (4 cos(wv)). */
+SPT_FN float spt_ggx_eval(float a, float eta, const float *ns, const float *wv,
+                          const float *wl, float *pdf) {
+    *pdf = 0.0f;
+    float cv = spt_dot(ns, wv), cl = spt_dot(ns, wl);
+    if (!(cv > 0.0f) || !(cl > 0.0f)) return 0.0f;
+    float hv[3] = {wv[0] + wl[0], wv[1] + wl[1], wv[2] + wl[2]};
+    spt_normalize(hv);
+    float d = spt_ggx_d(a, spt_dot(ns, hv));
+    float g1v = 1.0f / (1.0f + spt_ggx_lambda(a, cv));
+    float g1l = 1.0f / (1.0f + spt_ggx_lambda(a, cl));
+    *pdf = g1v * d / (4.0f * cv);
+    return d * g1v * g1l * spt_fresnel(fmaxf(spt_dot(wv, hv), 0.0f), 1.0f, eta) / (4.0f * cv);
+}
+/* Samples the reflected direction wl from the visible normals of wv; returns
+ * the weight f cos / pdf = F(wv.h) G1(wl), 0 if wl falls below ns. */
+SPT_FN float spt_ggx_sample(float a, float eta, const float *ns, const float *wv, float u1,
+                            float u2, float *wl) {
+    float tx[3], ty[3];
+    spt_frame(ns, tx, ty);
+    float vx = spt_dot(wv, tx), vy = spt_dot(wv, ty), vz = spt_dot(wv, ns);
+    /* stretch, sample the projected hemisphere, unstretch */
+    float sx = a * vx, sy = a * vy, sz = vz;
+    float l = sqrtf(sx * sx + sy * sy + sz * sz);
+    sx /= l; sy /= l; sz /= l;
+    float lensq = sx * sx + sy * sy;
+    float t1x = 1.0f, t1y = 0.0f, t1z = 0.0f;
+    if (lensq > 0.0f) { float il = 1.0f / sqrtf(lensq); t1x = -sy * il; t1y = sx * il; }
+    float t2x = sy * t1z - sz * t1y, t2y = sz * t1x - sx * t1z, t2z = sx * t1y - sy * t1x;
+    float r = sqrtf(u1), ph = 2.0f * SPT_PI * u2;
+    float p1 = r * cosf(ph), p2 = r * sinf(ph), s = 0.5f * (1.0f + sz);
+    p2 = (1.0f - s) * sqrtf(fmaxf(0.0f, 1.0f - p1 * p1)) + s * p2;
+    float p3 = sqrtf(fmaxf(0.0f, 1.0f - p1 * p1 - p2 * p2));
+    float hx = a * (p1 * t1x + p2 * t2x + p3 * sx);
+    float hy = a * (p1 * t1y + p2 * t2y + p3 * sy);
+    float hz = fmaxf(0.0f, p1 * t1z + p2 * t2z + p3 * sz);
+    float hl = sqrtf(hx * hx + hy * hy + hz * hz);
+    float hv[3];
+    for (int c = 0; c < 3; c++) hv[c] = (hx * tx[c] + hy * ty[c] + hz * ns[c]) / hl;
+    float vh = spt_dot(wv, hv);
+    for (int c = 0; c < 3; c++) wl[c] = 2.0f * vh * hv[c] - wv[c];
+    float cl = spt_dot(ns, wl);
+    if (!(cl > 0.0f)) return 0.0f;
+    return spt_fresnel(fmaxf(vh, 0.0f), 1.0f, eta) / (1.0f + spt_ggx_lambda(a, cl));
+}
+
 /* sigma_a, sigma_s of a medium at nm */
 SPT_FN void spt_medium(const SptKScene *s, const SptMatK *m, float nm, float *sa, float *ss) {
     *sa = spt_tex(s->tex, m->sa_off, 1u, 1u, 0.0f, 0.0f, nm);
@@ -426,7 +487,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     uint32_t d1 = depth + 1u;
     /* inside a medium: the flight ended in a scattering event (no hit) or at
      * the boundary */
-    int exiting = 0;
+    int exiting = 0, ggx = 0; /* ggx: a rough reflection off a medium, NEE below */
+    float wv[3] = {0.0f, 0.0f, 0.0f}, g_alpha = 0.0f, g_eta = 1.0f;
     float n_ex[3] = {0.0f, 0.0f, 0.0f}, ns_ex[3] = {0.0f, 0.0f, 0.0f}, bt[SPT_NLAMBDA];
     if (p->medium) {
         const SptMatK *mm = &s->mats[p->medium - 1u];
@@ -534,7 +596,32 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
              * far less variance than picking reflection only at probability F. */
             float F = spt_fresnel(ci, 1.0f, m->eta);
             float q = F > 0.0f ? fmaxf(F, 0.25f) : 0.0f;
-            if (spt_rnd(i, pass, d1, 9u, s->seed) < q) {
+            if (spt_rnd(i, pass, d1, 9u, s->seed) < q && m->alpha > 0.0f) {
+                /* rough: GGX visible-normal sample, NEE below with the same
+                 * lobe. Both strategies run only on this branch (probability
+                 * q), so MIS uses the lobe pdfs without q. */
+                for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] /= q;
+                for (int c = 0; c < 3; c++) wv[c] = -r->dir[c];
+                float wl[3];
+                float gw = spt_ggx_sample(m->alpha, m->eta, ns, wv,
+                                          spt_rnd(i, pass, d1, 3u, s->seed),
+                                          spt_rnd(i, pass, d1, 4u, s->seed), wl);
+                float pv = 0.0f;
+                spt_ggx_eval(m->alpha, m->eta, ns, wv, wl, &pv);
+                for (int c = 0; c < 3; c++) o[c] = sp.p[c] + no[c] * s->eps;
+                spt_set_ray(r, o, wl, 1e30f);
+                ggx = 1;
+                g_alpha = m->alpha;
+                g_eta = m->eta;
+                for (int c = 0; c < 3; c++) { n_ex[c] = no[c]; ns_ex[c] = ns[c]; }
+                /* the shading normal may send wl through the surface: drop it */
+                if (!(gw > 0.0f) || !(pv > 0.0f) || spt_dot(wl, no) <= 0.0f) {
+                    gw = 0.0f;
+                    pv = 0.0f;
+                }
+                for (int j = 0; j < SPT_NLAMBDA; j++) bt[j] = gw; /* applied after NEE */
+                p->pdf_bsdf = pv;
+            } else if (spt_rnd(i, pass, d1, 9u, s->seed) < q) {
                 float w = q > 0.0f ? F / q : 0.0f;
                 for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= w;
                 for (int c = 0; c < 3; c++) w2[c] = r->dir[c] + 2.0f * ci * ns[c];
@@ -573,7 +660,7 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
                 }
             }
         }
-        if (!exiting) {
+        if (!exiting && !ggx) {
             if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 10u, s->seed), 0.95f)) {
                 p->alive = 0u; spt_inert(r);
             }
@@ -601,11 +688,11 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
     /* two-sided Lambertian; a medium's exit point is one of reflectance bt */
     float n[3] = {ng[0], ng[1], ng[2]}, ns[3];
     if (cos_front < 0.0f) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
-    if (exiting) for (int c = 0; c < 3; c++) { n[c] = n_ex[c]; ns[c] = ns_ex[c]; }
+    if (exiting || ggx) for (int c = 0; c < 3; c++) { n[c] = n_ex[c]; ns[c] = ns_ex[c]; }
     else spt_shading_normal(s, tri, h->u, h->v, n, ns);
     float kd[SPT_NLAMBDA], kmax = 0.0f;
     for (int j = 0; j < SPT_NLAMBDA; j++) {
-        kd[j] = exiting ? bt[j]
+        kd[j] = ggx ? 1.0f : exiting ? bt[j]
                         : fminf(fmaxf(spt_tex(s->tex, m->kd_off, m->kd_w, m->kd_h, sp.uv[0],
                                               sp.uv[1], p->lam[j]), 0.0f), 1.0f);
         kmax = fmaxf(kmax, kd[j]);
@@ -628,11 +715,15 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float wi[3];
         for (int c = 0; c < 3; c++)
             wi[c] = st * cosf(ph) * sx[c] + st * sinf(ph) * sy[c] + ct * s->sun_dir[c];
-        float cos_s = spt_dot(ns, wi);
+        float cos_s = spt_dot(ns, wi), pg = 0.0f;
+        /* a GGX vertex: kd / pi * cos_s stands for f cos_s */
+        float kg = ggx ? SPT_PI * spt_ggx_eval(g_alpha, g_eta, ns, wv, wi, &pg) /
+                             fmaxf(cos_s, 1e-12f)
+                       : 0.0f;
         if (cos_s > 0.0f && spt_dot(n, wi) > 0.0f) {
             float omega = 2.0f * SPT_PI * s->sun_omc; /* 1 / pdf */
             for (int j = 0; j < SPT_NLAMBDA; j++)
-                sh->L[j] = p->T[j] * kd[j] / SPT_PI *
+                sh->L[j] = p->T[j] * (ggx ? kg : kd[j]) / SPT_PI *
                            spt_tex(s->tex, s->sun_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]) *
                            cos_s * omega / s->p_sun;
             sh->valid = 1u;
@@ -646,14 +737,17 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float e3 = spt_rnd(i, pass, d1, 2u, s->seed);
         float wi[3], e_pdf = 0.0f;
         if (spt_env_sample(s, e1, e2, e3, wi, &e_pdf)) {
-            float cos_s = spt_dot(ns, wi);
+            float cos_s = spt_dot(ns, wi), pg = 0.0f;
+            float kg = ggx ? SPT_PI * spt_ggx_eval(g_alpha, g_eta, ns, wv, wi, &pg) /
+                                 fmaxf(cos_s, 1e-12f)
+                           : 0.0f;
             if (cos_s > 0.0f && spt_dot(n, wi) > 0.0f) {
                 float pl = s->p_env * e_pdf;
                 if (pl > 0.0f) {
-                    float pb = cos_s / SPT_PI;
+                    float pb = ggx ? pg : cos_s / SPT_PI;
                     float wgt = pl * pl / (pl * pl + pb * pb);
                     for (int j = 0; j < SPT_NLAMBDA; j++)
-                        sh->L[j] = wgt * p->T[j] * kd[j] / SPT_PI *
+                        sh->L[j] = wgt * p->T[j] * (ggx ? kg : kd[j]) / SPT_PI *
                                    spt_env(s, wi, p->lam[j]) * cos_s / pl;
                     sh->valid = 1u;
                     for (int c = 0; c < 3; c++) { sr->org[c] = org[c]; sr->dir[c] = wi[c]; }
@@ -680,14 +774,17 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         float wi[3] = {d[0] / dist, d[1] / dist, d[2] / dist};
         float lng[3] = {lp.ng[0], lp.ng[1], lp.ng[2]};
         spt_normalize(lng);
-        float cos_s = spt_dot(ns, wi), cos_l = -spt_dot(lng, wi);
+        float cos_s = spt_dot(ns, wi), cos_l = -spt_dot(lng, wi), pg = 0.0f;
+        float kg = ggx ? SPT_PI * spt_ggx_eval(g_alpha, g_eta, ns, wv, wi, &pg) /
+                             fmaxf(cos_s, 1e-12f)
+                       : 0.0f;
         if (cos_s > 0.0f && cos_l > 0.0f && spt_dot(n, wi) > 0.0f) {
             const SptMatK *lm = &s->mats[s->mat[lt]];
             float pl = s->p_light * s->light_pmf[lo] / lp.area * dist2 / cos_l;
-            float pb = cos_s / SPT_PI;
+            float pb = ggx ? pg : cos_s / SPT_PI;
             float w = pl * pl / (pl * pl + pb * pb);
             for (int j = 0; j < SPT_NLAMBDA; j++)
-                sh->L[j] = w * p->T[j] * kd[j] / SPT_PI *
+                sh->L[j] = w * p->T[j] * (ggx ? kg : kd[j]) / SPT_PI *
                            spt_tex(s->tex, lm->ke_off, lm->ke_w, lm->ke_h, lp.uv[0],
                                    lp.uv[1], p->lam[j]) *
                            cos_s / pl;
@@ -696,6 +793,16 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
             sr->tmin = 0.0f;
             sr->tmax = dist * (1.0f - 1e-4f);
         }
+    }
+
+    if (ggx) { /* the reflected ray is already set */
+        for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= bt[j];
+        if (!(p->pdf_bsdf > 0.0f)) p->alive = 0u;
+        if (p->alive && depth >= 2u &&
+            !spt_roulette(p, spt_rnd(i, pass, d1, 10u, s->seed), 0.95f))
+            p->alive = 0u;
+        if (!p->alive) spt_inert(r);
+        return;
     }
 
     /* cosine-weighted bounce */

@@ -39,7 +39,7 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define tri_light(i)  SF[SU[5] + (i)]
 #define cmf(i)        SF[SU[6] + (i)]
 #define mat(i)        SU[SU[7] + (i)]
-#define mats(i)       SU[SU[8] + (i)]   // 16 words / material (SptMatK)
+#define mats(i)       SU[SU[8] + (i)]   // 20 words / material (SptMatK)
 #define matf(i)       uintBitsToFloat(mats(i))
 #define light_tris(i) SU[SU[9] + (i)]
 #define ENV_OFF  SU[10]
@@ -269,7 +269,51 @@ float fresnel(float ci, float ni, float nt) {
 }
 
 // material words (SptMatK): 0..2 kd, 3..5 ke, 6 emissive, 7 sss, 8 sa_off,
-// 9 ss_off, 10 bt_off, 11 eta, 12 g, 13 br_off, 14 bt_wh, 15 br_wh (w | h << 16)
+// 9 ss_off, 10 bt_off, 11 eta, 12 g, 13 br_off, 14 bt_wh, 15 br_wh (w | h << 16),
+// 16 alpha (GGX roughness of the outer reflection), 17..19 pad
+
+// GGX reflection, separable Smith G (spt_ggx_*)
+float ggx_lambda(float a, float c) {
+    float c2 = c * c, t2 = max(0.0, 1.0 - c2) / max(c2, 1e-12);
+    return 0.5 * (-1.0 + sqrt(1.0 + a * a * t2));
+}
+float ggx_d(float a, float ch) {
+    float a2 = a * a, k = ch * ch * (a2 - 1.0) + 1.0;
+    return a2 / (PI * k * k);
+}
+float ggx_eval(float a, float eta, vec3 ns, vec3 wv, vec3 wl, out float pdf) {
+    pdf = 0.0;
+    float cv = dot(ns, wv), cl = dot(ns, wl);
+    if (!(cv > 0.0) || !(cl > 0.0)) return 0.0;
+    vec3 hv = safe_normalize(wv + wl);
+    float d = ggx_d(a, dot(ns, hv));
+    float g1v = 1.0 / (1.0 + ggx_lambda(a, cv));
+    float g1l = 1.0 / (1.0 + ggx_lambda(a, cl));
+    pdf = g1v * d / (4.0 * cv);
+    return d * g1v * g1l * fresnel(max(dot(wv, hv), 0.0), 1.0, eta) / (4.0 * cv);
+}
+float ggx_sample(float a, float eta, vec3 ns, vec3 wv, float u1, float u2, out vec3 wl) {
+    vec3 tx, ty;
+    frame(ns, tx, ty);
+    vec3 sv = vec3(a * dot(wv, tx), a * dot(wv, ty), dot(wv, ns));
+    sv = sv / sqrt(dot(sv, sv));
+    float lensq = sv.x * sv.x + sv.y * sv.y;
+    vec3 t1 = lensq > 0.0 ? vec3(-sv.y, sv.x, 0.0) / sqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2 = cross(sv, t1);
+    float r = sqrt(u1), ph = 2.0 * PI * u2;
+    float p1 = r * cos(ph), p2 = r * sin(ph), s = 0.5 * (1.0 + sv.z);
+    p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+    float p3 = sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2));
+    vec3 hl = p1 * t1 + p2 * t2 + p3 * sv;
+    hl = vec3(a * hl.x, a * hl.y, max(0.0, hl.z));
+    hl = hl / sqrt(dot(hl, hl));
+    vec3 hv = hl.x * tx + hl.y * ty + hl.z * ns;
+    float vh = dot(wv, hv);
+    wl = 2.0 * vh * hv - wv;
+    float cl = dot(ns, wl);
+    if (!(cl > 0.0)) return 0.0;
+    return fresnel(max(vh, 0.0), 1.0, eta) / (1.0 + ggx_lambda(a, cl));
+}
 float spec1(uint off, float nm) { return tex_eval(off, 1u, 1u, 0.0, 0.0, nm); }
 float tex_wh(uint off, uint wh, vec2 uv, float nm) {
     return tex_eval(off, wh & 0xffffu, wh >> 16, uv.x, uv.y, nm);
@@ -328,11 +372,13 @@ void shade(uint i) {
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
 
-    bool exiting = false;
+    bool exiting = false, ggx = false;
+    vec3 wv = vec3(0.0);
+    float g_alpha = 0.0, g_eta = 1.0;
     vec3 n_ex = vec3(0.0), ns_ex = vec3(0.0);
     vec4 bt = vec4(0.0);
     if (P[i].medium != 0u) {
-        uint mm = (P[i].medium - 1u) * 16u;
+        uint mm = (P[i].medium - 1u) * 20u;
         bool scatter = prim == NO_HIT;
         float dist = scatter ? rtmax : ht;
         vec4 st, ss, tr;
@@ -393,7 +439,7 @@ void shade(uint i) {
         return;
     }
     uint tri = prim;
-    uint mi = mat(tri), mb = mi * 16u;
+    uint mi = mat(tri), mb = mi * 20u;
     if (depth == 0u && pass_ == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
     Surf sp = surf(tri, hu, hv);
     vec3 ng = safe_normalize(sp.ng);
@@ -417,7 +463,26 @@ void shade(uint i) {
         {
             float F = fresnel(ci, 1.0, eta);
             float q = F > 0.0 ? max(F, 0.25) : 0.0;
-            if (rnd(i, pass_, d1, 9u) < q) {
+            float alpha = matf(mb + 16u);
+            if (rnd(i, pass_, d1, 9u) < q && alpha > 0.0) {
+                T /= q;
+                wv = -rdir;
+                vec3 wl;
+                float gw = ggx_sample(alpha, eta, ns, wv, rnd(i, pass_, d1, 3u),
+                                      rnd(i, pass_, d1, 4u), wl);
+                float pv = 0.0;
+                ggx_eval(alpha, eta, ns, wv, wl, pv);
+                set_ray(nr, sp.p + no * pc.eps, wl, 0.0, 1e30);
+                store_ray(i, nr);
+                ggx = true;
+                g_alpha = alpha;
+                g_eta = eta;
+                n_ex = no;
+                ns_ex = ns;
+                if (!(gw > 0.0) || !(pv > 0.0) || dot(wl, no) <= 0.0) { gw = 0.0; pv = 0.0; }
+                bt = vec4(gw);
+                P[i].pdf_bsdf = pv;
+            } else if (rnd(i, pass_, d1, 9u) < q) {
                 T *= q > 0.0 ? F / q : 0.0;
                 vec3 w2 = rdir + 2.0 * ci * ns;
                 if (dot(w2, no) <= 0.0) w2 = rdir - 2.0 * dot(no, rdir) * no;
@@ -447,7 +512,7 @@ void shade(uint i) {
                 }
             }
         }
-        if (!exiting) {
+        if (!exiting && !ggx) {
             if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 10u), 0.95)) { kill(i, T); return; }
             P[i].T = T;
             return;
@@ -471,12 +536,12 @@ void shade(uint i) {
     }
 
     vec3 n = cos_front < 0.0 ? -ng : ng;
-    vec3 ns = exiting ? ns_ex : shading_normal(tri, hu, hv, n);
-    if (exiting) n = n_ex;
+    vec3 ns = exiting || ggx ? ns_ex : shading_normal(tri, hu, hv, n);
+    if (exiting || ggx) n = n_ex;
     vec4 kd;
     float kmax = 0.0;
     for (uint j = 0u; j < NL; j++) {
-        kd[j] = exiting ? bt[j]
+        kd[j] = ggx ? 1.0 : exiting ? bt[j]
                         : min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, lam[j]), 0.0), 1.0);
         kmax = max(kmax, kd[j]);
     }
@@ -492,12 +557,13 @@ void shade(uint i) {
         vec3 sdir = SUN_DIR, sx, sy;
         frame(sdir, sx, sy);
         vec3 wi = st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir;
-        float cos_s = dot(ns, wi);
+        float cos_s = dot(ns, wi), pg = 0.0;
+        float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
         if (cos_s > 0.0 && dot(n, wi) > 0.0) {
             float omega = 2.0 * PI * SUN_OMC;
             vec4 L;
             for (uint j = 0u; j < NL; j++)
-                L[j] = T[j] * kd[j] / PI * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]) *
+                L[j] = T[j] * (ggx ? kg : kd[j]) / PI * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]) *
                        cos_s * omega / P_SUN;
             S[i].L = L;
             S[i].valid = 1u;
@@ -509,15 +575,16 @@ void shade(uint i) {
         vec3 wi;
         float e_pdf = 0.0;
         if (env_sample(u0, u1, u2, wi, e_pdf)) {
-            float cos_s = dot(ns, wi);
+            float cos_s = dot(ns, wi), pg = 0.0;
+            float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
             if (cos_s > 0.0 && dot(n, wi) > 0.0) {
                 float pl = P_ENV * e_pdf;
                 if (pl > 0.0) {
-                    float pbs = cos_s / PI;
+                    float pbs = ggx ? pg : cos_s / PI;
                     float w = pl * pl / (pl * pl + pbs * pbs);
                     vec4 L;
                     for (uint j = 0u; j < NL; j++)
-                        L[j] = w * T[j] * kd[j] / PI * env_eval(wi, lam[j]) * cos_s / pl;
+                        L[j] = w * T[j] * (ggx ? kg : kd[j]) / PI * env_eval(wi, lam[j]) * cos_s / pl;
                     S[i].L = L;
                     S[i].valid = 1u;
                     set_ray(sr, org, wi, 0.0, 1e30);
@@ -539,15 +606,16 @@ void shade(uint i) {
         float dist2 = dot(d, d), dist = sqrt(dist2);
         vec3 wi = d / dist;
         vec3 lng = safe_normalize(lp.ng);
-        float cos_s = dot(ns, wi), cos_l = -dot(lng, wi);
+        float cos_s = dot(ns, wi), cos_l = -dot(lng, wi), pg = 0.0;
+        float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
         if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
-            uint lb = mat(lt) * 16u;
+            uint lb = mat(lt) * 20u;
             float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
-            float pbs = cos_s / PI;
+            float pbs = ggx ? pg : cos_s / PI;
             float w = pl * pl / (pl * pl + pbs * pbs);
             vec4 L;
             for (uint j = 0u; j < NL; j++)
-                L[j] = w * T[j] * kd[j] / PI *
+                L[j] = w * T[j] * (ggx ? kg : kd[j]) / PI *
                        tex_eval(mats(lb + 3u), mats(lb + 4u), mats(lb + 5u), lp.uv.x, lp.uv.y, lam[j]) *
                        cos_s / pl;
             S[i].L = L;
@@ -555,6 +623,16 @@ void shade(uint i) {
             set_ray(sr, org, wi, 0.0, dist * (1.0 - 1e-4));
             store_sray(i, sr);
         }
+    }
+
+    if (ggx) { // the reflected ray is already stored
+        T *= bt;
+        uint galive = P[i].pdf_bsdf > 0.0 ? 1u : 0u;
+        if (galive != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 10u), 0.95)) galive = 0u;
+        P[i].T = T;
+        P[i].alive = galive;
+        if (galive == 0u) inert_ray(i);
+        return;
     }
 
     float r1 = rnd(i, pass_, d1, 3u), r2 = rnd(i, pass_, d1, 4u);

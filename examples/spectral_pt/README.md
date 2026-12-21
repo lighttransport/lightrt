@@ -216,10 +216,18 @@ extension (`doc/spectral-mtl.md`, "Subsurface medium") fills its closed mesh
 with a scattering medium. The renderer follows light inside with a spectral
 random walk, the same code on CPU, CUDA and Vulkan:
 
-- the surface is a smooth dielectric of index `Ni`: Fresnel reflection, or
+- the surface is a dielectric of index `Ni`: Fresnel reflection, or
   refraction through a thin boundary layer (`sss_boundary_*`: an epidermis),
   which either transmits the light into the medium or scatters it back
-  diffusely;
+  diffusely. With `Pr` > 0 the outer reflection is a GGX microfacet lobe
+  (α = Pr², separable Smith G, Fresnel at the half vector). It is sampled from
+  the visible normals and gets next-event estimation with MIS. Refraction
+  stays smooth, and the reflect/refract choice still uses F at the shading
+  normal. A smooth reflection (Pr 0) cannot be light-sampled. A small torch
+  seen in the skin's sheen after a diffuse bounce was therefore found only by
+  chance: in the torch-lit head these caustic paths were the remaining
+  fireflies. The head scene uses Pr 0.55 (`--roughness`); with it, `--clamp`
+  changes no pixel;
 - inside, the walk takes one free flight per iteration. The distance is
   sampled from one of the four wavelengths' σt, chosen uniformly, and weighted
   by the balance heuristic over all four (spectral MIS); scattering is
@@ -250,7 +258,7 @@ reflectance set). The model gives:
 make skin && skin/fetch_head.sh
 python3 scripts/make_skin_scene.py --out build/skin   # [--backlit] [--melanin 0.05 ...]
 ./build/spectral_pt build/skin/skin.obj --w 1280 --h 960 --spp 512 --depth 4096 \
-    --backend vk --auto-exposure --clamp 0.25
+    --backend vk --auto-exposure
 ```
 
 The head is the "Infinite" 3D head scan by Lee Perry-Smith (CC BY 3.0, based
@@ -357,6 +365,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    (tolerance 1 %). The same sphere with `--flat` (no `vn`): 3.1 %.
    `run_checks.sh` requires the flat sphere to *fail*, which shows that the
    shading normals are actually used. Same results on CPU, CUDA and Vulkan.
+9. Rough skin reflection: `make_skin_scene.py --check-rough 0.55` writes the
+   slab as a purely absorbing medium (Ni 1.4, σs = 0, `Pr 0.55`), so only the
+   outer GGX reflection returns. `--check-sss` compares this with the lobe's
+   directional albedo at normal incidence, integrated in `main.c`. 0.67 % RMS
+   at 128 spp on CPU, CUDA and Vulkan (tolerance 1 %). At 1024 spp the result
+   is 0.33 %, the same floor as the smooth slab (0.31 %).
 
 ## Vulkan validation
 
