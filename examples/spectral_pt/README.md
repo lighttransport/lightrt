@@ -177,7 +177,7 @@ How the colour becomes spectra (details in `skin/skin_maps.c`):
   melanin 0.002-0.4 and blood 0.002-0.08 and picks the nearest match in log
   RGB. On this map the mean error is 0.057 in log RGB, about 6%.
 - **Medium:** one homogeneous dermis for the whole head. Its blood fraction is
-  the 10th percentile of the fitted values.
+  the 1st percentile of the fitted values (`--blood-pct`, default 1).
 - **Per-texel boundary layer:** the texel's melanin sets the epidermal
   transmittance, and its blood scales that transmittance by the change in the
   dermal reflectance, split over the two crossings. Both go into reflective
@@ -185,12 +185,21 @@ How the colour becomes spectra (details in `skin/skin_maps.c`):
   `map_sss_boundary_transmittance_spectral` and
   `map_sss_boundary_reflectance_spectral`, looked up by the face's `vt`.
 - **Exactness:** for a flat slab, under the closed form's own assumptions,
-  each texel reflects exactly its fitted albedo. On the head, light spreads
-  under the skin before it leaves. Thin dark details such as the brows and
-  stubble therefore come out much fainter than in the map; the lips, ears and
-  blotchy cheeks show clearly.
- - **Clipping:** blood below the medium's would need a transmittance above 1.
-   It is clipped at 1, which affects 2.6% of the texels.
+  each texel reflects exactly its fitted albedo.
+- **Fine detail:** light spreads under the skin before it leaves, about
+  1/σtr: 0.2–0.5 mm in blue and green, 2 mm in red. Light leaving under a dark
+  detail narrower than that (a brow, stubble) entered partly through the
+  bright skin around it, so splitting the attenuation evenly over the two
+  crossings makes such details too faint, mainly in red. `make_skin_scene.py`
+  therefore passes `--texel-mm` (the texel's size on the scaled scan, 1.55 mm
+  at 512²) to `skin_maps`, which solves bt·(K∗bt) = R per wavelength. Here R
+  is the attenuation wanted for the texel, and K mixes a delta (weight
+  `--kernel-local`, 0.5) with a Gaussian of width 1/σtr. Smooth regions keep
+  the even split, and fine detail gets more contrast. Check 11 calibrates and
+  tests this; `--no-detail` turns it off.
+- **Clipping:** blood below the medium's would need a transmittance above 1,
+  which is clipped at 1. With the medium at the 1st percentile this affects
+  0.3% of the texels; it was 2.6% at the 10th percentile.
 
 `skin_maps --inline` also prints the first texel's boundary spectra as inline
 `sss_boundary_transmittance_spectral` / `sss_boundary_reflectance_spectral`
@@ -236,8 +245,11 @@ random walk, the same code on CPU, CUDA and Vulkan:
   diffusely. With `Pr` > 0 the outer reflection is a GGX microfacet lobe
   (α = Pr², separable Smith G, Fresnel at the half vector). It is sampled from
   the visible normals and gets next-event estimation with MIS. Refraction
-  stays smooth, and the reflect/refract choice still uses F at the shading
-  normal. A smooth reflection (Pr 0) cannot be light-sampled. A small torch
+  stays smooth. The reflect/refract choice still uses F at the shading normal,
+  but the transmitted side is weighted by 1 − E(cos), where E is the lobe's
+  directional albedo. E is tabulated per material at load (32 cosines, the
+  mean of the sampler's weight over 128² strata), so reflection plus
+  transmission conserves energy (check 10). A smooth reflection (Pr 0) cannot be light-sampled. A small torch
   seen in the skin's sheen after a diffuse bounce was therefore found only by
   chance: in the torch-lit head these caustic paths were the remaining
   fireflies. The head scene uses Pr 0.55 (`--roughness`); with it, `--clamp`
@@ -385,6 +397,19 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
    directional albedo at normal incidence, integrated in `main.c`. 0.67 % RMS
    at 128 spp on CPU, CUDA and Vulkan (tolerance 1 %). At 1024 spp the result
    is 0.33 %, the same floor as the smooth slab (0.31 %).
+10. Rough furnace: `--check-furnace PR` writes a closed 2 cm cube of a lossless
+    medium (Ni 1.4) under a constant sky, which must return the sky
+    (`--check-sss` furnace mode, 1 %). The cube is rendered smooth and with
+    `Pr 0.55`, and the mean ratio of the two (printed by `--diff`) must be
+    within 5e-4 of 1. Without the 1 − E weighting the ratio was 0.99696; with
+    it, it is 1.00000 at Pr 0.55 and 0.9 on CPU, CUDA and Vulkan.
+11. Fine colour detail: `scripts/check_map_detail.py` maps 1- and 3-texel
+    dark stripes (1 mm texels) onto a flat skin slab. Red stripes must keep
+    the dark/bright ratio of two uniform maps within 6 %, and 3-texel
+    green/blue stripes within 3 %. A 1-texel green stripe is 6 % lighter from
+    bilinear filtering alone and is reported but not checked. With the
+    `--texel-mm` split, red is −0.3 % (1 texel) and −3.4 % (3 texels); with the
+    plain square-root split it is +5.2 % on 3-texel stripes and fails.
 
 ## Vulkan validation
 

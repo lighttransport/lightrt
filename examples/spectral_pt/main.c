@@ -371,14 +371,18 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
     f0 *= f0;
     double alpha = (double)m->rough * m->rough;
     if (alpha > 0.0) f0 = ggx_albedo_normal(alpha, m->eta);
-    int layer0 = 1, absorbing = 1;
+    int layer0 = 1, absorbing = 1, lossless = 1;
     for (int b = 0; b < SPT_NB; b++) {
         layer0 = layer0 && m->boundary_t.data[b] == 1.0f && m->boundary_r.data[b] == 0.0f;
         absorbing = absorbing && m->sigma_s.data[b] == 0.0f;
+        lossless = lossless && m->sigma_a.data[b] == 0.0f;
     }
+    /* furnace: nothing absorbs, the boundary layer is clear and the sky is
+     * the same in every direction, so every path returns the sky */
+    int furnace = lossless && layer0;
     absorbing = absorbing && layer0;
     int exact = !absorbing && layer0 && fabsf(m->eta - 1.0f) < 1e-6f && fabsf(m->g) < 1e-3f;
-    double tol = exact || absorbing ? 0.01 : 0.10;
+    double tol = exact || absorbing || furnace ? 0.01 : 0.10;
     double acc[NBANDS] = {0};
     size_t cnt = 0;
     for (int i = 0; i < w * h; i++) {
@@ -400,6 +404,8 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
             }
         } else if (absorbing)
             a = 0.0;
+        else if (furnace)
+            a = 1.0 - f0; /* f0 + a = 1 */
         else
             a = 0.5 * (m->kd.data[b] + m->kd.data[b + 1]);
         double ref = le * (f0 + a), got = acc[b] / (double)cnt / spp;
@@ -413,7 +419,8 @@ static int check_sss(const SptScene *s, const float *bands, const int32_t *pm, i
     }
     double rel = sqrt(num / (den > 0 ? den : 1));
     printf("check-sss (%s): %zu pixels, rel RMS %.4f, max rel %.4f (tolerance %.3f)\n",
-           exact       ? "exact, Chandrasekhar H"
+           furnace     ? "furnace, returns the sky"
+           : exact     ? "exact, Chandrasekhar H"
            : absorbing ? (alpha > 0.0 ? "exact, GGX reflection" : "exact, Fresnel F(0)")
                        : "skin closed form",
            cnt, rel, maxrel, tol);
@@ -434,8 +441,10 @@ static int diff_exr(const char *a, const char *b, double tol) {
     if (!ok) { fprintf(stderr, "diff: size mismatch\n"); return 2; }
     size_t n = (size_t)A.width * (size_t)A.height * (size_t)A.num_wavelengths;
     size_t npix = (size_t)A.width * (size_t)A.height, badpix = 0;
-    double se = 0.0, ref = 0.0;
+    double se = 0.0, ref = 0.0, sa = 0.0, sb = 0.0;
     for (size_t i = 0; i < n; i++) {
+        sa += A.stokes[0][i];
+        sb += B.stokes[0][i];
         double d = (double)A.stokes[0][i] - (double)B.stokes[0][i];
         se += d * d;
         ref += (double)A.stokes[0][i] * (double)A.stokes[0][i];
@@ -450,8 +459,9 @@ static int diff_exr(const char *a, const char *b, double tol) {
         if (pd > 1e-6 * (pr + 1e-12)) badpix++;
     }
     double rel = sqrt(se / (ref > 0 ? ref : 1));
-    printf("diff: rel RMSE %.3e, pixels differing (>1e-3 rel) %zu / %zu (%.3f%%)\n", rel,
-           badpix, npix, 100.0 * (double)badpix / (double)npix);
+    printf("diff: rel RMSE %.3e, pixels differing (>1e-3 rel) %zu / %zu (%.3f%%), "
+           "mean ratio %.5f\n", rel, badpix, npix, 100.0 * (double)badpix / (double)npix,
+           sb > 0.0 ? sa / sb : 0.0);
     exr_spectral_image_free(&A);
     exr_spectral_image_free(&B);
     return rel < tol ? 0 : 1;

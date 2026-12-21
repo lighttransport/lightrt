@@ -23,6 +23,9 @@ Scenes:
   --check-map-const  one slab whose UVs span a constant 8x8 boundary map,
             against the same slab with the colour's boundary layer inline;
             images must match (filtering across texel edges keeps a constant)
+  --check-furnace PR  a 2 cm cube of a non-absorbing medium (Ni 1.4, Pr = PR)
+            under a constant sky: a closed lossless object returns the sky
+            exactly (spectral_pt --check-sss)
   --check-rough PR  the slab of a purely absorbing medium (Ni 1.4) whose outer
             reflection has GGX roughness Pr = PR: returns the GGX directional
             albedo at normal incidence (spectral_pt --check-sss)
@@ -101,6 +104,25 @@ def read_glb(path):
     uv = acc(p["attributes"]["TEXCOORD_0"]) if "TEXCOORD_0" in p["attributes"] else None
     idx = acc(p["indices"])
     return pos, uv, idx
+
+
+def texel_mm(head, head_height, size):
+    """Mean edge of one texel of a size x size map on the scaled scan, in mm:
+    sqrt(surface area / (UV area * size^2))."""
+    pos, uv, idx = read_glb(head)
+    h = max(p[1] for p in pos) - min(p[1] for p in pos)
+    s = head_height / h
+    area = uv_area = 0.0
+    for q in range(0, len(idx), 3):
+        a, b, c = (pos[i] for i in idx[q:q + 3])
+        e1 = [b[k] - a[k] for k in range(3)]
+        e2 = [c[k] - a[k] for k in range(3)]
+        cr = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+              e1[0] * e2[1] - e1[1] * e2[0])
+        area += 0.5 * math.sqrt(sum(x * x for x in cr)) * s * s
+        ua, ub, uc = (uv[i] for i in idx[q:q + 3])
+        uv_area += 0.5 * abs((ub[0] - ua[0]) * (uc[1] - ua[1]) - (uc[0] - ua[0]) * (ub[1] - ua[1]))
+    return 1000.0 * math.sqrt(area / (uv_area * size * size))
 
 
 def weld(verts, tris):
@@ -304,6 +326,9 @@ def main():
     ap.add_argument("--check-rough", type=float, default=None, metavar="PR",
                     help="slab of a purely absorbing medium (Ni 1.4) with skin roughness "
                          "Pr = PR under a constant sky: returns the GGX albedo")
+    ap.add_argument("--check-furnace", type=float, default=None, metavar="PR",
+                    help="a 2 cm cube of a non-absorbing medium (Ni 1.4, Pr = PR) "
+                         "under a constant sky: must return the sky exactly")
     ap.add_argument("--roughness", type=float, default=0.55,
                     help="head scene: Pr of the skin's outer reflection, GGX alpha = Pr^2 "
                          "(default 0.55; 0 = smooth)")
@@ -324,6 +349,12 @@ def main():
     ap.add_argument("--skin-maps", type=pathlib.Path, default=HERE / "build/skin_maps")
     ap.add_argument("--map-size", type=int, default=512,
                     help="resample the colour map to this square size (0: keep)")
+    ap.add_argument("--blood-pct", type=float, default=1.0,
+                    help="colour map: the medium's blood is this percentile of the "
+                         "texels' fitted blood (skin_maps --blood-pct)")
+    ap.add_argument("--no-detail", action="store_true",
+                    help="colour map: the square-root split at every texel, without "
+                         "skin_maps --texel-mm (fine detail then loses contrast)")
     ap.add_argument("--map-scale", type=float, default=1.0,
                     help="multiply the map's linear colour (a photo's exposure)")
     ap.add_argument("--flat", action="store_true",
@@ -480,12 +511,24 @@ def main():
             [str(args.skin_maps), str(out / "skin_albedo.ppm"), str(out)] +
             [a for k in ("eumelanin", "epidermis", "oxygen")
              for a in (f"--{k}", str(getattr(args, k)))] +
-            ["--scale", str(args.map_scale)],
+            ["--scale", str(args.map_scale), "--blood-pct", str(args.blood_pct)] +
+            ([] if args.no_detail else
+             ["--texel-mm", str(texel_mm(args.head, args.head_height, im.size[0]))]),
             check=True, capture_output=True, text=True).stdout
         (out / "skin_albedo.ppm").unlink()
         lines = maps.strip().splitlines()
         print("\n".join(l[2:] for l in lines if l.startswith("# ")))
         mtl = (["newmtl skin", f"Kd {fmt(r)} {fmt(g)} {fmt(b)}"] + lines + [""])
+    if args.check_furnace is not None:
+        mtl = ["newmtl skin", "Kd_spectral 380 400 1 1", "Ni 1.4",
+               f"Pr {fmt(args.check_furnace)}",
+               "sss_sigma_a_spectral 380 400 0 0",
+               "sss_sigma_s_spectral 380 400 500 500", ""]
+        obj = Obj()
+        obj.box("skin", (-0.01, -0.02, -0.01), (0.01, 0.0, 0.01))
+        write_scene(out, obj, mtl, "eye 0 0.5 0\ntarget 0 0 0\nup 0 0 -1\nfov 1.6\n",
+                    "env_constant 380 400 1 1\n", header, " (furnace)")
+        return
     if args.check_rough is not None:
         mtl = ["newmtl skin", "Kd_spectral 380 400 0 0", "Ni 1.4",
                f"Pr {fmt(args.check_rough)}",

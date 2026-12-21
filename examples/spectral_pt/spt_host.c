@@ -20,9 +20,11 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         const SptMaterial *m = &s->mats[i];
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
-        if (m->sss)
+        if (m->sss) {
+            if (m->rough > 0.0f) ntex += SPT_GGX_NE;
             ntex += (2 + (size_t)m->boundary_t.w * (size_t)m->boundary_t.h +
                      (size_t)m->boundary_r.w * (size_t)m->boundary_r.h) * SPT_NB;
+        }
     }
     if (s->env.data) ntex += (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
     if (s->sun.data) ntex += SPT_NB;
@@ -63,6 +65,23 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             d->eta = m->eta;
             d->g = m->g;
             d->alpha = m->rough * m->rough;
+            if (d->alpha > 0.0f) { /* E(cos): the mean VNDF weight, 128^2 strata */
+                d->e_off = (uint32_t)off;
+                for (int k = 0; k < SPT_GGX_NE; k++) {
+                    float c = fmaxf((float)k / (float)(SPT_GGX_NE - 1), 1e-3f);
+                    float ns[3] = {0.0f, 0.0f, 1.0f}, wv[3] = {sqrtf(1.0f - c * c), 0.0f, c};
+                    double acc = 0.0;
+                    for (int a = 0; a < 128; a++)
+                        for (int b = 0; b < 128; b++) {
+                            float wl[3];
+                            float gw = spt_ggx_sample(d->alpha, d->eta, ns, wv, (a + 0.5f) / 128.0f,
+                                                      (b + 0.5f) / 128.0f, wl);
+                            if (gw > 0.0f) acc += gw;
+                        }
+                    o->tex[off + k] = (float)(acc / (128.0 * 128.0));
+                }
+                off += SPT_GGX_NE;
+            }
         }
     }
     SptKScene *k = &o->k;

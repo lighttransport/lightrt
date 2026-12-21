@@ -186,4 +186,39 @@ if [ -x "$SKIN_MTL" ]; then
 else
     echo "skip: rough reflection check (make skin)"
 fi
+# 10. rough furnace: a closed cube of a lossless medium (Ni 1.4) under a
+#    constant sky returns the sky. Rough (Pr 0.55) and smooth must agree on
+#    the mean to 5e-4: the rough lobe's reflection plus the transmission it
+#    leaves (1 - its albedo table) conserves energy
+python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/furnace_smooth" --check-furnace 0
+python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/furnace_rough" --check-furnace 0.55
+for be in cpu cuda vk; do
+    if "$BIN" "$OUT/furnace_smooth/skin.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        for r in smooth rough; do
+            "$BIN" "$OUT/furnace_$r/skin.obj" --w 64 --h 64 --spp 256 --depth 4096 \
+                --backend "$be" --out "$OUT/furnace_${r}_$be" --check-sss
+        done
+        ratio=$("$BIN" --diff "$OUT/furnace_rough_$be.exr" "$OUT/furnace_smooth_$be.exr" 1 |
+            sed -n 's/.*mean ratio \([0-9.]*\).*/\1/p')
+        if ! awk -v r="$ratio" 'BEGIN { exit !(r > 0.9995 && r < 1.0005) }'; then
+            echo "FAIL: rough furnace ($be): mean ratio rough/smooth $ratio"
+            exit 1
+        fi
+        echo "rough furnace ($be): mean ratio rough/smooth $ratio"
+    else
+        echo "skip: backend $be"
+    fi
+done
+# 11. fine colour detail: 1- and 3-texel dark stripes in a skin_maps
+#    --texel-mm map keep the contrast of uniform maps (scripts/check_map_detail.py)
+if [ -x "$SKIN_MAPS" ]; then
+    be=cpu
+    "$BIN" "$OUT/furnace_smooth/skin.obj" --spp 1 --w 8 --h 8 --backend cuda \
+        --out "$OUT/probe_cuda" >/dev/null 2>&1 && be=cuda
+    python3 "$HERE/scripts/check_map_detail.py" --bin "$BIN" --skin-maps "$SKIN_MAPS" \
+        --out "$OUT/map_detail" --backend "$be"
+else
+    echo "skip: map detail check (make skin)"
+fi
 echo "all checks passed"

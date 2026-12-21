@@ -18,11 +18,28 @@
  *     For a flat semi-infinite slab under the closed form's assumptions, the
  *     texel then reflects Te^2 Rd(v_b) + br, the closed-form albedo of (m, b).
  *     Light still spreads by the medium's dermis, not the texel's.
+ *  3. --texel-mm X (the texel's size on the mesh): step 2 assumes that light
+ *     leaves at the texel where it entered. In the dermis it spreads about
+ *     1/sigma_tr(lambda) first (0.2-0.5 mm in blue/green, 2 mm in red), so
+ *     light that leaves under a detail smaller than that (a brow, stubble)
+ *     entered partly through the skin around it. With R = (Te g)^2 the
+ *     attenuation wanted at each texel, the map solves
+ *       bt(x) (K * bt)(x) = R(x),  K = f delta + (1 - f) Gaussian(1/sigma_tr)
+ *     by a damped fixed point from sqrt(R): sqrt(R) wherever R is smooth over
+ *     the width, more contrast across finer detail. The exit profile is a
+ *     sharp local peak plus a wide tail; f (--kernel-local, default 0.5) is
+ *     calibrated so that 1- and 3-texel stripes keep the contrast of the
+ *     uniform maps (scripts/check_map_detail.py). Without --texel-mm, every
+ *     texel gets sqrt(R).
  *
  * Writes <out>/skin_bt.exr, <out>/skin_br.exr (reflective spectral EXRs,
  * 81 bands 380..780 nm) and the .mtl lines on stdout. --blood-ref 0 (the
- * default) takes the 10th percentile of the fitted blood, so that the
- * attenuation stays at most 1 for 90 % of the texels.
+ * default) takes the --blood-pct percentile (default 1) of the fitted blood
+ * for the medium: a texel with less blood than the medium needs an
+ * attenuation above 1, which is clipped, so a low percentile clips few
+ * texels (0.1 % on the head scan; 2.6 % at the 10th percentile). The texels'
+ * extra blood then lives in the boundary layer, which matches the closed
+ * form for a flat slab either way.
  *
  * --inline also prints the first texel's spectra as inline
  * sss_boundary_transmittance_spectral and sss_boundary_reflectance_spectral
@@ -94,6 +111,34 @@ static int save(const char *path, int w, int h, const float *planes) {
     return ok;
 }
 
+/* separable Gaussian of sigma s texels in place, radius ceil(3 s), edges clamped */
+static void blur_plane(float *a, int w, int h, double sigma, float *tmp) {
+    int r = (int)ceil(3.0 * sigma);
+    if (r < 1) r = 1;
+    if (r > 64) r = 64;
+    double k[129], ks = 0.0;
+    for (int j = -r; j <= r; j++) ks += k[j + r] = exp(-0.5 * j * j / (sigma * sigma));
+    for (int j = 0; j <= 2 * r; j++) k[j] /= ks;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double acc = 0.0;
+            for (int j = -r; j <= r; j++) {
+                int xx = x + j < 0 ? 0 : x + j >= w ? w - 1 : x + j;
+                acc += k[j + r] * a[(size_t)y * w + xx];
+            }
+            tmp[(size_t)y * w + x] = (float)acc;
+        }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double acc = 0.0;
+            for (int j = -r; j <= r; j++) {
+                int yy = y + j < 0 ? 0 : y + j >= h ? h - 1 : y + j;
+                acc += k[j + r] * tmp[(size_t)yy * w + x];
+            }
+            a[(size_t)y * w + x] = (float)acc;
+        }
+}
+
 static int cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;
     return (x > y) - (x < y);
@@ -102,10 +147,11 @@ static int cmp_float(const void *a, const void *b) {
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: skin_maps in.ppm out_dir [--scale s] [--blood-ref b] "
-                        "[--oxygen o] [--eumelanin e] [--epidermis um] [--inline]\n");
+                        "[--oxygen o] [--eumelanin e] [--epidermis um] [--texel-mm x] [--kernel-local f] [--blood-pct p] "
+                        "[--inline]\n");
         return 2;
     }
-    double scale = 1.0, blood_ref = 0.0;
+    double scale = 1.0, blood_ref = 0.0, texel_mm = 0.0, klocal = 0.5, blood_pct = 1.0;
     int inl = 0;
     LbsSkin base;
     lbs_skin_defaults(&base);
@@ -114,7 +160,8 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (!strcmp(a, "--inline")) { inl = 1; continue; }
         if (strcmp(a, "--scale") && strcmp(a, "--blood-ref") && strcmp(a, "--oxygen") &&
-            strcmp(a, "--eumelanin") && strcmp(a, "--epidermis")) {
+            strcmp(a, "--eumelanin") && strcmp(a, "--epidermis") && strcmp(a, "--texel-mm") && strcmp(a, "--kernel-local") &&
+            strcmp(a, "--blood-pct")) {
             fprintf(stderr, "skin_maps: unknown option %s\n", a);
             return 2;
         }
@@ -128,6 +175,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--oxygen")) base.oxygen = (float)v;
         else if (!strcmp(a, "--eumelanin")) base.eumelanin = (float)v;
         else if (!strcmp(a, "--epidermis")) base.epidermis = (float)v;
+        else if (!strcmp(a, "--texel-mm")) texel_mm = v;
+        else if (!strcmp(a, "--kernel-local")) klocal = v;
+        else if (!strcmp(a, "--blood-pct")) blood_pct = v;
     }
     int w, h;
     float *img = read_ppm(argv[1], &w, &h);
@@ -181,7 +231,8 @@ int main(int argc, char **argv) {
         float *sorted = (float *)malloc(n * sizeof(float));
         memcpy(sorted, fbl, n * sizeof(float));
         qsort(sorted, n, sizeof(float), cmp_float);
-        blood_ref = sorted[n / 10];
+        size_t q = (size_t)(blood_pct / 100.0 * (double)n);
+        blood_ref = sorted[q < n ? q : n - 1];
         free(sorted);
     }
     LbsSkin ref = base;
@@ -197,22 +248,60 @@ int main(int argc, char **argv) {
     float *pt = (float *)malloc(n * NB * sizeof(float)), *pr = (float *)malloc(n * NB * sizeof(float));
     size_t clipped = 0;
     double mel_sum = 0.0, bl_sum = 0.0;
+    /* pass 1: log of the two-crossing attenuation R = (Te g)^2 in pt */
     for (size_t i = 0; i < n; i++) {
-        int a = fa[i], b = fb[i], clip = 0;
+        int a = fa[i], b = fb[i];
         mel_sum += mel[a];
         bl_sum += bl[b];
         for (int k = 0; k < NB; k++) {
-            double te = te_m[a][k], v = v_b[b][k];
-            double g = sqrt(rd_v(v) / rd_v(vref[k]));
-            double t = te * g;
-            if (t > 1.0) { t = 1.0; clip = 1; }
+            double g = sqrt(rd_v(v_b[b][k]) / rd_v(vref[k]));
+            pt[(size_t)k * n + i] = (float)(2.0 * log(te_m[a][k] * g));
+        }
+    }
+    /* pass 2: bt, from sqrt(R) or (--texel-mm) the fixed point of bt (K*bt) = R */
+    float *cur = NULL, *kt = NULL, *tmp = NULL;
+    if (texel_mm > 0.0) {
+        cur = (float *)malloc(n * sizeof(float));
+        kt = (float *)malloc(n * sizeof(float));
+        tmp = (float *)malloc(n * sizeof(float));
+    }
+    unsigned char *clip = (unsigned char *)calloc(n, 1);
+    double sig_lo = 1e30, sig_hi = 0.0;
+    for (int k = 0; k < NB; k++) {
+        float *lr = pt + (size_t)k * n;
+        double sig = 0.0; /* kernel width in texels */
+        if (texel_mm > 0.0) {
+            float tau, v, ext;
+            lbs_skin_tve(&ref, 380.0f + 5.0f * k, &tau, &v, &ext);
+            double sa = 100.0 * ext * v * v, ss = 100.0 * ext * (1.0 - (double)v * v);
+            sig = 1000.0 / sqrt(3.0 * sa * (sa + ss)) / texel_mm;
+            sig_lo = fmin(sig_lo, sig);
+            sig_hi = fmax(sig_hi, sig);
+        }
+        if (sig > 0.05) {
+            for (size_t i = 0; i < n; i++) cur[i] = expf(0.5f * lr[i]);
+            for (int it = 0; it < 12; it++) {
+                memcpy(kt, cur, n * sizeof(float));
+                blur_plane(kt, w, h, sig, tmp);
+                for (size_t i = 0; i < n; i++) /* K = f delta + (1 - f) G */
+                    kt[i] = (float)(klocal * cur[i] + (1.0 - klocal) * kt[i]);
+                for (size_t i = 0; i < n; i++)
+                    cur[i] = sqrtf(cur[i] * expf(lr[i]) / fmaxf(kt[i], 1e-12f));
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            double t = sig > 0.05 ? cur[i] : exp(0.5 * lr[i]);
+            if (t > 1.0) { t = 1.0; clip[i] = 1; }
+            double te = te_m[fa[i]][k], v = v_b[fb[i]][k];
             double r = LBS_SKIN_COEF[4] * (1.0 - te * te) * (1.0 - v) * (1.0 - v);
             if (r > 1.0 - t) r = 1.0 - t;
-            pt[(size_t)k * n + i] = (float)t;
+            lr[i] = (float)t;
             pr[(size_t)k * n + i] = (float)r;
         }
-        clipped += clip;
     }
+    free(cur); free(kt); free(tmp);
+    for (size_t i = 0; i < n; i++) clipped += clip[i];
+    free(clip);
     char path[4096];
     snprintf(path, sizeof path, "%s/skin_bt.exr", argv[2]);
     int ok = save(path, w, h, pt);
@@ -223,9 +312,9 @@ int main(int argc, char **argv) {
     /* the medium: the dermis at blood_ref */
     printf("# skin maps from %s (%dx%d): mean melanin %.4f, mean blood %.4f, medium blood %.4f,\n"
            "# mean log-RGB fit error %.3f, %zu texels (%.1f %%) with the blood attenuation "
-           "clipped at 1\n",
+           "clipped at 1\n# detail kernel %.2f..%.2f texels (texel %.3f mm)\n",
            strrchr(argv[1], '/') ? strrchr(argv[1], '/') + 1 : argv[1], w, h, mel_sum / n, bl_sum / n, blood_ref, err_sum / n, clipped,
-           100.0 * clipped / n);
+           100.0 * clipped / n, texel_mm > 0.0 ? sig_lo : 0.0, sig_hi, texel_mm);
     printf("sss_sigma_a_spectral 380 5");
     for (int k = 0; k < NB; k++) {
         float tau, v, ext;

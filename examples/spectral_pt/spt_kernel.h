@@ -87,7 +87,8 @@ typedef struct SptMatK {
     uint32_t br_off;
     uint32_t bt_wh, br_wh;
     float alpha;     /* GGX roughness of the medium's outer reflection (Pr^2); 0 = smooth */
-    uint32_t pad[3];
+    uint32_t e_off;  /* alpha > 0: SPT_GGX_NE floats at tex[e_off], spt_ggx_albedo */
+    uint32_t pad[2];
 } SptMatK; /* 20 words */
 
 typedef struct SptCamK {
@@ -322,6 +323,19 @@ SPT_FN float spt_fresnel(float ci, float ni, float nt) {
 /* GGX (Trowbridge-Reitz) microfacet reflection with the separable Smith
  * shadowing G = G1(wv) G1(wl), in the frame of the shading normal (z = cos).
  * Lambda of a direction with cosine c to the normal. */
+/* The rough lobe's directional albedo E(cos) = E[spt_ggx_sample's weight],
+ * tabulated at cos = k / (SPT_GGX_NE - 1) by spt_khost_build. The light it
+ * does not reflect is transmitted, so the entering side is weighted by 1 - E
+ * and a lossless medium returns everything (the furnace check). */
+#define SPT_GGX_NE 32
+SPT_FN float spt_ggx_albedo(const float *tex, uint32_t off, float c) {
+    float f = fminf(fmaxf(c, 0.0f), 1.0f) * (float)(SPT_GGX_NE - 1);
+    int k = (int)f;
+    if (k >= SPT_GGX_NE - 1) return tex[off + SPT_GGX_NE - 1];
+    float t = f - (float)k;
+    return (1.0f - t) * tex[off + k] + t * tex[off + k + 1];
+}
+
 SPT_FN float spt_ggx_lambda(float a, float c) {
     float c2 = c * c, t2 = fmaxf(0.0f, 1.0f - c2) / fmaxf(c2, 1e-12f);
     return 0.5f * (-1.0f + sqrtf(1.0f + a * a * t2));
@@ -633,7 +647,8 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
                 spt_set_ray(r, o, w2, 1e30f);
                 p->pdf_bsdf = 0.0f; /* specular: emission is taken without MIS */
             } else {
-                float w = q < 1.0f ? (1.0f - F) / (1.0f - q) : 0.0f;
+                float fr = m->alpha > 0.0f ? spt_ggx_albedo(s->tex, m->e_off, ci) : F;
+                float w = q < 1.0f ? (1.0f - fr) / (1.0f - q) : 0.0f;
                 for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= w;
                 if (pr > 0.0f && spt_rnd(i, pass, d1, 8u, s->seed) < pr) {
                     /* scattered back by the boundary layer: a Lambertian of br / pr */
