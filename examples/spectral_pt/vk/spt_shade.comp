@@ -433,7 +433,19 @@ void shade(uint i) {
         vec3 ns = shading_normal(prim, hu, hv, no);
         float ci = dot(ns, rdir);
         if (!(ci > 0.0)) { ns = no; ci = dot(no, rdir); }
-        if (rnd(i, pass_, d1, 9u) < fresnel(ci, matf(mm + 11u), 1.0)) {
+        float u9 = rnd(i, pass_, d1, 9u);
+        float alpha_m = matf(mm + 16u);
+        if (alpha_m > 0.0) {
+            // rough internal reflection with probability F G1, as spt_kernel.h
+            vec3 wl;
+            float gw = ggx_sample(alpha_m, 1.0 / matf(mm + 11u), -ns, -rdir,
+                                  rnd(i, pass_, d1, 3u), rnd(i, pass_, d1, 4u), wl);
+            if (u9 < gw && dot(wl, no) < 0.0) {
+                set_ray(nr, sb.p - no * medium_eps(mm, lam), wl, 0.0, flight(mm, lam, u0, u7));
+                store_ray(i, nr);
+                return;
+            }
+        } else if (u9 < fresnel(ci, matf(mm + 11u), 1.0)) {
             vec3 wr = rdir - 2.0 * ci * ns;
             if (dot(wr, no) >= 0.0) wr = rdir - 2.0 * dot(no, rdir) * no;
             set_ray(nr, sb.p - no * medium_eps(mm, lam), wr, 0.0, flight(mm, lam, u0, u7));

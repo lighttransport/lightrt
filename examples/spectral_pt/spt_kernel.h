@@ -567,7 +567,26 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
         spt_shading_normal(s, h->prim_id, h->u, h->v, no, ns);
         float ci = spt_dot(ns, r->dir);
         if (!(ci > 0.0f)) { for (int c = 0; c < 3; c++) ns[c] = no[c]; ci = spt_dot(no, r->dir); }
-        if (spt_rnd(i, pass, d1, 9u, s->seed) < spt_fresnel(ci, mm->eta, 1.0f)) {
+        float u9 = spt_rnd(i, pass, d1, 9u, s->seed);
+        if (mm->alpha > 0.0f) {
+            /* rough: sample a visible microfacet and reflect back in with
+             * probability F(vh) G1(wl), spt_ggx_sample's weight at relative
+             * index 1 / eta (total internal reflection included); otherwise
+             * leave. Every weight is 1, so the walk's many boundary hits add
+             * no variance, and reflection plus exit conserve energy exactly.
+             * A reflection the geometric normal would send out leaves */
+            float nsi[3], wvi[3], wl[3];
+            for (int c = 0; c < 3; c++) { nsi[c] = -ns[c]; wvi[c] = -r->dir[c]; }
+            float gw = spt_ggx_sample(mm->alpha, 1.0f / mm->eta, nsi, wvi,
+                                      spt_rnd(i, pass, d1, 3u, s->seed),
+                                      spt_rnd(i, pass, d1, 4u, s->seed), wl);
+            if (u9 < gw && spt_dot(wl, no) < 0.0f) {
+                float o[3], em = spt_medium_eps(s, mm, p->lam);
+                for (int c = 0; c < 3; c++) o[c] = sb.p[c] - no[c] * em;
+                spt_set_ray(r, o, wl, spt_flight(s, mm, p->lam, u0, u7));
+                return;
+            }
+        } else if (u9 < spt_fresnel(ci, mm->eta, 1.0f)) {
             /* internal reflection (about the geometric normal if the shading
              * normal would send it out) */
             float o[3], wr[3], em = spt_medium_eps(s, mm, p->lam);

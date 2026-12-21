@@ -462,11 +462,40 @@ static double btdf_ref(double a, double eta, double cv, double th, double ph) {
     return vh * -tht / cv * eta * eta * (1.0 - f) * d / ((1.0 + lv) * (1.0 + lt)) / (den * den);
 }
 
+/* Walter et al. 2007 reflection, f cos_l, with Fresnel at relative index eta
+ * (eta < 1 is the inside of a medium: total internal reflection) */
+static double brdf_ref(double a, double eta, double cv, double th, double ph) {
+    double sv = sqrt(fmax(0.0, 1.0 - cv * cv)), st = sin(th), cl = cos(th);
+    double wv[3] = {sv, 0.0, cv}, wl[3] = {st * cos(ph), st * sin(ph), cl};
+    double h[3] = {wv[0] + wl[0], wv[1] + wl[1], wv[2] + wl[2]};
+    double hl = sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    if (!(hl > 0.0) || !(cl > 0.0)) return 0.0;
+    for (int c = 0; c < 3; c++) h[c] /= hl;
+    double vh = wv[0] * h[0] + wv[1] * h[1] + wv[2] * h[2];
+    if (!(vh > 0.0)) return 0.0;
+    double a2 = a * a, k = h[2] * h[2] * (a2 - 1.0) + 1.0, d = a2 / (SPT_PI * k * k);
+    double lv = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - cv * cv) / (cv * cv)));
+    double ll = 0.5 * (-1.0 + sqrt(1.0 + a2 * (1.0 - cl * cl) / (cl * cl)));
+    double e = 1.0 / eta, s2 = e * e * (1.0 - vh * vh), f = 1.0;
+    if (s2 < 1.0) {
+        double c2 = sqrt(1.0 - s2);
+        double rs = (vh - eta * c2) / (vh + eta * c2), rp = (eta * vh - c2) / (eta * vh + c2);
+        f = 0.5 * (rs * rs + rp * rp);
+    }
+    return f * d / ((1.0 + lv) * (1.0 + ll)) / (4.0 * cv);
+}
+
 static int check_btdf(void) {
     enum { NT = 18, NP = 16, NS = 1024, NQ = 32 };
-    const double alphas[3] = {0.1, 0.3, 0.6}, cvs[3] = {1.0, 0.7, 0.3}, eta = 1.4;
+    const double alphas[3] = {0.1, 0.3, 0.6}, cvs[3] = {1.0, 0.7, 0.3};
     int ok = 1;
     static double mc[NT * NP], mo[NT * NP], ref[NT * NP];
+    /* mode 0: transmission entering eta 1.4; mode 1: reflection from inside
+     * it (relative index 1 / 1.4); the direction-only column is meaningful
+     * for mode 0 only */
+    for (int mode = 0; mode < 2; mode++) {
+    const double eta = mode ? 1.0 / 1.4 : 1.4;
+    printf("  %s:\n", mode ? "reflection from inside (eta 1/1.4)" : "transmission (eta 1.4)");
     for (int ia = 0; ia < 3; ia++)
         for (int ic = 0; ic < 3; ic++) {
             double a = alphas[ia], cv = cvs[ic];
@@ -479,10 +508,11 @@ static int check_btdf(void) {
             for (int x = 0; x < NS; x++)
                 for (int y = 0; y < NS; y++) {
                     float wt[3];
-                    float g = spt_ggx_refract((float)a, (float)eta, ns, wv, (x + 0.5f) / NS,
-                                              (y + 0.5f) / NS, wt);
+                    float u1 = (x + 0.5f) / NS, u2 = (y + 0.5f) / NS;
+                    float g = mode ? spt_ggx_sample((float)a, (float)eta, ns, wv, u1, u2, wt)
+                                   : spt_ggx_refract((float)a, (float)eta, ns, wv, u1, u2, wt);
                     if (!(g > 0.0f)) continue;
-                    double th = acos(fmin(1.0, fmax(-1.0, -(double)wt[2])));
+                    double th = acos(fmin(1.0, fmax(-1.0, (mode ? 1.0 : -1.0) * (double)wt[2])));
                     double ph = atan2((double)wt[1], (double)wt[0]);
                     if (ph < 0.0) ph += 2.0 * SPT_PI;
                     int bt = (int)(th / (0.5 * SPT_PI) * NT), bp = (int)(ph / (2.0 * SPT_PI) * NP);
@@ -505,7 +535,8 @@ static int check_btdf(void) {
                     for (int qt = 0; qt < NQ; qt++)
                         for (int qp = 0; qp < NQ; qp++) {
                             double th = (bt * NQ + qt + 0.5) * dt, ph = (bp * NQ + qp + 0.5) * dp;
-                            acc += btdf_ref(a, eta, cv, th, ph) * sin(th) * dt * dp;
+                            acc += (mode ? brdf_ref(a, eta, cv, th, ph)
+                                         : btdf_ref(a, eta, cv, th, ph)) * sin(th) * dt * dp;
                         }
                     ref[bt * NP + bp] = acc;
                     tot_ref += acc;
@@ -520,11 +551,13 @@ static int check_btdf(void) {
             double dtot = tot_mc / tot_ref - 1.0;
             int pass = l1 < 0.02 && fabs(dtot) < 0.005;
             ok = ok && pass;
-            printf("  alpha %.1f cos_v %.1f: T %.4f (formula %.4f, %+.2f %%), L1 %.4f "
-                   "(direction-only sampler %.4f)%s\n",
-                   a, cv, tot_mc, tot_ref, 100.0 * dtot, l1, l1o, pass ? "" : "  FAIL");
+            printf("    alpha %.1f cos_v %.1f: %s %.4f (formula %.4f, %+.2f %%), L1 %.4f",
+                   a, cv, mode ? "E_in" : "T", tot_mc, tot_ref, 100.0 * dtot, l1);
+            if (!mode) printf(" (direction-only sampler %.4f)", l1o);
+            printf("%s\n", pass ? "" : "  FAIL");
         }
-    printf("check-btdf (eta %.1f): %s\n", eta, ok ? "passed" : "FAILED");
+    }
+    printf("check-btdf: %s\n", ok ? "passed" : "FAILED");
     return ok ? 0 : 1;
 }
 

@@ -188,8 +188,11 @@ else
 fi
 # 10. rough furnace: a closed cube of a lossless medium (Ni 1.4) under a
 #    constant sky returns the sky. Rough (Pr 0.55) and smooth must agree on
-#    the mean to 5e-4: the rough lobe's reflection plus the transmission it
-#    leaves (1 - its albedo table) conserves energy
+#    the mean to 1.5e-3: the rough lobe's reflection plus the transmission it
+#    leaves (1 - its albedo table) conserves energy. The smooth render is
+#    exact; the rough one has a seed-to-seed spread of about 4e-4 at 256 spp
+#    (mean 1.0002 over seeds), so the limit is about 3 sigma; it catches the
+#    0.3 % loss of an unbalanced lobe
 python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/furnace_smooth" --check-furnace 0
 python3 "$HERE/scripts/make_skin_scene.py" --out "$OUT/furnace_rough" --check-furnace 0.55
 for be in cpu cuda vk; do
@@ -201,7 +204,7 @@ for be in cpu cuda vk; do
         done
         ratio=$("$BIN" --diff "$OUT/furnace_rough_$be.exr" "$OUT/furnace_smooth_$be.exr" 1 |
             sed -n 's/.*mean ratio \([0-9.]*\).*/\1/p')
-        if ! awk -v r="$ratio" 'BEGIN { exit !(r > 0.9995 && r < 1.0005) }'; then
+        if ! awk -v r="$ratio" 'BEGIN { exit !(r > 0.9985 && r < 1.0015) }'; then
             echo "FAIL: rough furnace ($be): mean ratio rough/smooth $ratio"
             exit 1
         fi

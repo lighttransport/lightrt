@@ -251,11 +251,17 @@ random walk, the same code on CPU, CUDA and Vulkan:
   normal. To conserve energy, the transmitted side carries 1 − E(cos) in all,
   where E is the reflection lobe's directional albedo: the weight is
   (1 − E)/T times the lobe's own, with T the transmission lobe's albedo.
-  Light leaving the medium already leaves as a Lambertian, and internal
-  reflection stays smooth. E and T are tabulated per material at load (32
-  cosines each, the mean of each sampler's weight over 128² strata), so
-  reflection plus transmission conserves energy (check 10). The transmission
-  lobe itself is checked against the analytic BTDF (check 13). A smooth
+  Inside the medium the boundary reflects back with the same lobe at
+  relative index 1/Ni, total internal reflection included: a visible
+  microfacet is sampled and the light reflects back in with probability
+  F(vh)·G1(wl), the sampler's own weight, or else leaves as a Lambertian, as
+  in the smooth case. All weights are 1, so a long walk's many boundary hits
+  add no variance. Light that single-scatter GGX loses (a few % at α 0.3)
+  leaves rather than reflecting back in. E and T are tabulated per material
+  at load (32 cosines each, the mean of each sampler's weight over 128²
+  strata), so the boundary conserves energy on both sides (check 10). Both lobes are checked against Walter's analytic formulas (check 13).
+  On the torch-lit head (Pr 0.55) rough internal reflection lets about 10 %
+  more light out than smooth total internal reflection did. A smooth
   reflection (Pr 0) cannot be light-sampled. A small torch
   seen in the skin's sheen after a diffuse bounce was therefore found only by
   chance: in the torch-lit head these caustic paths were the remaining
@@ -408,8 +414,10 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     medium (Ni 1.4) under a constant sky, which must return the sky
     (`--check-sss` furnace mode, 1 %). The cube is rendered smooth and with
     `Pr 0.55`, and the mean ratio of the two (printed by `--diff`) must be
-    within 5e-4 of 1. Without the 1 − E weighting the ratio was 0.99696; with
-    it, it is 1.00000 at Pr 0.55 and 0.9 on CPU, CUDA and Vulkan.
+    within 1.5e-3 of 1. Without the 1 − E weighting the ratio was 0.99696.
+    The smooth render is exact; the rough one spreads about 4e-4 between
+    seeds at 256 spp (2.5e-4 at 1024 spp, mean 1.0002 over six seeds), so
+    the limit is about 3σ.
 11. Fine colour detail: `scripts/check_map_detail.py` maps 1- and 3-texel
     dark stripes (1 mm texels) onto a flat skin slab. Red stripes must keep
     the dark/bright ratio of two uniform maps within 6 %, and 3-texel
@@ -431,7 +439,10 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     covers α 0.1, 0.3 and 0.6 and cos θv 1, 0.7 and 0.3, at η 1.4. The L1
     distance must stay under 2 % and the totals within 0.5 %; the results are
     ≤ 0.34 % and ≤ 0.07 %. The earlier direction-only sampler gives up to
-    11 % at grazing incidence and would fail.
+    11 % at grazing incidence and would fail. The same check bins
+    `spt_ggx_sample` at relative index 1/1.4 (reflection from inside, with
+    total internal reflection) against Walter's BRDF: L1 ≤ 1.1 %, albedo
+    within 0.06 %.
 
 ## Vulkan validation
 
