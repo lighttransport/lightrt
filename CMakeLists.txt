@@ -594,6 +594,15 @@ if(LIGHTRT_BUILD_VK)
     install(FILES lightrt_c_vk.h lightrt_vkew.h DESTINATION include)
 endif()
 
+# Spectral OBJ/MTL path tracer (examples/spectral_pt/README.md). Needs a
+# tinyobjloader checkout (SPT_TINYOBJ_DIR) and tinyexr (SPT_TINYEXR_DIR).
+option(LIGHTRT_BUILD_SPECTRAL_PT "Build the spectral_pt example" OFF)
+if(LIGHTRT_BUILD_SPECTRAL_PT)
+    set(SPT_CUDA ${LIGHTRT_BUILD_CUDA} CACHE BOOL "spectral_pt: CUDA backend")
+    set(SPT_VK ${LIGHTRT_BUILD_VK} CACHE BOOL "spectral_pt: Vulkan backend")
+    add_subdirectory(examples/spectral_pt)
+endif()
+
 # Standalone C11 benchmark vs Embree (benchmark_c/README.md)
 option(LIGHTRT_BUILD_BENCHMARK_C "Build the C11 lightrt-vs-Embree benchmark" OFF)
 if(LIGHTRT_BUILD_BENCHMARK_C)

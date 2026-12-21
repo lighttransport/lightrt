@@ -67,6 +67,20 @@ make CUDA=1 VK=1                          # + CUDA, Vulkan -> build-cuda-vk/spec
 `TINYOBJ` defaults to a sibling tinyobjloader checkout (`../../../tinyobjloader`)
 and must contain `src/tobj_spectral.c`. `CUDA_ARCH` defaults to `sm_86`.
 
+CMake builds the same targets (`spectral_pt`, `skin_mtl`, `skin_maps`, and
+`bake_sky` when the sky sources are fetched), with the same flags:
+
+```bash
+cmake -S . -B build-cmake -DSPT_CUDA=ON -DSPT_VK=ON && cmake --build build-cmake -j
+# or from the LightRT root, with the backends LightRT builds:
+cmake -S ../.. -B build -DLIGHTRT_BUILD_SPECTRAL_PT=ON [-DLIGHTRT_BUILD_CUDA=ON -DLIGHTRT_BUILD_VK=ON]
+```
+
+`SPT_TINYOBJ_DIR` and `SPT_TINYEXR_DIR` default as above, and
+`CMAKE_CUDA_ARCHITECTURES` defaults to 86. The CMake build renders
+bit-identically to the Makefile build on CPU, CUDA and Vulkan, and
+`run_checks.sh build-cmake` passes.
+
 ## ColorChecker scene
 
 `scripts/make_colorchecker_scene.py` writes the 24 patches (0.9 m squares, 1 m
