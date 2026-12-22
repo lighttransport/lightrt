@@ -9,6 +9,44 @@
 /* SP_CMF[81][3] (380..780 nm, 5 nm), from mtlxrender. */
 #include "../mtlxrender/spectral_tables.inc"
 
+/* The interface of medium d as light crosses it: with alpha > 0 the tables E, T
+ * at tex[e_off], and the exit lobe's normalization 1 / A, A = 2 int (1 - R(c)) c dc.
+ * R is the entering side's reflectance as the kernel evaluates it (Fresnel, or E
+ * interpolated linearly), so the exit lobe has unit mass. */
+void spt_mat_boundary(SptMatK *d, float *tex) {
+    if (d->alpha > 0.0f) {
+        /* E(cos), T(cos): mean VNDF weights over 128^2 strata, with
+         * u1 = 1 - v^2 (weight 2 v): the weights have a square-root
+         * edge at u1 = 1 (grazing microfacets), where plain midpoints
+         * overestimate T by 4e-4; this converges to 1e-5 */
+        for (int k = 0; k < SPT_GGX_NE; k++) {
+            float c = fmaxf((float)k / (float)(SPT_GGX_NE - 1), 1e-3f);
+            float ns[3] = {0.0f, 0.0f, 1.0f}, wv[3] = {sqrtf(1.0f - c * c), 0.0f, c};
+            double acc = 0.0, acct = 0.0;
+            for (int a = 0; a < 128; a++)
+                for (int b = 0; b < 128; b++) {
+                    float v = (a + 0.5f) / 128.0f, wl[3];
+                    float u1 = 1.0f - v * v, u2 = (b + 0.5f) / 128.0f;
+                    float gw = spt_ggx_sample(d->alpha, d->eta, ns, wv, u1, u2, wl);
+                    if (gw > 0.0f) acc += 2.0 * v * gw;
+                    float gt = spt_ggx_refract(d->alpha, d->eta, ns, wv, u1, u2, wl);
+                    if (gt > 0.0f) acct += 2.0 * v * gt;
+                }
+            tex[d->e_off + k] = (float)(acc / (128.0 * 128.0));
+            tex[d->e_off + SPT_GGX_NE + k] = (float)(acct / (128.0 * 128.0));
+        }
+    }
+    enum { NQ = 64 * (SPT_GGX_NE - 1) }; /* Simpson, exact on the table's cubic segments */
+    double acc = 0.0;
+    for (int i = 0; i <= 2 * NQ; i++) {
+        double c = i / (2.0 * NQ);
+        double r = d->alpha > 0.0f ? (double)spt_ggx_albedo(tex, d->e_off, (float)c)
+                                   : (double)spt_fresnel((float)c, 1.0f, d->eta);
+        acc += (i == 0 || i == 2 * NQ ? 1.0 : i & 1 ? 4.0 : 2.0) * (1.0 - r) * c;
+    }
+    d->exit_norm = (float)(1.0 / (2.0 * acc / (6.0 * NQ)));
+}
+
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *o) {
     memset(o, 0, sizeof *o);
@@ -65,30 +103,9 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             d->eta = m->eta;
             d->g = m->g;
             d->alpha = m->rough * m->rough;
-            if (d->alpha > 0.0f) {
-                /* E(cos), T(cos): mean VNDF weights over 128^2 strata, with
-                 * u1 = 1 - v^2 (weight 2 v): the weights have a square-root
-                 * edge at u1 = 1 (grazing microfacets), where plain midpoints
-                 * overestimate T by 4e-4; this converges to 1e-5 */
-                d->e_off = (uint32_t)off;
-                for (int k = 0; k < SPT_GGX_NE; k++) {
-                    float c = fmaxf((float)k / (float)(SPT_GGX_NE - 1), 1e-3f);
-                    float ns[3] = {0.0f, 0.0f, 1.0f}, wv[3] = {sqrtf(1.0f - c * c), 0.0f, c};
-                    double acc = 0.0, acct = 0.0;
-                    for (int a = 0; a < 128; a++)
-                        for (int b = 0; b < 128; b++) {
-                            float v = (a + 0.5f) / 128.0f, wl[3];
-                            float u1 = 1.0f - v * v, u2 = (b + 0.5f) / 128.0f;
-                            float gw = spt_ggx_sample(d->alpha, d->eta, ns, wv, u1, u2, wl);
-                            if (gw > 0.0f) acc += 2.0 * v * gw;
-                            float gt = spt_ggx_refract(d->alpha, d->eta, ns, wv, u1, u2, wl);
-                            if (gt > 0.0f) acct += 2.0 * v * gt;
-                        }
-                    o->tex[off + k] = (float)(acc / (128.0 * 128.0));
-                    o->tex[off + SPT_GGX_NE + k] = (float)(acct / (128.0 * 128.0));
-                }
-                off += 2 * SPT_GGX_NE;
-            }
+            d->e_off = (uint32_t)off;
+            spt_mat_boundary(d, o->tex);
+            if (d->alpha > 0.0f) off += 2 * SPT_GGX_NE;
         }
     }
     SptKScene *k = &o->k;

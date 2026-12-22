@@ -281,6 +281,12 @@ float ggx_albedo(uint off, float c) {
     float t = f - float(k);
     return (1.0 - t) * tex(off + uint(k)) + t * tex(off + uint(k) + 1u);
 }
+// spt_exit_lobe: what the interface passes at c over its cosine-weighted mean
+float exit_lobe(uint m, float c) {
+    float r = matf(m + 16u) > 0.0 ? ggx_albedo(mats(m + 17u), c)
+                                  : fresnel(clamp(c, 0.0, 1.0), 1.0, matf(m + 11u));
+    return (1.0 - r) * matf(m + 18u);
+}
 float ggx_lambda(float a, float c) {
     float c2 = c * c, t2 = max(0.0, 1.0 - c2) / max(c2, 1e-12);
     return 0.5 * (-1.0 + sqrt(1.0 + a * a * t2));
@@ -398,6 +404,7 @@ void shade(uint i) {
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
 
     bool exiting = false, ggx = false;
+    uint mx = 0u; // exiting: the medium's material offset
     vec3 wv = vec3(0.0);
     float g_alpha = 0.0, g_eta = 1.0;
     vec3 n_ex = vec3(0.0), ns_ex = vec3(0.0);
@@ -453,6 +460,7 @@ void shade(uint i) {
             return;
         }
         exiting = true;
+        mx = mm;
         n_ex = no;
         ns_ex = ns;
         for (uint j = 0u; j < NL; j++) bt[j] = tex_wh(mats(mm + 10u), mats(mm + 14u), sb.uv, lam[j]);
@@ -531,6 +539,7 @@ void shade(uint i) {
                 T *= q < 1.0 ? (1.0 - fr) / (1.0 - q) : 0.0;
                 if (pr > 0.0 && rnd(i, pass_, d1, 8u) < pr) {
                     exiting = true;
+                    mx = mb;
                     n_ex = no;
                     ns_ex = ns;
                     bt = br / pr;
@@ -607,11 +616,12 @@ void shade(uint i) {
         vec3 wi = st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir;
         float cos_s = dot(ns, wi), pg = 0.0;
         float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
+        float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
         if (cos_s > 0.0 && dot(n, wi) > 0.0) {
             float omega = 2.0 * PI * SUN_OMC;
             vec4 L;
             for (uint j = 0u; j < NL; j++)
-                L[j] = T[j] * (ggx ? kg : kd[j]) / PI * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]) *
+                L[j] = T[j] * (ggx ? kg : kd[j] * fx) / PI * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]) *
                        cos_s * omega / P_SUN;
             S[i].L = L;
             S[i].valid = 1u;
@@ -625,6 +635,7 @@ void shade(uint i) {
         if (env_sample(u0, u1, u2, wi, e_pdf)) {
             float cos_s = dot(ns, wi), pg = 0.0;
             float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
+            float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
             if (cos_s > 0.0 && dot(n, wi) > 0.0) {
                 float pl = P_ENV * e_pdf;
                 if (pl > 0.0) {
@@ -632,7 +643,7 @@ void shade(uint i) {
                     float w = pl * pl / (pl * pl + pbs * pbs);
                     vec4 L;
                     for (uint j = 0u; j < NL; j++)
-                        L[j] = w * T[j] * (ggx ? kg : kd[j]) / PI * env_eval(wi, lam[j]) * cos_s / pl;
+                        L[j] = w * T[j] * (ggx ? kg : kd[j] * fx) / PI * env_eval(wi, lam[j]) * cos_s / pl;
                     S[i].L = L;
                     S[i].valid = 1u;
                     set_ray(sr, org, wi, 0.0, 1e30);
@@ -656,6 +667,7 @@ void shade(uint i) {
         vec3 lng = safe_normalize(lp.ng);
         float cos_s = dot(ns, wi), cos_l = -dot(lng, wi), pg = 0.0;
         float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
+        float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
         if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
             uint lb = mat(lt) * 20u;
             float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
@@ -663,7 +675,7 @@ void shade(uint i) {
             float w = pl * pl / (pl * pl + pbs * pbs);
             vec4 L;
             for (uint j = 0u; j < NL; j++)
-                L[j] = w * T[j] * (ggx ? kg : kd[j]) / PI *
+                L[j] = w * T[j] * (ggx ? kg : kd[j] * fx) / PI *
                        tex_eval(mats(lb + 3u), mats(lb + 4u), mats(lb + 5u), lp.uv.x, lp.uv.y, lam[j]) *
                        cos_s / pl;
             S[i].L = L;
@@ -694,7 +706,7 @@ void shade(uint i) {
     store_ray(i, nr);
     float pdf = lz / PI;
     P[i].pdf_bsdf = pdf;
-    T *= kd;
+    T *= kd * (exiting ? exit_lobe(mx, lz) : 1.0);
     uint alive = 1u;
     if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) alive = 0u;
     if (pdf <= 0.0) alive = 0u;

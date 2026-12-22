@@ -242,4 +242,7 @@ fi
 # 14. rough exit direction: light leaving a rough medium must follow the lobe
 #    its pdf claims (spectral_pt --check-exit runs the shading kernel)
 "$BIN" --check-exit
+# 15. reciprocal boundary: swapping view and light leaves the boundary layer's
+#    response unchanged (spectral_pt --check-swap)
+"$BIN" --check-swap
 echo "all checks passed"

@@ -94,6 +94,7 @@ typedef struct SptKHost {
     size_t ntris, nmats, ntex, nlights, env_n;
 } SptKHost;
 
+void spt_mat_boundary(SptMatK *d, float *tex); /* E, T tables and exit_norm of a medium */
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *out);
 void spt_khost_free(SptKHost *k);

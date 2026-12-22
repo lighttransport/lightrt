@@ -561,16 +561,83 @@ static int check_btdf(void) {
     return ok ? 0 : 1;
 }
 
+/* --check-swap: the boundary is reciprocal. Runs spt_k_shade on camera hits of
+ * a boundary layer that only scatters back (br 0.9), lit by a tiny sun, and
+ * compares f(v, w) with f(w, v): entry factor, exit lobe and the rough
+ * reflection. Tolerance 5 standard errors plus 0.2 %. */
+static double swap_eval(const SptKScene *s0, const double *v, const double *w, int n, double *se) {
+    SptKScene s = *s0;
+    for (int c = 0; c < 3; c++) s.sun_dir[c] = (float)w[c];
+    double sum = 0.0, sq = 0.0;
+    #pragma omp parallel for reduction(+ : sum, sq)
+    for (int i = 0; i < n; i++) {
+        SptPath p;
+        memset(&p, 0, sizeof p);
+        for (int j = 0; j < SPT_NLAMBDA; j++) { p.T[j] = 1.0f; p.lam[j] = 550.0f; }
+        p.alive = 1u;
+        p.sample = (uint32_t)i;
+        SptRay r = {{0, 0, 1}, 0, {(float)-v[0], (float)-v[1], (float)-v[2]}, 1e30f}, sr;
+        SptHit h = {1.0f, 0.25f, 0.25f, 0u};
+        SptShadow sh;
+        spt_k_shade(&s, 0u, &p, &r, &h, &sr, &sh, NULL, NULL, NULL);
+        double x = sh.valid ? sh.L[0] / (w[2] * 2.0 * SPT_PI * s.sun_omc) : 0.0;
+        sum += x;
+        sq += x * x;
+    }
+    sum /= n;
+    *se = sqrt(fmax(0.0, sq / n - sum * sum) / n);
+    return sum;
+}
+static int check_swap(void) {
+    static float verts[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0}, uvs[6], nrm[9];
+    static float tex[4 * SPT_NB + 2 * SPT_GGX_NE], tri_light[1] = {-1.0f};
+    static uint32_t mat[1];
+    for (int i = 0; i < SPT_NB; i++) { tex[SPT_NB + i] = 0.9f; tex[2 * SPT_NB + i] = 1.0f; }
+    const double cs[4] = {0.98, 0.6, 0.3, 0.12}, alphas[3] = {0.0, 0.1, 0.3};
+    int ok = 1;
+    for (int ia = 0; ia < 3; ia++) {
+        SptMatK m;
+        memset(&m, 0, sizeof m);
+        m.sss = 1u;
+        m.eta = 1.4f;
+        m.alpha = (float)alphas[ia];
+        m.br_off = SPT_NB;
+        m.bt_wh = m.br_wh = 1u | 1u << 16;
+        m.e_off = 4u * SPT_NB;
+        spt_mat_boundary(&m, tex);
+        SptKScene s;
+        memset(&s, 0, sizeof s);
+        s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m;
+        s.tex = tex; s.tri_light = tri_light; s.eps = 1e-4f;
+        s.spp = 1u; s.max_depth = 8u;
+        s.has_sun = 1u; s.p_sun = 1.0f; s.sun_off = 2u * SPT_NB; s.sun_omc = 1e-7f;
+        for (int a = 0; a < 4; a++)
+            for (int b = a + 1; b < 4; b++) {
+                double v[3] = {sqrt(1.0 - cs[a] * cs[a]), 0.0, cs[a]}, sw = sqrt(1.0 - cs[b] * cs[b]);
+                double w[3] = {0.6 * sw, 0.8 * sw, cs[b]}, e1, e2;
+                double f1 = swap_eval(&s, v, w, 1 << 20, &e1), f2 = swap_eval(&s, w, v, 1 << 20, &e2);
+                int pass = fabs(f1 - f2) < 5.0 * hypot(e1, e2) + 2e-3 * f1;
+                ok = ok && pass;
+                printf("    alpha %.1f cos %.2f %.2f: f(v,w) %.5f f(w,v) %.5f (%+.2f %%)%s\n", alphas[ia],
+                       cs[a], cs[b], f1, f2, 100.0 * (f1 / f2 - 1.0), pass ? "" : "  FAIL");
+            }
+    }
+    printf("check-swap: %s\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 /* --check-exit: the direction in which light leaves a rough medium. Runs the
  * shading kernel itself (spt_k_shade) on paths that hit the boundary of a
  * lossless medium from inside, and bins the next ray of those that leave into
  * 10 equal-probability cosine cells x 8 azimuths of the lobe its pdf_bsdf
  * claims (cosine). The internal microfacet sample decides whether a path
  * leaves, so any random number it shares with the exit bounce shows up here;
- * a furnace cannot see it. Chi^2 must stay within 5 sigma of its mean. */
+ * a furnace cannot see it. Chi^2 must stay within 5 sigma of its mean, and the
+ * mean weight, the exit lobe over the cosine pdf, within 2e-3 of 1. */
 static int check_exit(void) {
     enum { N = 1 << 21, NC = 10, NP = 8 };
-    static float verts[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0}, uvs[6], nrm[9], tex[2 * SPT_NB];
+    static float verts[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0}, uvs[6], nrm[9];
+    static float tex[2 * SPT_NB + 2 * SPT_GGX_NE];
     static uint32_t mat[1];
     static float tri_light[1] = {-1.0f};
     for (int i = 0; i < SPT_NB; i++) tex[SPT_NB + i] = 1.0f; /* sigma 0, then boundary 1 */
@@ -585,6 +652,8 @@ static int check_exit(void) {
             m.alpha = (float)alphas[ia];
             m.bt_off = SPT_NB;
             m.bt_wh = m.br_wh = 1u | 1u << 16;
+            m.e_off = 2u * SPT_NB;
+            spt_mat_boundary(&m, tex);
             SptKScene s;
             memset(&s, 0, sizeof s);
             s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m;
@@ -593,8 +662,8 @@ static int check_exit(void) {
             double cv = cvs[ic], sv = sqrt(1.0 - cv * cv);
             static double cell[NC * NP];
             memset(cell, 0, sizeof cell);
-            double nout = 0.0, mu = 0.0;
-            #pragma omp parallel for reduction(+ : nout, mu, cell[:NC * NP])
+            double nout = 0.0, mu = 0.0, tw = 0.0;
+            #pragma omp parallel for reduction(+ : nout, mu, tw, cell[:NC * NP])
             for (int i = 0; i < N; i++) {
                 SptPath p;
                 memset(&p, 0, sizeof p);
@@ -615,13 +684,15 @@ static int check_exit(void) {
                 cell[bc * NP + bp] += 1.0;
                 nout += 1.0;
                 mu += c;
+                tw += p.T[0]; /* exit lobe over the cosine pdf: mean 1 */
             }
             double chi = 0.0, e = nout / (NC * NP);
             for (int b = 0; b < NC * NP; b++) chi += (cell[b] - e) * (cell[b] - e) / e;
-            int dof = NC * NP - 1, pass = nout > 0.0 && chi < dof + 5.0 * sqrt(2.0 * dof);
+            int dof = NC * NP - 1, pass = nout > 0.0 && chi < dof + 5.0 * sqrt(2.0 * dof) &&
+                                             fabs(tw / nout - 1.0) < 2e-3;
             ok = ok && pass;
             printf("    alpha %.1f cos_i %.2f: exits %.4f, mean cos %.4f (lobe 0.6667), "
-                   "chi2/dof %.2f%s\n", alphas[ia], cv, nout / N, mu / nout, chi / dof,
+                   "chi2/dof %.2f, mean weight %.4f%s\n", alphas[ia], cv, nout / N, mu / nout, chi / dof, tw / nout,
                    pass ? "" : "  FAIL");
         }
     printf("check-exit: %s\n", ok ? "passed" : "FAILED");
@@ -671,6 +742,7 @@ static int diff_exr(const char *a, const char *b, double tol) {
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-btdf") == 0) return check_btdf();
     if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
+    if (argc == 2 && strcmp(argv[1], "--check-swap") == 0) return check_swap();
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
         double tol = 1e-2;
         if (argc == 5) {

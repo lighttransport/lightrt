@@ -254,8 +254,8 @@ random walk, the same code on CPU, CUDA and Vulkan:
   Inside the medium the boundary reflects back with the same lobe at
   relative index 1/Ni, total internal reflection included: a visible
   microfacet is sampled and the light reflects back in with probability
-  F(vh)·G1(wl), the sampler's own weight, or else leaves as a Lambertian, as
-  in the smooth case. All weights are 1, so a long walk's many boundary hits
+  F(vh)·G1(wl), the sampler's own weight, or else leaves by the exit lobe
+  above, as in the smooth case. All weights are 1, so a long walk's many boundary hits
   add no variance. Light that single-scatter GGX loses (a few % at α 0.3)
   leaves rather than reflecting back in. E and T are tabulated per material
   at load (32 cosines each, the mean of each sampler's weight over 128²
@@ -271,10 +271,13 @@ random walk, the same code on CPU, CUDA and Vulkan:
   sampled from one of the four wavelengths' σt, chosen uniformly, and weighted
   by the balance heuristic over all four (spectral MIS); scattering is
   Henyey–Greenstein;
-- at the boundary the light is Fresnel-reflected back in or leaves. A path
-  that leaves is treated as leaving a Lambertian surface, so the exit point
-  gets next-event estimation. This is an approximation: the angular
-  distribution of the light that leaves is not resolved.
+- at the boundary the light is Fresnel-reflected back in or leaves. The exit
+  point gets next-event estimation with the lobe (1 − R(cos)) cos / (πA): what
+  the interface passes in that direction, with A = 2∫(1 − R(c)) c dc. R is the
+  Fresnel reflectance, or the table E of a rough surface. The entering side
+  carries the same 1 − R, so the boundary is reciprocal (check 15), and the
+  lobe has unit mass, so it conserves energy. The direction inside is
+  forgotten: this is the usual diffuse-exit approximation.
 
 Walks are long (skin's red albedo per scattering event is about 0.997), so a
 pixel whose path ends starts its next sample at once (path regeneration).
@@ -448,7 +451,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     incidence angles) and bins the directions that leave into 10 × 8 cells of
     equal probability; χ² must stay within 5σ. It caught the internal
     microfacet sample sharing its random numbers with the exit bounce, which
-    a furnace cannot see: χ²/dof was 17 to 13,000, and is about 1 now.
+    a furnace cannot see: χ²/dof was 17 to 13,000, and is about 1 now. The
+    mean weight of the exit lobe over the cosine pdf must be 1 within 2e-3.
+15. Reciprocal boundary: `spectral_pt --check-swap` lights a boundary layer that
+    only scatters back with a tiny sun and swaps view and light, for α 0, 0.1
+    and 0.3 and six pairs of angles. The results agree to 0.01 %. The Lambertian
+    exit used before differed by up to 93 % (cos 0.98 against 0.12).
 
 ## Vulkan validation
 
