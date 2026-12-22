@@ -342,12 +342,14 @@ else
 fi
 # 25. BSDF graphs against equal surfaces and against the sums of their parts
 # 26. textured lamps against lamps made of plain tiles
+# 27. mixed and unlit surfaces, USD texture nodes, random colours and hair against equal surfaces
 for be in cpu cuda vk; do
     if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
         --out "$OUT/probe_$be" >/dev/null 2>&1; then
         [ "$be" = cpu ] && n=1024 || n=4096
         python3 "$HERE/scripts/check_bsdf_graphs.py" --bin "$BIN" --out "$OUT/bsdf_graphs" --backend "$be" --spp "$n"
         python3 "$HERE/scripts/check_emission.py" --bin "$BIN" --out "$OUT/emission" --backend "$be" --spp 4096
+        python3 "$HERE/scripts/check_surface_nodes.py" --bin "$BIN" --out "$OUT/surface_nodes" --backend "$be" --spp 4096
     fi
 done
 echo "all checks passed"

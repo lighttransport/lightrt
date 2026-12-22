@@ -205,7 +205,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
     }
     int ok = run_graph(backend, &s, N, P, rays, hits, rec);
     double worst[SPT_GR_N] = {0};
-    long over = 0, seen = 0;
+    long over = 0, seen = 0, hair = 0;
     #pragma omp parallel reduction(+ : over, seen)
     {
         ShadeContext ctx;
@@ -230,6 +230,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
             ctx.dpdu = v3_make(h.t[0], h.t[1], h.t[2]);
             ctx.dpdv = v3_cross(ctx.Ns, ctx.dpdu);
             ctx.V = v3_make(h.v[0], h.v[1], h.v[2]);
+            if (rec[i * SPT_GR_N + SPT_GR_LOBE] == SPT_LOBE_HAIR) { hair++; continue; } /* sheen and transmission there */
             if (mtlx_eval_surface(&ctx, node, p) && node >= 0) { over++; continue; }
             float want[SPT_GR_N] = {0};
             want[SPT_LB_METAL] = p->metalness; want[SPT_LB_ROUGH] = p->specular_roughness;
@@ -287,6 +288,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
     double top = 0.0;
     int at = 0;
     for (int k = 0; k < (int)SPT_GR_N; k++) if (worst[k] > top) { top = worst[k]; at = k; }
+    if (hair) printf("check-graph (%s): %ld points of hair not compared: mtlx_eval approximates it\n", backend, hair);
     size_t most = 0;
     for (size_t i = 0; i < s.nmats; i++) most = s.mats[i].ncode > most ? s.mats[i].ncode : most;
     printf("check-graph (%s): %ld points on %zu materials, programs up to %zu instructions; largest error %.3g "
@@ -294,5 +296,5 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
     free(P); free(rays); free(hits); free(rec);
     spt_scene_free(&s);
     spt_mtlx_close(&x);
-    return ok && seen > 0 && !over ? 0 : 1;
+    return ok && seen + hair > 0 && !over ? 0 : 1;
 }

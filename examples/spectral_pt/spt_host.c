@@ -47,6 +47,42 @@ void spt_mat_boundary(SptMatK *d, float *tex) {
     d->exit_norm = (float)(1.0 / (2.0 * acc / (6.0 * NQ)));
 }
 
+/* spt_aniso_albedo's table: E by sampling visible normals over a Fibonacci lattice. */
+void spt_aniso_table(float *e) {
+    enum { N = 1024 };
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+    for (int i = 0; i < SPT_AE_N; i++) {
+        const double ax = fmax((i / SPT_AE_A % SPT_AE_A) / (SPT_AE_A - 1.0), 1e-3);
+        const double ay = fmax((i % SPT_AE_A) / (SPT_AE_A - 1.0), 1e-3);
+        const double t = (i / (SPT_AE_A * SPT_AE_A) % SPT_AE_P) * 0.5 * SPT_PI / (SPT_AE_P - 1.0);
+        const double c = (i / (SPT_AE_A * SPT_AE_A * SPT_AE_P)) / (SPT_AE_Z - 1.0), r = sqrt(1.0 - c * c);
+        double sx = r * cos(t), sy = r * sin(t), sum = 0.0; /* stretched view */
+        double vx = sx / ax, vy = sy / ay, vz = fmax(c, 1e-6), l = sqrt(vx * vx + vy * vy + vz * vz);
+        vx /= l; vy /= l; vz /= l;
+        const double lv = sqrt(ax * ax * vx * vx + ay * ay * vy * vy + vz * vz);
+        for (int k = 0; k < N; k++) {
+            double x = (k + 0.5) / N, y = fmod(k * 0.6180339887498949, 1.0), z = (1.0 - x) * (1.0 + c) - c;
+            double q = sqrt(fmax(0.0, 1.0 - z * z)), p = 2.0 * SPT_PI * y;
+            double hx = ax * (q * cos(p) + sx), hy = ay * (q * sin(p) + sy), hz = fmax(z + c, 0.0);
+            double d = 2.0 * (vx * hx + vy * hy + vz * hz) / fmax(hx * hx + hy * hy + hz * hz, 1e-30);
+            double lx = d * hx - vx, ly = d * hy - vy, lz = d * hz - vz; /* weight: G2 / G1(v) */
+            if (lz > 0.0) sum += lz * (lv + vz) / (vz * sqrt(ax * ax * lx * lx + ay * ay * ly * ly + lz * lz) + lz * lv);
+        }
+        e[i] = (float)fmin(sum / N + 0.011, 1.0);
+    }
+    for (int i = 0; i < SPT_AE_A * SPT_AE_A; i++) {
+        double sum = 0.0;
+        for (int k = 0; k < 64 * 32; k++) {
+            float c = sqrtf(((float)(k / 32) + 0.5f) / 64.0f), r = sqrtf(1.0f - c * c), p = ((float)(k % 32) + 0.5f) / 64.0f * SPT_PI;
+            float ax = fmaxf((float)(i / SPT_AE_A) / (SPT_AE_A - 1.0f), 1e-3f), ay = fmaxf((float)(i % SPT_AE_A) / (SPT_AE_A - 1.0f), 1e-3f);
+            sum += spt_aniso_albedo(e, ax, ay, lb_v(r * cosf(p), r * sinf(p), c));
+        }
+        e[SPT_AE_N + i] = (float)(sum / (64.0 * 32.0));
+    }
+}
+
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *o) {
     memset(o, 0, sizeof *o);
@@ -68,6 +104,9 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     }
     if (s->env.data) ntex += (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
     if (s->sun.data) ntex += SPT_NB;
+    int aniso = 0;
+    for (size_t i = 0; i < s->nmats; i++) aniso |= (s->mats[i].g_flags & SPT_GF_ANISO) != 0;
+    if (aniso) ntex += SPT_AE_N + SPT_AE_A * SPT_AE_A;
     o->ntex = ntex ? ntex : 1;
     o->mats = (SptMatK *)calloc(s->nmats, sizeof(SptMatK));
     o->tex = (float *)calloc(o->ntex, sizeof(float));
@@ -75,6 +114,8 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     if (!o->mats || !o->tex || (o->nprog && !o->prog)) { spt_khost_free(o); return 0; }
     size_t pc = 0;
     size_t off = 0;
+    const uint32_t aniso_off = (uint32_t)(o->ntex - (SPT_AE_N + SPT_AE_A * SPT_AE_A)); /* last */
+    if (aniso) spt_aniso_table(o->tex + aniso_off);
     for (size_t i = 0; i < s->nmats; i++) {
         const SptMaterial *m = &s->mats[i];
         SptMatK *d = &o->mats[i];
@@ -108,6 +149,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                 d->g_off = (uint32_t)pc;
                 d->g_n = (uint32_t)m->ncode;
                 d->g_flags = m->g_flags;
+                if (m->g_flags & SPT_GF_ANISO) d->e_off = aniso_off;
                 if (m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE)) o->k.glass = 1u;
                 pc += 4 * m->ncode;
             } else {

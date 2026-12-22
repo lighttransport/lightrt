@@ -860,6 +860,7 @@ static int check_lb(void) {
 /* The lobes of BSDF graphs (SPT_GR_LOBE): one vertex under a sky that varies over the whole sphere,
  * through spt_k_shade. The light-sampled and the bounced part against direct integration, the density
  * against 1, and the albedo. */
+void spt_aniso_table(float *e); /* spt_host.c */
 static int check_lobes(void) {
     enum { N = 1 << 20, EW = 8, EH = 4, NT = 1500, NP = 720 };
     static const struct { const char *name; float lobe, rough, ax, ay, lo, hi; } cases[] = {
@@ -869,11 +870,16 @@ static int check_lobes(void) {
         {"sheen, Conty-Kulla, rough", SPT_LOBE_CONTY, .9f, 1, 1, .9f, 1.1f},
         {"sheen, Zeltner", SPT_LOBE_ZELTNER, .3f, 1, 1, .999f, 1.001f},
         {"sheen, Zeltner, rough", SPT_LOBE_ZELTNER, .9f, 1, 1, .999f, 1.001f},
-        {"anisotropic metal", SPT_LOBE_ANISO, .3f, .4f, .1f, .5f, 1.001f},
-        {"anisotropic metal, equal", SPT_LOBE_ANISO, .3f, .2f, .2f, .5f, 1.001f},
-        {"anisotropic metal, rough", SPT_LOBE_ANISO, .3f, .15f, .9f, .4f, 1.001f}};
+        {"anisotropic metal", SPT_LOBE_ANISO, .3f, .4f, .1f, .97f, 1.001f},
+        {"anisotropic metal, equal", SPT_LOBE_ANISO, .3f, .2f, .2f, .97f, 1.001f},
+        {"anisotropic metal, rough", SPT_LOBE_ANISO, .3f, .15f, .9f, .97f, 1.001f},
+        {"anisotropic metal, both", SPT_LOBE_ANISO, .3f, .7f, 1.0f, .97f, 1.001f},
+        {"hair", SPT_LOBE_HAIR, .05f, .1f, .1f, .995f, 1.005f},
+        {"hair, rough", SPT_LOBE_HAIR, .3f, .6f, .5f, .995f, 1.005f},
+        {"hair, tilted cuticle", SPT_LOBE_HAIR, .05f, .1f, .1f, .8f, 1.2f}};
     static float verts[9] = {-1, 0, -1, -1, 0, 3, 3, 0, -1}, uvs[6] = {0, 0, 1, 2, 2, -1}, nrm[9], cmf[SPT_NB * 3];
-    static float tex[EW * EH * SPT_NB], cdf[EW * EH + 1], tri_light[1] = {-1.0f};
+    enum { TAB = EW * EH * SPT_NB };
+    static float tex[TAB + SPT_AE_N + SPT_AE_A * SPT_AE_A], cdf[EW * EH + 1], tri_light[1] = {-1.0f};
     static uint32_t mat[1];
     double tot = 0.0, pre[EW * EH + 1] = {0.0};
     for (int i = 0; i < EW * EH; i++) {
@@ -883,6 +889,7 @@ static int check_lobes(void) {
         pre[i + 1] = tot;
     }
     for (int i = 0; i <= EW * EH; i++) cdf[i] = (float)(pre[i] / tot);
+    spt_aniso_table(tex + TAB);
     const double cvs[3] = {0.95, 0.5, 0.15};
     const float lam[4] = {452.0f, 551.0f, 648.0f, 452.0f};
     int ok = 1;
@@ -895,11 +902,19 @@ static int check_lobes(void) {
             rec[SPT_GR_LOBE] = cases[ic].lobe;
             rec[SPT_GR_AX] = cases[ic].ax;
             rec[SPT_GR_AY] = cases[ic].ay;
+            if (cases[ic].lobe == SPT_LOBE_HAIR) {
+                for (int c = 0; c < 3; c++) rec[SPT_GR_HAIR_TT + c] = rec[SPT_GR_HAIR_TRT + c] = rec[SPT_GR_HAIR_T + c] = 1.0f;
+                rec[SPT_LB_COAT_ROUGH] = rec[SPT_GR_AY];
+                rec[SPT_GR_TDEPTH] = 2.0f * rec[SPT_GR_AX];
+                rec[SPT_GR_TSCAT] = 1.5f * rec[SPT_GR_AY];
+                rec[SPT_GR_HAIR_TILT] = strstr(cases[ic].name, "tilted") ? 0.52f : 0.5f;
+            }
             SptMatK m;
             memset(&m, 0, sizeof m);
             m.kd_w = m.kd_h = m.g_n = 1u;
             m.lb = 1u;
-            m.g_flags = SPT_GF_LOBE;
+            m.g_flags = SPT_GF_LOBE | SPT_GF_ANISO;
+            m.e_off = TAB;
             SptKScene s;
             memset(&s, 0, sizeof s);
             s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m; s.tex = tex; s.rec = rec;
@@ -912,7 +927,7 @@ static int check_lobes(void) {
             SptLb lb;
             spt_lb_init(rec, NULL, 0, k3, l3, ns, dir, NULL, &lb);
             spt_lb_glass(&lb, rec, 0, 0);
-            if (cases[ic].lobe == SPT_LOBE_ANISO) {
+            if (cases[ic].lobe >= SPT_LOBE_ANISO) {
                 spt_tri_du(&s, 0u, du);
                 spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
                 lb.v = lb_normalize(lb_v(-spt_dot(dir, lb.tx), -spt_dot(dir, lb.ty), -spt_dot(dir, ns)));
@@ -925,7 +940,7 @@ static int check_lobes(void) {
                 LbV l = lb_v((float)(r * cos(a)), (float)(r * sin(a)), (float)z);
                 float wi[3], f[3];
                 for (int j = 0; j < 3; j++) wi[j] = l.x * lb.tx[j] + l.y * lb.ty[j] + l.z * ns[j];
-                double pb = spt_lobe_eval(&lb, rec, l, f), pl = spt_env_pdf(&s, wi), Le = spt_env(&s, wi, 551.0f);
+                double pb = spt_lobe_eval(&lb, rec, tex + TAB, l, f), pl = spt_env_pdf(&s, wi), Le = spt_env(&s, wi, 551.0f);
                 double w = pl * pl / (pl * pl + pb * pb);
                 q0 += w * Le * f[1] * dw;
                 q1 += (1.0 - w) * Le * f[1] * dw;

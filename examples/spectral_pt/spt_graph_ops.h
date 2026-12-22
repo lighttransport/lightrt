@@ -110,7 +110,13 @@
 #define SPT_LOBE_TRANSLUCENT 1.0f /* Lambertian to the other side */
 #define SPT_LOBE_CONTY 2.0f       /* Conty-Kulla sheen */
 #define SPT_LOBE_ZELTNER 3.0f     /* Zeltner's sheen, a linearly transformed cosine */
-#define SPT_LOBE_ANISO 4.0f       /* anisotropic GGX metal, single scattering */
+#define SPT_LOBE_ANISO 4.0f       /* anisotropic GGX metal */
+#define SPT_LOBE_HAIR 5.0f        /* Chiang et al.'s hair; its parameters are in the slots below */
+#define SPT_GR_HAIR_TT SPT_GR_SSC       /* colours of TT and TRT; R's is the base colour */
+#define SPT_GR_HAIR_TRT SPT_GR_COATC
+#define SPT_GR_HAIR_T SPT_GR_TRANSC     /* exp(-absorption) */
+#define SPT_GR_HAIR_TILT 12u             /* cuticle_angle, in the coat index; the index is SPT_LB_IOR */
+/* variance and azimuthal scale: R in AX, AY, TT in SPT_LB_ROUGH, SPT_LB_COAT_ROUGH, TRT in TDEPTH, TSCAT */
 
 /* SptMatK.g_flags */
 #define SPT_GF_KD 1u     /* the base colour is the material's Kd texture */
@@ -119,6 +125,7 @@
 #define SPT_GF_EMIT 16u  /* the graph writes SPT_GR_EMIT; spt_k_emit applies it to light samples */
 #define SPT_GF_SCALE 32u /* the program writes SPT_GR_SCALE */
 #define SPT_GF_LOBE 64u  /* the program may write SPT_GR_LOBE */
+#define SPT_GF_ANISO 128u /* needs the albedo table of SPT_LOBE_ANISO */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif

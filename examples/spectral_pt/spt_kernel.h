@@ -116,7 +116,8 @@ typedef struct SptMatK {
     uint32_t br_off;
     uint32_t bt_wh, br_wh;
     float alpha;     /* GGX roughness of the medium's outer reflection (Pr^2); 0 = smooth */
-    uint32_t e_off;  /* alpha > 0: tables E, T (2 SPT_GGX_NE floats) at tex[e_off] */
+    uint32_t e_off;  /* alpha > 0: tables E, T (2 SPT_GGX_NE floats) at tex[e_off];
+                      * SPT_GF_ANISO: spt_aniso_albedo's */
     float exit_norm; /* 1 / A of the exit lobe, spt_exit_lobe */
     uint32_t lb;     /* LightBSDF surface: its SPT_LB_N parameters are at tex[lb]; 0 = off */
     uint32_t g_off, g_n;   /* graph program: g_n instructions at prog[g_off], 0 = none */
@@ -556,6 +557,7 @@ typedef struct SptLb {
     float nm[3], tx[3], ty[3], ns[3];
     LbV v;        /* towards the viewer, local frame */
     LbsWaveCache cache;
+    int one;      /* one wavelength in every lane */
 } SptLb;
 
 /* Turn the frame (tx, ty) about ns so that tx is the brush direction: du projected, then turned. */
@@ -585,6 +587,7 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
                         const float *ns, const float *dir, const float *du, SptLb *b) {
     LbsParams zero = {0};
     b->p = zero;
+    b->one = one;
     b->p.base_weight = g ? g[SPT_GR_BASEW] : 1.0f;
     b->p.subsurface_weight = g ? g[SPT_GR_SSW] : 0.0f;
     b->p.base_metalness = t[SPT_LB_METAL];
@@ -693,6 +696,139 @@ SPT_FN void spt_zeltner_ltc(float x, float y, float *a, float *b) {
 SPT_FN float spt_aniso_len(float ax, float ay, LbV w) {
     return 0.5f * sqrtf(ax * ax * w.x * w.x + ay * ay * w.y * w.y + w.z * w.z);
 }
+/* GGX's directional albedo for white, E(w; ax, ay), for the compensation of SPT_LOBE_ANISO:
+ * table[z][azimuth][ax][ay] over the stretched direction (ax x, ay y, z), in which E is smooth,
+ * then its cosine-weighted mean per (ax, ay). spt_host.c fills it, 0.011 too high: above the largest
+ * interpolation error, so that a white metal never returns more than it receives. */
+#define SPT_AE_Z 16
+#define SPT_AE_P 3
+#define SPT_AE_A 8
+#define SPT_AE_N (SPT_AE_Z * SPT_AE_P * SPT_AE_A * SPT_AE_A)
+SPT_FN float spt_aniso_albedo(const float *e, float ax, float ay, LbV w) {
+    float x = fabsf(ax * w.x), y = fabsf(ay * w.y), z = fmaxf(w.z, 0.0f);
+    float q[4] = {z / sqrtf(x * x + y * y + z * z + 1e-20f) * (float)(SPT_AE_Z - 1),
+                  atan2f(y, x + 1e-20f) * (2.0f / SPT_PI) * (float)(SPT_AE_P - 1),
+                  fminf(ax, 1.0f) * (float)(SPT_AE_A - 1), fminf(ay, 1.0f) * (float)(SPT_AE_A - 1)};
+    const int n[4] = {SPT_AE_Z, SPT_AE_P, SPT_AE_A, SPT_AE_A};
+    int k[4];
+    for (int i = 0; i < 4; i++) {
+        k[i] = (int)q[i] < n[i] - 2 ? (int)q[i] : n[i] - 2;
+        q[i] -= (float)k[i];
+    }
+    float r = 0.0f;
+    for (int c = 0; c < 16; c++) {
+        float t = 1.0f;
+        int at = 0;
+        for (int i = 0; i < 4; i++) {
+            int up = (c >> i) & 1;
+            t *= up ? q[i] : 1.0f - q[i];
+            at = at * n[i] + k[i] + up;
+        }
+        r += t * e[at];
+    }
+    return fminf(r, 1.0f);
+}
+SPT_FN float spt_aniso_mean(const float *e, float ax, float ay) {
+    float a = fminf(ax, 1.0f) * (float)(SPT_AE_A - 1), b = fminf(ay, 1.0f) * (float)(SPT_AE_A - 1);
+    int i = (int)a < SPT_AE_A - 2 ? (int)a : SPT_AE_A - 2, j = (int)b < SPT_AE_A - 2 ? (int)b : SPT_AE_A - 2;
+    a -= (float)i;
+    b -= (float)j;
+    e += SPT_AE_N + i * SPT_AE_A + j;
+    return (1.0f - a) * ((1.0f - b) * e[0] + b * e[1]) + a * ((1.0f - b) * e[SPT_AE_A] + b * e[SPT_AE_A + 1]);
+}
+/* ---- SPT_LOBE_HAIR: Chiang et al. 2016, as MaterialX's chiang_hair_bsdf ----
+ * x is the fibre, z the normal. Without the 1/pi that genglsl marks as a deviation from the
+ * specification, so that a fibre that absorbs nothing returns all the light. */
+SPT_FN float spt_hair_log_i0(float x) {
+    if (x > 12.0f) return x - 0.5f * logf(2.0f * SPT_PI * x) + logf(1.0f + (0.125f + 0.0703125f / x) / x);
+    float t = 1.0f, s = 1.0f;
+    for (int k = 1; k <= 20; k++) { t *= 0.25f * x * x / (float)(k * k); s += t; }
+    return logf(s);
+}
+/* longitudinal: a density over sin(theta_i) */
+SPT_FN float spt_hair_m(float si, float ci, float so, float co, float v) {
+    float r = 1.0f / v;
+    return expf(spt_hair_log_i0(fabsf(ci * co) * r) - si * so * r - r - logf(v * (1.0f - expf(-2.0f * r))));
+}
+SPT_FN float spt_hair_cdf(float x, float s) { return 1.0f / (1.0f + expf(-x / s)); }
+/* azimuthal: a density over the difference d from the lobe's centre */
+SPT_FN float spt_hair_n(float d, float s) {
+    d -= 2.0f * SPT_PI * floorf(d / (2.0f * SPT_PI) + 0.5f);
+    float f = expf(-fabsf(d) / s);
+    return f / (s * (1.0f + f) * (1.0f + f)) / (2.0f * spt_hair_cdf(SPT_PI, s) - 1.0f);
+}
+typedef struct SptHair {
+    float so, co, az;           /* the view's inclination and azimuth */
+    float phi[3], v[3], s[3];   /* centre, longitudinal variance and azimuthal scale of R, TT, TRT */
+    float st[3], ct[3];         /* cuticle tilt */
+    float a[4][3], pick[4];     /* attenuation of R, TT, TRT and the rest; probabilities */
+} SptHair;
+SPT_FN void spt_hair_init(const SptLb *b, const float *g, SptHair *h) {
+    h->so = fminf(fmaxf(b->v.x, -1.0f), 1.0f);
+    h->co = sqrtf(fmaxf(0.0f, 1.0f - h->so * h->so));
+    h->az = atan2f(b->v.z, b->v.y);
+    const float go = h->az - 0.5f * SPT_PI, eta = fmaxf(g[SPT_LB_IOR], 1.0001f);
+    float ep = sqrtf(fmaxf(eta * eta - h->so * h->so, 0.0f)) / fmaxf(h->co, 1e-6f);
+    float sg = fminf(fmaxf(sinf(go) / ep, -1.0f), 1.0f), gt = asinf(sg);
+    float len = 2.0f * sqrtf(1.0f - sg * sg) / sqrtf(1.0f - h->so * h->so / (eta * eta));
+    float f = spt_fresnel(h->co * cosf(go), 1.0f, eta), sum = 0.0f;
+    const float tilt = (g[SPT_GR_HAIR_TILT] - 0.5f) * SPT_PI;
+    const float vs[6] = {g[SPT_GR_AX], g[SPT_LB_ROUGH], g[SPT_GR_TDEPTH], g[SPT_GR_AY], g[SPT_LB_COAT_ROUGH], g[SPT_GR_TSCAT]};
+    for (int p = 0; p < 3; p++) {
+        h->phi[p] = 2.0f * (float)p * gt - 2.0f * go + (float)p * SPT_PI;
+        h->v[p] = fminf(fmaxf(vs[p], 0.001f), 1.0f);
+        h->s[p] = 0.626657f * fminf(fmaxf(vs[3 + p], 0.001f), 1.0f);
+        h->st[p] = sinf((2.0f - 3.0f * (float)p) * tilt);
+        h->ct[p] = cosf((2.0f - 3.0f * (float)p) * tilt);
+    }
+    for (int p = 0; p < 4; p++) h->pick[p] = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        const int k = b->one ? 0 : c;
+        float t = powf(fminf(fmaxf(g[SPT_GR_HAIR_T + k], 1e-6f), 1.0f), len), trt = g[SPT_GR_HAIR_TRT + k];
+        float tt = (1.0f - f) * (1.0f - f) * t;
+        h->a[0][c] = f * b->q.base_color[c];
+        h->a[1][c] = tt * g[SPT_GR_HAIR_TT + k];
+        h->a[2][c] = tt * t * f * trt;
+        h->a[3][c] = tt * t * f * t * f / fmaxf(1.0f - t * f, 1e-6f) * trt;
+        for (int p = 0; p < 4; p++) { h->pick[p] += h->a[p][c]; sum += h->a[p][c]; }
+    }
+    for (int p = 0; p < 4; p++) h->pick[p] = sum > 0.0f ? h->pick[p] / sum : 0.0f;
+}
+/* f |cos| and the density at l on either side */
+SPT_FN float spt_hair_eval(const SptHair *h, LbV l, float *f) {
+    float si = fminf(fmaxf(l.x, -1.0f), 1.0f), ci = sqrtf(fmaxf(0.0f, 1.0f - si * si));
+    float phi = atan2f(l.z, l.y) - h->az, pdf = 0.0f;
+    f[0] = f[1] = f[2] = 0.0f;
+    for (int p = 0; p < 4; p++) {
+        const int k = p < 3 ? p : 2;
+        float n = p < 3 ? spt_hair_n(phi - h->phi[k], h->s[k]) : 0.5f / SPT_PI;
+        float st = p < 3 ? h->st[k] : 0.0f, ct = p < 3 ? h->ct[k] : 1.0f;
+        float m = spt_hair_m(si * ct + ci * st, ci * ct - si * st, h->so, h->co, h->v[k]);
+        /* drawn with the view tilted instead, which keeps the density normalized */
+        pdf += h->pick[p] * n * (st == 0.0f ? m : spt_hair_m(si, ci, h->so * ct + h->co * st, h->co * ct - h->so * st, h->v[k]));
+        for (int c = 0; c < 3; c++) f[c] += m * n * h->a[p][c];
+    }
+    return pdf;
+}
+SPT_FN LbV spt_hair_draw(const SptHair *h, float u, float x, float y, float z) {
+    int p = 0;
+    while (p < 3 && u >= h->pick[p]) u -= h->pick[p++];
+    const int k = p < 3 ? p : 2;
+    float st = p < 3 ? h->st[k] : 0.0f, ct = p < 3 ? h->ct[k] : 1.0f, v = h->v[k];
+    float so = h->so * ct + h->co * st, co = fabsf(h->co * ct - h->so * st);
+    float c = 1.0f + v * logf(fmaxf(x + (1.0f - x) * expf(-2.0f / v), 1e-30f)), sp, cp;
+    c = fminf(fmaxf(c, -1.0f), 1.0f);
+    lb_sincos_turn(y, &sp, &cp);
+    float si = fminf(fmaxf(sqrtf(fmaxf(0.0f, 1.0f - c * c)) * cp * co - c * so, -1.0f), 1.0f);
+    float phi = 2.0f * SPT_PI * z;
+    if (p < 3) {
+        float s = h->s[k], lo = spt_hair_cdf(-SPT_PI, s);
+        float q = fminf(fmaxf(lo + z * (1.0f - 2.0f * lo), 1e-7f), 0.9999999f);
+        phi = h->phi[k] + fminf(fmaxf(-s * logf(1.0f / q - 1.0f), -SPT_PI), SPT_PI);
+    }
+    float ci = sqrtf(fmaxf(0.0f, 1.0f - si * si));
+    return lb_v(si, ci * cosf(h->az + phi), ci * sinf(h->az + phi));
+}
 /* f |cos| for unit colour and the density at local l, for the record g; v = b->v. */
 SPT_FN float spt_lobe_value(const SptLb *b, const float *g, LbV l, float *pdf, float *voh) {
     const float lobe = g[SPT_GR_LOBE], nv = fminf(fmaxf(b->v.z, 1e-4f), 1.0f);
@@ -723,13 +859,31 @@ SPT_FN float spt_lobe_value(const SptLb *b, const float *g, LbV l, float *pdf, f
     *pdf = D / (4.0f * (sv + 0.5f * b->v.z));       /* visible normals: D G1 / (4 v.z) */
     return D * l.z / (4.0f * (b->v.z * sl + l.z * sv)); /* D G2 / (4 v.z), height-correlated */
 }
-SPT_FN float spt_lobe_eval(const SptLb *b, const float *g, LbV l, float *f) {
+/* e: the albedo table, for SPT_LOBE_ANISO */
+SPT_FN float spt_lobe_eval(const SptLb *b, const float *g, const float *e, LbV l, float *f) {
+    if (g[SPT_GR_LOBE] == SPT_LOBE_HAIR) {
+        SptHair h;
+        spt_hair_init(b, g, &h);
+        return spt_hair_eval(&h, l, f);
+    }
     float pdf, voh, x = spt_lobe_value(b, g, l, &pdf, &voh);
     for (int c = 0; c < 3; c++)
         f[c] = x * (g[SPT_GR_LOBE] == SPT_LOBE_ANISO ? lb_schlick(lb_clamp01(b->q.base_color[c]), voh) : b->q.base_color[c]);
+    if (g[SPT_GR_LOBE] == SPT_LOBE_ANISO && l.z > 0.0f) {
+        /* the light that single scattering loses, 1 - E(v), over (1 - E(l)) cos (Kulla and
+         * Conty 2017), with the colour of Schlick's mean over several bounces */
+        const float ax = g[SPT_GR_AX], ay = g[SPT_GR_AY], lost = 1.0f - spt_aniso_albedo(e, ax, ay, b->v);
+        const float mean = spt_aniso_mean(e, ax, ay);
+        float ms = mean < 1.0f ? lost * (1.0f - spt_aniso_albedo(e, ax, ay, l)) / (1.0f - mean) * l.z / SPT_PI : 0.0f;
+        for (int c = 0; c < 3; c++) {
+            float fa = (1.0f + 20.0f * lb_clamp01(b->q.base_color[c])) / 21.0f;
+            f[c] += ms * fa * fa * mean / (1.0f - fa * (1.0f - mean));
+        }
+        pdf = (1.0f - lost) * pdf + lost * l.z / SPT_PI;
+    }
     return pdf;
 }
-SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, float x, float y, LbSample *o) {
+SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, const float *e, float u, float x, float y, float w, LbSample *o) {
     const float lobe = g[SPT_GR_LOBE];
     float sp, cp, r = sqrtf(x), z = sqrtf(fmaxf(0.0f, 1.0f - x));
     lb_sincos_turn(y, &sp, &cp);
@@ -745,7 +899,11 @@ SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, float x, float y, LbSam
         spt_zeltner_ltc(fminf(fmaxf(b->v.z, 1e-4f), 1.0f), fminf(fmaxf(g[SPT_LB_ROUGH], 0.01f), 1.0f), &a, &c);
         float wx = (l.x - l.z * c) / a, wy = l.y / a;
         l = lb_normalize(lb_v(wx * ex - wy * ey, wx * ey + wy * ex, l.z));
-    } else {
+    } else if (lobe == SPT_LOBE_HAIR) {
+        SptHair h;
+        spt_hair_init(b, g, &h);
+        l = spt_hair_draw(&h, u, x, y, w);
+    } else if (u >= 1.0f - spt_aniso_albedo(e, g[SPT_GR_AX], g[SPT_GR_AY], b->v)) {
         /* visible normals (Dupuy and Benyoub 2023): a cap of the sphere around the stretched v */
         const float ax = g[SPT_GR_AX], ay = g[SPT_GR_AY];
         LbV s = lb_normalize(lb_v(ax * b->v.x, ay * b->v.y, b->v.z));
@@ -758,7 +916,7 @@ SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, float x, float y, LbSam
     o->wi = l;
     o->delta = 0;
     o->transmitted = l.z < 0.0f;
-    o->pdf = spt_lobe_eval(b, g, l, o->weight);
+    o->pdf = spt_lobe_eval(b, g, e, l, o->weight);
     if (!(o->pdf > 0.0f)) return 0;
     for (int c = 0; c < 3; c++) o->weight[c] /= o->pdf;
     return 1;
@@ -1142,7 +1300,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const int glass = with_lb == 2 && is_lb && (m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
     const float *lobe = glass && (m->g_flags & SPT_GF_LOBE) && s->rec[i * SPT_GR_N + SPT_GR_LOBE] > 0.0f ? s->rec + i * SPT_GR_N : 0;
     /* thin: light reaches the surface from both sides */
-    const int thin = lobe ? lobe[SPT_GR_LOBE] == SPT_LOBE_TRANSLUCENT : glass && (m->g_flags & SPT_GF_THIN);
+    const int thin = lobe ? lobe[SPT_GR_LOBE] == SPT_LOBE_TRANSLUCENT || lobe[SPT_GR_LOBE] == SPT_LOBE_HAIR : glass && (m->g_flags & SPT_GF_THIN);
     const int inside = glass && !lobe && !thin && (m->g_flags & SPT_GF_GLASS) && cos_front < 0.0f;
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
@@ -1164,7 +1322,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (t[SPT_LB_WAVE + 7] > 0.0f || t[SPT_LB_WAVE + 8] > 0.0f) spt_tri_du(s, tri, du);
         spt_lb_init(t, g, p->mono != 0u, k3, l3, ns, r->dir, du, &lb);
         if (glass) spt_lb_glass(&lb, g, p->mono != 0u, thin);
-        if (lobe && lobe[SPT_GR_LOBE] == SPT_LOBE_ANISO) {
+        if (lobe && lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
             spt_tri_du(s, tri, du);
             spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
             lb.v = lb_normalize(lb_v(-spt_dot(r->dir, lb.tx), -spt_dot(r->dir, lb.ty), -spt_dot(r->dir, ns)));
@@ -1310,15 +1468,16 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (sh->valid) {
             float cos_s = spt_dot(ns, sr->dir);
             LbV wl = lb_v(spt_dot(sr->dir, lb.tx), spt_dot(sr->dir, lb.ty), cos_s);
-            float pb = lobe ? spt_lobe_eval(&lb, lobe, wl, f) : spt_lb_glass_eval(&lb, inside, wl, f);
+            float pb = lobe ? spt_lobe_eval(&lb, lobe, s->tex + m->e_off, wl, f) : spt_lb_glass_eval(&lb, inside, wl, f);
             float w = nee_pdf > 0.0f ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0f;
             for (int j = 0; j < 3; j++) sh->L[j] *= w * SPT_PI * f[j] / fabsf(cos_s);
             if (!(f[0] + f[1] + f[2] > 0.0f)) sh->valid = 0u;
         }
         LbSample b;
         float u = spt_rnd(i, pass, d1, 13u, s->seed), x = spt_rnd(i, pass, d1, 3u, s->seed), y = spt_rnd(i, pass, d1, 4u, s->seed);
-        int ok = lobe ? spt_lobe_draw(&lb, lobe, x, y, &b)
-                      : spt_lb_glass_draw(&lb, inside, u, x, y, spt_rnd(i, pass, d1, 14u, s->seed),
+        float z = spt_rnd(i, pass, d1, 14u, s->seed);
+        int ok = lobe ? spt_lobe_draw(&lb, lobe, s->tex + m->e_off, u, x, y, z, &b)
+                      : spt_lb_glass_draw(&lb, inside, u, x, y, z,
                                           spt_rnd(i, pass, d1, 15u, s->seed), &b);
         if (ok) {
             for (int c = 0; c < 3; c++) wi[c] = b.wi.x * lb.tx[c] + b.wi.y * lb.ty[c] + b.wi.z * ns[c];

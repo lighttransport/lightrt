@@ -77,6 +77,8 @@ typedef struct {
     char **mat_shadernames;
     char **mat_volumenames;
     const char *root_pre;
+    int *copy_of; /* node -> its graph + 1, if it is an instance of a defined node; ncopy long */
+    int ncopy;
 } Builder;
 
 static int add_graph(Builder *b, const char *name) {
@@ -252,8 +254,11 @@ int mtlx_find_material(const MtlxDoc *d, const char *name) {
 
 /* resolve a graph output (graph_id, outname) -> global node id; sub via *sub */
 static int resolve_graph_output(Builder *b, int graph_id, const char *outname, char **sub) {
+    int only = -1, count = 0;
+    for (int i = 0; i < b->nout; i++) if (b->outs[i].graph_id == graph_id) { only = i; count++; }
     for (int i = 0; i < b->nout; i++) {
-        if (b->outs[i].graph_id == graph_id && !strcmp(b->outs[i].name, outname)) {
+        /* a connection may leave out the name of a graph's only output */
+        if (b->outs[i].graph_id == graph_id && (!strcmp(b->outs[i].name, outname) || (!outname[0] && count == 1 && i == only))) {
             if (sub) *sub = b->outs[i].sub;
             return mtlx_find_node(&b->d, graph_id, b->outs[i].nodename);
         }
@@ -387,7 +392,7 @@ static void mtlx_free_contents(MtlxDoc *d);
 static char *shader_ref(const XmlNode *in) {
     const char *graph = xml_attr(in, "nodegraph"), *out = xml_attr(in, "output"), *node = xml_attr(in, "nodename");
     if (node || !graph) return strdup(node ? node : "");
-    if (!out) out = "out";
+    if (!out) out = "";
     size_t n = strlen(graph) + strlen(out) + 2;
     char *s = malloc(n);
     snprintf(s, n, "%s|%s", graph, out);
@@ -436,6 +441,56 @@ static void add_graph_children(Builder *b, const XmlNode *el, int gid, const cha
  * implementation becomes a private copy of that graph. The copy's interface inputs take
  * the instance's inputs, else the definition's defaults; the instance itself turns into a node of
  * category "input", which forwards the graph's output. */
+/* Nodes that MaterialX defines by graphs of its own (libraries/bxdf/usd_preview_surface.mtlx),
+ * which this renderer does not load. Definitions in the document come first. */
+static const char LIBRARY[] = "<materialx version='1.39'>"
+"<nodedef name='ND_UsdUVTexture_23' node='UsdUVTexture'><input name='file' type='filename' value=''/>"
+"<input name='st' type='vector2' defaultgeomprop='UV0'/><input name='wrapS' type='string' value='periodic'/>"
+"<input name='wrapT' type='string' value='periodic'/><input name='fallback' type='color4' value='0, 0, 0, 1'/>"
+"<input name='scale' type='color4' value='1, 1, 1, 1'/><input name='bias' type='color4' value='0, 0, 0, 0'/></nodedef>"
+"<nodegraph name='NG_UsdUVTexture' nodedef='ND_UsdUVTexture_23'><image name='i' type='color4'>"
+"<input name='file' type='filename' interfacename='file'/><input name='default' type='color4' interfacename='fallback'/>"
+"<input name='texcoord' type='vector2' interfacename='st'/><input name='uaddressmode' type='string' interfacename='wrapS'/>"
+"<input name='vaddressmode' type='string' interfacename='wrapT'/></image>"
+"<multiply name='s' type='color4'><input name='in1' type='color4' nodename='i'/><input name='in2' type='color4' interfacename='scale'/></multiply>"
+"<add name='b' type='color4'><input name='in1' type='color4' nodename='s'/><input name='in2' type='color4' interfacename='bias'/></add>"
+"<convert name='c' type='color3'><input name='in' type='color4' nodename='b'/></convert>"
+"<separate4 name='p' type='multioutput'><input name='in' type='color4' nodename='b'/></separate4>"
+"<output name='rgb' type='color3' nodename='c'/><output name='rgba' type='color4' nodename='b'/>"
+"<output name='r' type='float' nodename='p' output='outr'/><output name='g' type='float' nodename='p' output='outg'/>"
+"<output name='b' type='float' nodename='p' output='outb'/><output name='a' type='float' nodename='p' output='outa'/></nodegraph>"
+"<nodedef name='ND_UsdTransform2d' node='UsdTransform2d'><input name='in' type='vector2' value='0, 0'/>"
+"<input name='rotation' type='float' value='0'/><input name='scale' type='vector2' value='1, 1'/>"
+"<input name='translation' type='vector2' value='0, 0'/></nodedef>"
+"<nodegraph name='NG_UsdTransform2d' nodedef='ND_UsdTransform2d'><multiply name='s' type='vector2'>"
+"<input name='in1' type='vector2' interfacename='in'/><input name='in2' type='vector2' interfacename='scale'/></multiply>"
+"<multiply name='m' type='float'><input name='in1' type='float' value='-1'/><input name='in2' type='float' interfacename='rotation'/></multiply>"
+"<rotate2d name='r' type='vector2'><input name='in' type='vector2' nodename='s'/><input name='amount' type='float' nodename='m'/></rotate2d>"
+"<add name='t' type='vector2'><input name='in1' type='vector2' nodename='r'/><input name='in2' type='vector2' interfacename='translation'/></add>"
+"<output name='out' type='vector2' nodename='t'/></nodegraph></materialx>";
+
+/* A primvar that holds the texture coordinates, by the names exporters give it, else the fallback. */
+static void usd_primvar(MtlxNode *n) {
+    const MtlxInput *var = NULL, *fallback = NULL;
+    for (int i = 0; i < n->ninput; i++) {
+        if (!strcmp(n->inputs[i].name, "varname")) var = &n->inputs[i];
+        if (!strcmp(n->inputs[i].name, "fallback")) fallback = &n->inputs[i];
+    }
+    const char *v = var && var->value.s ? var->value.s : "";
+    const int uv = n->type == MV_VEC2 && (!strcmp(v, "st") || !strcmp(v, "st0") || !strcmp(v, "uv") || !strcmp(v, "uv0") ||
+                                          !strcmp(v, "UVMap") || !strcmp(v, "UV0") || !strcmp(v, "map1"));
+    if (!uv) fprintf(stderr, "mtlx: warning: primvar '%s' is not available; its fallback is used\n", v);
+    free(n->category);
+    n->category = strdup(uv ? "texcoord" : "constant");
+    for (int i = 0; i < n->ninput; i++) {
+        MtlxInput *in = &n->inputs[i];
+        const int keep = !uv && in == fallback;
+        free(in->name);
+        in->name = strdup(keep ? "value" : "_");
+        if (uv) { in->has_connection = 0; free(in->src_output); in->src_output = NULL; }
+    }
+}
+
 static const XmlNode *custom_nodedef(const XmlNode *mx, const MtlxNode *n) {
     for (int i = 0; i < mx->nchild; i++) {
         const XmlNode *d = &mx->children[i];
@@ -443,7 +498,7 @@ static const XmlNode *custom_nodedef(const XmlNode *mx, const MtlxNode *n) {
         if (strcmp(d->tag, "nodedef") || !name || !node || strcmp(node, n->category)) continue;
         if (n->nodedef) {
             if (!strcmp(n->nodedef, name)) return d;
-            continue;
+            if (strcmp(n->category, "UsdUVTexture")) continue; /* older versions have the same inputs */
         }
         /* overloads: the first with the instance's inputs */
         int match = 1;
@@ -474,18 +529,20 @@ static const XmlNode *custom_graph(const XmlNode *mx, const char *def) {
     }
     return NULL;
 }
-static void expand_custom_nodes(Builder *b, const XmlNode *mx) {
+static void expand_custom_nodes(Builder *b, const XmlNode *document, const XmlNode *library) {
     enum { MAX_NODES = 1 << 16 }; /* a definition that contains itself never ends */
     for (int i = 0; i < b->d.nnode && b->d.nnode < MAX_NODES; i++) {
         const MtlxNode *n = &b->d.nodes[i];
         if (!strcmp(n->category, "input")) continue;
-        const XmlNode *def = custom_nodedef(mx, n);
+        if (!strcmp(n->category, "UsdPrimvarReader")) { usd_primvar(&b->d.nodes[i]); continue; }
+        const XmlNode *mx = document, *def = custom_nodedef(mx, n);
+        if (!def && library) def = custom_nodedef(mx = library, n);
         const XmlNode *graph = def ? custom_graph(mx, xml_attr(def, "name")) : NULL;
         const char *out = NULL;
         int nout = 0;
         for (int k = 0; graph && k < graph->nchild; k++)
-            if (!strcmp(graph->children[k].tag, "output")) { out = xml_attr(&graph->children[k], "name"); nout++; }
-        if (nout != 1 || !out) continue; /* several outputs: stays an unknown node */
+            if (!strcmp(graph->children[k].tag, "output") && nout++ == 0) out = xml_attr(&graph->children[k], "name");
+        if (!out) continue;
         char name[48];
         snprintf(name, sizeof name, "__mtlx_instance_%d", i);
         int gid = add_graph(b, name), scope = n->graph_id;
@@ -536,6 +593,11 @@ static void expand_custom_nodes(Builder *b, const XmlNode *mx) {
             one.children = &graph->children[k];
             one.nchild = 1;
             if (strcmp(graph->children[k].tag, "input")) add_graph_children(b, &one, gid, pre);
+        }
+        if (nout > 1) { /* pass B connects the other outputs */
+            b->copy_of = realloc(b->copy_of, sizeof(int) * (size_t)(i + 1));
+            while (b->ncopy <= i) b->copy_of[b->ncopy++] = 0;
+            b->copy_of[i] = gid + 1;
         }
         MtlxNode *inst = &b->d.nodes[i];
         for (int j = 0; j < inst->ninput; j++) {
@@ -646,7 +708,9 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
         }
     }
 
-    expand_custom_nodes(&b, mx);
+    XmlNode *library = xml_parse_memory(LIBRARY, sizeof LIBRARY - 1);
+    expand_custom_nodes(&b, mx, library ? xml_child(library, "materialx") : NULL);
+    if (library) xml_free(library);
 
     /* Bind every input a standard-library definition declares but the
      * instance omits to the definition's default value. */
@@ -656,6 +720,7 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
             free(b.outs[i].name); free(b.outs[i].nodename); free(b.outs[i].sub);
         }
         free(b.outs);
+        free(b.copy_of);
         for (int i = 0; i < b.d.nmat; i++) {
             free(b.mat_shadernames[i]); free(b.mat_volumenames[i]);
         }
@@ -683,6 +748,11 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
                 char *sub = NULL;
                 if (sep) { *sep = '\0'; if (sep[1]) sub = sep + 1; }
                 int nid = mtlx_find_node(&b.d, scope, enc + 2);
+                if (nid >= 0 && nid < b.ncopy && b.copy_of[nid] && sub) {
+                    char *inner = NULL;
+                    int to = resolve_graph_output(&b, b.copy_of[nid] - 1, sub, &inner);
+                    if (to >= 0) { nid = to; sub = inner; }
+                }
                 in->src_node = nid;
                 char *subdup = sub ? strdup(sub) : NULL;
                 free(in->src_output);
@@ -721,6 +791,7 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
                 free(in->value.s);
                 in->value = from->inputs[0].value;
                 in->value.s = strdup(in->value.s);
+                in->colorspace_srgb |= from->inputs[0].colorspace_srgb;
                 in->has_value = 1;
                 in->has_connection = 0;
                 in->src_node = -1;
@@ -740,6 +811,7 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
     /* free pending output records */
     for (int i = 0; i < b.nout; i++) { free(b.outs[i].name); free(b.outs[i].nodename); free(b.outs[i].sub); }
     free(b.outs);
+    free(b.copy_of);
 
     const char *cs = xml_attr(mx, "colorspace");
     b.d.doc_colorspace_srgb = (cs && strstr(cs, "srgb")) ? 1 : 0;

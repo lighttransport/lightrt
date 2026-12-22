@@ -372,9 +372,17 @@ Supported nodes: images (`image`, `tiledimage`, `hextiledimage`, `gltf_image`,
 spectral textures), `normalmap`, geometry, math, matrices, conditionals, mixing
 and compositing, colour and channel nodes, ramps, splits, shape patterns and all
 noises. A node defined by a `nodedef` in the document with a `nodegraph` is
-replaced by a copy of that graph, also inside other such nodes; one with several
-outputs is not supported. Anything else stops with an error that names the node, such as hair,
+replaced by a copy of that graph, also inside other such nodes. `UsdUVTexture`,
+`UsdTransform2d` and `UsdPrimvarReader` are built in the same way; the only primvar is
+the texture coordinates, under their usual names (`st`, `uv`, `UVMap`, ...), and others
+read as their fallback with a warning. `randomfloat` and `randomcolor` are supported.
+Anything else stops with an error that names the node, such as `flake3d`, `blackbody`,
 `hextilednormalmap` and UDIMs.
+
+`surface_unlit` is a black surface that emits; its transmission and opacity are ignored
+with a warning. A `mix` of whole surfaces, also nested, draws one of the two at every hit
+and emits their weighted mean. Thin and thick glass cannot be mixed, nor can the
+`lightbsdf_*` surfaces.
 
 ### BSDF graphs
 
@@ -388,19 +396,28 @@ may also be the output of a `nodegraph`.
 
 - LightBSDF's own rule shares the energy between layers, not MaterialX's
   albedo scaling, so layered materials differ slightly from other renderers.
-- Three lobes are evaluated by MaterialX's formulas, since LightBSDF lacks them:
+- Four lobes are evaluated by MaterialX's formulas, since LightBSDF lacks them:
   `translucent_bsdf` (light samples come from both sides), `sheen_bsdf` in both
-  modes, and a `conductor_bsdf` with two roughness values. The last one scatters
-  once, so it loses light when rough (up to 43 % at widths 0.15 and 0.9), and its
-  axes are the uv directions.
+  modes, a `conductor_bsdf` with two roughness values, and `chiang_hair_bsdf`.
+- The axes of a metal with two roughness values are the uv directions. MaterialX's formula
+  scatters once and loses up to 43 % of the light (widths 0.15 and 0.9); a reciprocal
+  term with a table of albedos, built at load, returns it (Kulla and Conty 2017). A white
+  metal returns 99.1 % on average over 40000 random widths and views, less than 97 % in
+  0.4 % of them (near-mirrors seen edge-on, 91 % at worst): the table is 0.011 too high on purpose,
+  so that no metal returns more than it receives.
+- Hair is a whole fibre seen from afar: light passes through the surface, so it suits
+  ribbons, not closed tubes, whose far wall would scatter it again. The fibre is the
+  texture's u direction; another `curve_direction` is ignored with a warning. A fibre
+  that absorbs nothing returns all the light. MaterialX's GLSL divides by a further π, which its
+  source marks as a deviation from the specification, and is darker by that factor.
 - What lies below a sheen gets 1 − albedo(view), as in MaterialX: this is not
   reciprocal. The Conty-Kulla albedo is a fit that is up to 6 % too low in the
   tested cases, so that mode can return slightly more light than arrives.
 - Ignored with a warning: thin film, diffuse roughness, sheen below another layer,
   anisotropic roughness of a dielectric or below a layer, the subsurface radius, the tint of a dielectric reflection, opacity.
 - Errors: more than two dielectrics over a body, more than 16 stacks, a
-  multiplied BSDF on top of a layer, a coloured or translucent one below it, and
-  hair.
+  multiplied BSDF on top of a layer, a coloured, translucent or hair one below it,
+  and `generalized_schlick_edf`.
 
 ### Textured emission
 
@@ -665,8 +682,8 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     must not exceed 1, and the sun must appear in a mirror. Worst error 0.13 %.
     Reusing a random number, giving the mirror a MIS weight, or missing the sun
     each makes it fail.
-    `spectral_pt --check-lobes` does the same for the translucent, sheen and
-    anisotropic lobes of BSDF graphs, under a sky on both sides; worst error 0.06 %.
+    `spectral_pt --check-lobes` does the same for the translucent, sheen,
+    anisotropic and hair lobes of BSDF graphs, under a sky on both sides; worst error 0.15 %.
 17. LightBSDF images: `scripts/check_lb_mtlx.py` renders eleven materials between
     a bright and a dark wall here and with `mtlxrender --spectral` (set
     `MTLXRENDER`). 16×16-pixel blocks agree within 0.75 % RMS at 256 samples
@@ -711,6 +728,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     checkered lamp of two sizes, and again with the lamp built from tiles of
     constant emission: means within 0.5 %, and on 16×16 blocks no further apart
     than two images of the tiles with different seeds.
+27. Surface nodes: `scripts/check_surface_nodes.py`. USD texture nodes, an unlit
+    surface and a connection without an output name equal the same material
+    written out, bit for bit; `randomcolor` and the hair nodes equal constants
+    computed in Python (1e-7); three mixes of surfaces equal the weighted sums of their
+    parts (mean within 0.4 %, 8×8 blocks within 2 %). CUDA and Vulkan match the CPU on
+    hair and on a mix with glass (rel RMSE < 1e-2).
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

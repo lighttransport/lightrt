@@ -420,7 +420,7 @@ uint g_rec = 0xFFFFFFFFu;
 #define rec3(k) vec3(REC[g_rec + (k)], REC[g_rec + (k) + 1u], REC[g_rec + (k) + 2u])
 #define lbf(k) (HAS_REC ? REC[g_rec + (k)] : tex(mats(mb + 19u) + (k)))
 #define lbf3(k) vec3(lbf(k), lbf(k + 1u), lbf(k + 2u))
-struct Lb { LbsParams p; LbParams q; LbsWave w; vec3 nm, tx, ty, ns, v; };
+struct Lb { LbsParams p; LbParams q; LbsWave w; vec3 nm, tx, ty, ns, v; bool one; };
 
 // turn the frame about ns so that tx is the brush direction (spt_lb_brush, spt_tri_du)
 void lb_brush(vec3 ns, vec3 du, float turns, inout vec3 tx, inout vec3 ty) {
@@ -486,6 +486,7 @@ void lb_glass(inout Lb b, bool one_wl, bool thin) {
     b.q.transmission_color = one_wl ? tc.xxx : tc;
     b.q.thin_walled = thin;
     b.q.compensate = true;
+    b.one = one_wl;
 }
 
 float lb_glass_eval(Lb b, bool inside, vec3 wi, out vec3 f) { // wi in the viewer's frame
@@ -509,9 +510,115 @@ vec2 zeltner_ltc(float x, float y) {
 float aniso_len(vec2 a, vec3 w) { return 0.5 * sqrt(a.x * a.x * w.x * w.x + a.y * a.y * w.y * w.y + w.z * w.z); }
 float lobe_rough(float lo) { return clamp(REC[g_rec + 1u], lo, 1.0); }
 vec2 lobe_az(vec3 v) { float t = sqrt(v.x * v.x + v.y * v.y); return t > 1e-6 ? v.xy / t : vec2(1.0, 0.0); }
+// spt_aniso_albedo and spt_aniso_mean: the table is at tex(g_alb)
+const int AE_Z = 16, AE_P = 3, AE_A = 8;
+uint g_alb;
+float aniso_albedo(vec2 a, vec3 w) {
+    vec3 s = vec3(abs(a * w.xy), max(w.z, 0.0));
+    vec4 q = vec4(s.z / sqrt(dot(s, s) + 1e-20) * float(AE_Z - 1), atan(s.y, s.x + 1e-20) * (2.0 / PI) * float(AE_P - 1),
+                  min(a, vec2(1.0)) * float(AE_A - 1));
+    const ivec4 n = ivec4(AE_Z, AE_P, AE_A, AE_A);
+    ivec4 k = min(ivec4(q), n - 2);
+    q -= vec4(k);
+    float r = 0.0;
+    for (int c = 0; c < 16; ++c) {
+        ivec4 up = ivec4(c, c >> 1, c >> 2, c >> 3) & 1;
+        vec4 t = mix(1.0 - q, q, vec4(up));
+        k += up;
+        r += t.x * t.y * t.z * t.w * tex(g_alb + uint(((k.x * n.y + k.y) * n.z + k.z) * n.w + k.w));
+        k -= up;
+    }
+    return min(r, 1.0);
+}
+float aniso_mean(vec2 a) {
+    a = min(a, vec2(1.0)) * float(AE_A - 1);
+    ivec2 k = min(ivec2(a), ivec2(AE_A - 2));
+    a -= vec2(k);
+    uint e = g_alb + uint(AE_Z * AE_P * AE_A * AE_A + k.x * AE_A + k.y);
+    return mix(mix(tex(e), tex(e + 1u), a.y), mix(tex(e + uint(AE_A)), tex(e + uint(AE_A) + 1u), a.y), a.x);
+}
+
+// SPT_LOBE_HAIR: spt_hair_*
+float hair_log_i0(float x) {
+    if (x > 12.0) return x - 0.5 * log(2.0 * PI * x) + log(1.0 + (0.125 + 0.0703125 / x) / x);
+    float t = 1.0, s = 1.0;
+    for (int k = 1; k <= 20; ++k) { t *= 0.25 * x * x / float(k * k); s += t; }
+    return log(s);
+}
+float hair_m(float si, float ci, float so, float co, float v) {
+    float r = 1.0 / v;
+    return exp(hair_log_i0(abs(ci * co) * r) - si * so * r - r - log(v * (1.0 - exp(-2.0 * r))));
+}
+float hair_cdf(float x, float s) { return 1.0 / (1.0 + exp(-x / s)); }
+float hair_n(float d, float s) {
+    d -= 2.0 * PI * floor(d / (2.0 * PI) + 0.5);
+    float f = exp(-abs(d) / s);
+    return f / (s * (1.0 + f) * (1.0 + f)) / (2.0 * hair_cdf(PI, s) - 1.0);
+}
+struct Hair { float so, co, az; vec3 phi, v, s, st, ct; vec3 a[4]; vec4 pick; };
+Hair hair_init(Lb b) {
+    Hair h;
+    h.so = clamp(b.v.x, -1.0, 1.0);
+    h.co = sqrt(max(0.0, 1.0 - h.so * h.so));
+    h.az = atan(b.v.z, b.v.y);
+    float go = h.az - 0.5 * PI, eta = max(REC[g_rec + 3u], 1.0001);
+    float ep = sqrt(max(eta * eta - h.so * h.so, 0.0)) / max(h.co, 1e-6);
+    float sg = clamp(sin(go) / ep, -1.0, 1.0), gt = asin(sg);
+    float len = 2.0 * sqrt(1.0 - sg * sg) / sqrt(1.0 - h.so * h.so / (eta * eta));
+    float f = fresnel(h.co * cos(go), 1.0, eta), tilt = (REC[g_rec + SPT_GR_HAIR_TILT] - 0.5) * PI;
+    vec3 p = vec3(0.0, 1.0, 2.0), m = (2.0 - 3.0 * p) * tilt;
+    h.phi = 2.0 * p * gt - 2.0 * go + p * PI;
+    h.v = clamp(vec3(REC[g_rec + SPT_GR_AX], REC[g_rec + 1u], REC[g_rec + SPT_GR_TDEPTH]), 0.001, 1.0);
+    h.s = 0.626657 * clamp(vec3(REC[g_rec + SPT_GR_AY], REC[g_rec + 11u], REC[g_rec + SPT_GR_TSCAT]), 0.001, 1.0);
+    h.st = sin(m);
+    h.ct = cos(m);
+    vec3 t = rec3(SPT_GR_HAIR_T), tt = rec3(SPT_GR_HAIR_TT), trt = rec3(SPT_GR_HAIR_TRT);
+    if (b.one) { t = t.xxx; tt = tt.xxx; trt = trt.xxx; }
+    t = pow(clamp(t, 1e-6, 1.0), vec3(len));
+    vec3 a1 = (1.0 - f) * (1.0 - f) * t;
+    h.a[0] = f * b.q.base_color;
+    h.a[1] = a1 * tt;
+    h.a[2] = a1 * t * f * trt;
+    h.a[3] = a1 * t * f * t * f / max(1.0 - t * f, vec3(1e-6)) * trt;
+    for (int k = 0; k < 4; ++k) h.pick[k] = h.a[k].x + h.a[k].y + h.a[k].z;
+    float sum = h.pick.x + h.pick.y + h.pick.z + h.pick.w;
+    h.pick = sum > 0.0 ? h.pick / sum : vec4(0.0);
+    return h;
+}
+float hair_eval(Hair h, vec3 l, out vec3 f) {
+    float si = clamp(l.x, -1.0, 1.0), ci = sqrt(max(0.0, 1.0 - si * si)), phi = atan(l.z, l.y) - h.az, pdf = 0.0;
+    f = vec3(0.0);
+    for (int p = 0; p < 4; ++p) {
+        const int k = min(p, 2);
+        float n = p < 3 ? hair_n(phi - h.phi[k], h.s[k]) : 0.5 / PI;
+        float st = p < 3 ? h.st[k] : 0.0, ct = p < 3 ? h.ct[k] : 1.0;
+        float m = hair_m(si * ct + ci * st, ci * ct - si * st, h.so, h.co, h.v[k]);
+        pdf += h.pick[p] * n * (st == 0.0 ? m : hair_m(si, ci, h.so * ct + h.co * st, h.co * ct - h.so * st, h.v[k]));
+        f += m * n * h.a[p];
+    }
+    return pdf;
+}
+vec3 hair_draw(Hair h, vec4 u) {
+    int p = 0;
+    while (p < 3 && u.x >= h.pick[p]) u.x -= h.pick[p++];
+    const int k = min(p, 2);
+    float st = p < 3 ? h.st[k] : 0.0, ct = p < 3 ? h.ct[k] : 1.0, v = h.v[k];
+    float so = h.so * ct + h.co * st, co = abs(h.co * ct - h.so * st), sp, cp;
+    float c = clamp(1.0 + v * log(max(u.y + (1.0 - u.y) * exp(-2.0 / v), 1e-30)), -1.0, 1.0);
+    lb_sincos_turn(u.z, sp, cp);
+    float si = clamp(sqrt(max(0.0, 1.0 - c * c)) * cp * co - c * so, -1.0, 1.0), phi = 2.0 * PI * u.w;
+    if (p < 3) {
+        float s = h.s[k], lo = hair_cdf(-PI, s), q = clamp(lo + u.w * (1.0 - 2.0 * lo), 1e-7, 0.9999999);
+        phi = h.phi[k] + clamp(-s * log(1.0 / q - 1.0), -PI, PI);
+    }
+    float ci = sqrt(max(0.0, 1.0 - si * si));
+    return vec3(si, ci * cos(h.az + phi), ci * sin(h.az + phi));
+}
+
 float lobe_eval(Lb b, vec3 l, out vec3 f) {
     const float kind = REC[g_rec + SPT_GR_LOBE], nv = clamp(b.v.z, 1e-4, 1.0);
     f = vec3(0.0);
+    if (kind == SPT_LOBE_HAIR) return hair_eval(hair_init(b), l, f);
     float pdf = 0.0;
     if (kind == SPT_LOBE_TRANSLUCENT) {
         pdf = max(-l.z, 0.0) / PI;
@@ -539,10 +646,16 @@ float lobe_eval(Lb b, vec3 l, out vec3 f) {
     float D = 1.0 / (PI * a.x * a.y * d * d), sv = aniso_len(a, b.v), sl = aniso_len(a, l);
     float voh = clamp(lb_dot(b.v, h), 0.0, 1.0), x = D * l.z / (4.0 * (b.v.z * sl + l.z * sv));
     for (int c = 0; c < 3; ++c) f[c] = x * lb_schlick(lb_clamp01(b.q.base_color[c]), voh);
-    return D / (4.0 * (sv + 0.5 * b.v.z));
+    float lost = 1.0 - aniso_albedo(a, b.v), mean = aniso_mean(a);
+    if (mean < 1.0) {
+        vec3 fa = (1.0 + 20.0 * clamp(b.q.base_color, 0.0, 1.0)) / 21.0;
+        f += lost * (1.0 - aniso_albedo(a, l)) / (1.0 - mean) * l.z / PI * fa * fa * mean / (1.0 - fa * (1.0 - mean));
+    }
+    return (1.0 - lost) * D / (4.0 * (sv + 0.5 * b.v.z)) + lost * l.z / PI;
 }
-bool lobe_draw(Lb b, float x, float y, out vec3 l, out vec3 weight, out float pdf) {
+bool lobe_draw(Lb b, vec4 u, out vec3 l, out vec3 weight, out float pdf) {
     const float kind = REC[g_rec + SPT_GR_LOBE];
+    const float x = u.y, y = u.z;
     float sp, cp, r = sqrt(x), z = sqrt(max(0.0, 1.0 - x));
     lb_sincos_turn(y, sp, cp);
     l = vec3(r * cp, r * sp, z);
@@ -554,7 +667,8 @@ bool lobe_draw(Lb b, float x, float y, out vec3 l, out vec3 weight, out float pd
         vec2 e = lobe_az(b.v), m = zeltner_ltc(clamp(b.v.z, 1e-4, 1.0), lobe_rough(0.01));
         vec2 w = vec2(l.x - l.z * m.y, l.y) / m.x;
         l = lb_normalize(vec3(w.x * e.x - w.y * e.y, w.x * e.y + w.y * e.x, l.z));
-    } else {
+    } else if (kind == SPT_LOBE_HAIR) l = hair_draw(hair_init(b), u);
+    else if (u.x >= 1.0 - aniso_albedo(vec2(REC[g_rec + SPT_GR_AX], REC[g_rec + SPT_GR_AY]), b.v)) {
         const vec2 a = vec2(REC[g_rec + SPT_GR_AX], REC[g_rec + SPT_GR_AY]);
         vec3 s = lb_normalize(vec3(a * b.v.xy, b.v.z));
         z = (1.0 - x) * (1.0 + s.z) - s.z;
@@ -874,7 +988,7 @@ void shade(uint i) {
     const bool glass = GLASS && is_lb && (gf & (SPT_GF_GLASS | SPT_GF_LOBE)) != 0u;
     const float kind = glass && (gf & SPT_GF_LOBE) != 0u ? REC[i * SPT_GR_N + SPT_GR_LOBE] : 0.0;
     const bool lobe = kind > 0.0; // thin: light reaches the surface from both sides
-    const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT : glass && (gf & SPT_GF_THIN) != 0u;
+    const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : glass && (gf & SPT_GF_THIN) != 0u;
     const bool inside = glass && !lobe && !thin && (gf & SPT_GF_GLASS) != 0u && cos_front < 0.0;
     if (is_lb) {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
@@ -890,7 +1004,8 @@ void shade(uint i) {
         bool mono = P[i].mono != 0u;
         lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir, tri);
         if (glass) lb_glass(lbs, mono, thin);
-        if (lobe && kind == SPT_LOBE_ANISO) {
+        g_alb = mats(mb + 17u);
+        if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
             lbs.v = lb_normalize(-vec3(dot(rdir, lbs.tx), dot(rdir, lbs.ty), dot(rdir, ns)));
         }
@@ -1037,7 +1152,7 @@ void shade(uint i) {
         float lpdf;
         bool crossed, delta;
         bool ok;
-        if (lobe) { ok = lobe_draw(lbs, u.y, u.z, l, weight, lpdf); delta = false; }
+        if (lobe) { ok = lobe_draw(lbs, u, l, weight, lpdf); delta = false; }
         else ok = lb_sample_mode(lbs.q, true, inside ? vec3(lbs.v.xy, -lbs.v.z) : lbs.v, u,
                                  uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, lpdf, crossed, delta);
         if (inside) l.z = -l.z;
