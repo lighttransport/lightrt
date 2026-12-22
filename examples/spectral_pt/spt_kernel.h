@@ -23,11 +23,11 @@
  * is either the boundary or nothing, i.e. a scattering event). Distances are
  * sampled from one hero lane's sigma_t, chosen uniformly, and weighted by the
  * balance heuristic over the lanes (spectral MIS). Light leaving the medium
- * is Fresnel-weighted at its actual angle and then leaves diffusely, so the
- * exit point gets next-event estimation like a Lambertian surface of
- * reflectance = the boundary-layer transmittance. Light that has crossed the
- * interface inward is either scattered back by the boundary layer (a
- * Lambertian reflection of reflectance br) or transmitted into the medium
+ * is Fresnel-weighted at its actual angle and then leaves by spt_exit_lobe,
+ * whatever its direction inside, so the exit point gets next-event estimation;
+ * the boundary layer's transmittance multiplies it. Light that has crossed the
+ * interface inward is either scattered back by the boundary layer (by
+ * the same lobe, reflectance br) or transmitted into the medium
  * (times bt), chosen with probability pr = mean(br / (br + bt)).
  */
 #ifndef SPECTRAL_PT_KERNEL_H_
