@@ -439,7 +439,7 @@ void shade(uint i) {
             // rough internal reflection with probability F G1, as spt_kernel.h
             vec3 wl;
             float gw = ggx_sample(alpha_m, 1.0 / matf(mm + 11u), -ns, -rdir,
-                                  rnd(i, pass_, d1, 3u), rnd(i, pass_, d1, 4u), wl);
+                                  rnd(i, pass_, d1, 11u), rnd(i, pass_, d1, 12u), wl);
             if (u9 < gw && dot(wl, no) < 0.0) {
                 set_ray(nr, sb.p - no * medium_eps(mm, lam), wl, 0.0, flight(mm, lam, u0, u7));
                 store_ray(i, nr);

@@ -574,12 +574,14 @@ SPT_FN void spt_k_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays
              * index 1 / eta (total internal reflection included); otherwise
              * leave. Every weight is 1, so the walk's many boundary hits add
              * no variance, and reflection plus exit conserve energy exactly.
-             * A reflection the geometric normal would send out leaves */
+             * A reflection the geometric normal would send out leaves.
+             * Dims 11, 12 are its own: 3, 4 drive the exit bounce below,
+             * which this sample's outcome would otherwise bias (check 14) */
             float nsi[3], wvi[3], wl[3];
             for (int c = 0; c < 3; c++) { nsi[c] = -ns[c]; wvi[c] = -r->dir[c]; }
             float gw = spt_ggx_sample(mm->alpha, 1.0f / mm->eta, nsi, wvi,
-                                      spt_rnd(i, pass, d1, 3u, s->seed),
-                                      spt_rnd(i, pass, d1, 4u, s->seed), wl);
+                                      spt_rnd(i, pass, d1, 11u, s->seed),
+                                      spt_rnd(i, pass, d1, 12u, s->seed), wl);
             if (u9 < gw && spt_dot(wl, no) < 0.0f) {
                 float o[3], em = spt_medium_eps(s, mm, p->lam);
                 for (int c = 0; c < 3; c++) o[c] = sb.p[c] - no[c] * em;

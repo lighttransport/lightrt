@@ -561,6 +561,73 @@ static int check_btdf(void) {
     return ok ? 0 : 1;
 }
 
+/* --check-exit: the direction in which light leaves a rough medium. Runs the
+ * shading kernel itself (spt_k_shade) on paths that hit the boundary of a
+ * lossless medium from inside, and bins the next ray of those that leave into
+ * 10 equal-probability cosine cells x 8 azimuths of the lobe its pdf_bsdf
+ * claims (cosine). The internal microfacet sample decides whether a path
+ * leaves, so any random number it shares with the exit bounce shows up here;
+ * a furnace cannot see it. Chi^2 must stay within 5 sigma of its mean. */
+static int check_exit(void) {
+    enum { N = 1 << 21, NC = 10, NP = 8 };
+    static float verts[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0}, uvs[6], nrm[9], tex[2 * SPT_NB];
+    static uint32_t mat[1];
+    static float tri_light[1] = {-1.0f};
+    for (int i = 0; i < SPT_NB; i++) tex[SPT_NB + i] = 1.0f; /* sigma 0, then boundary 1 */
+    const double alphas[3] = {0.1, 0.3, 0.6}, cvs[4] = {0.95, 0.7, 0.5, 0.2};
+    int ok = 1;
+    for (int ia = 0; ia < 3; ia++)
+        for (int ic = 0; ic < 4; ic++) {
+            SptMatK m;
+            memset(&m, 0, sizeof m);
+            m.sss = 1u;
+            m.eta = 1.4f;
+            m.alpha = (float)alphas[ia];
+            m.bt_off = SPT_NB;
+            m.bt_wh = m.br_wh = 1u | 1u << 16;
+            SptKScene s;
+            memset(&s, 0, sizeof s);
+            s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m;
+            s.tex = tex; s.tri_light = tri_light; s.eps = 1e-4f; s.seed = 0u;
+            s.spp = 1u; s.max_depth = 8u;
+            double cv = cvs[ic], sv = sqrt(1.0 - cv * cv);
+            static double cell[NC * NP];
+            memset(cell, 0, sizeof cell);
+            double nout = 0.0, mu = 0.0;
+            #pragma omp parallel for reduction(+ : nout, mu, cell[:NC * NP])
+            for (int i = 0; i < N; i++) {
+                SptPath p;
+                memset(&p, 0, sizeof p);
+                for (int j = 0; j < SPT_NLAMBDA; j++) { p.T[j] = 1.0f; p.lam[j] = 550.0f; }
+                p.alive = 1u;
+                p.medium = 1u;
+                SptRay r = {{0, 0, -1}, 0, {(float)sv, 0, (float)cv}, 1e30f}, sr;
+                SptHit h = {1.0f, 0.25f, 0.25f, 0u};
+                SptShadow sh;
+                p.sample = (uint32_t)i; /* pixel 0, one sample each */
+                spt_k_shade(&s, 0u, &p, &r, &h, &sr, &sh, NULL, NULL, NULL);
+                if (p.medium || !p.alive) continue; /* reflected back in */
+                double c = r.dir[2], ph = atan2((double)r.dir[1], (double)r.dir[0]);
+                if (ph < 0.0) ph += 2.0 * SPT_PI;
+                int bc = (int)(c * c * NC), bp = (int)(ph / (2.0 * SPT_PI) * NP);
+                if (bc >= NC) bc = NC - 1;
+                if (bp >= NP) bp = NP - 1;
+                cell[bc * NP + bp] += 1.0;
+                nout += 1.0;
+                mu += c;
+            }
+            double chi = 0.0, e = nout / (NC * NP);
+            for (int b = 0; b < NC * NP; b++) chi += (cell[b] - e) * (cell[b] - e) / e;
+            int dof = NC * NP - 1, pass = nout > 0.0 && chi < dof + 5.0 * sqrt(2.0 * dof);
+            ok = ok && pass;
+            printf("    alpha %.1f cos_i %.2f: exits %.4f, mean cos %.4f (lobe 0.6667), "
+                   "chi2/dof %.2f%s\n", alphas[ia], cv, nout / N, mu / nout, chi / dof,
+                   pass ? "" : "  FAIL");
+        }
+    printf("check-exit: %s\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 static int diff_exr(const char *a, const char *b, double tol) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
@@ -603,6 +670,7 @@ static int diff_exr(const char *a, const char *b, double tol) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-btdf") == 0) return check_btdf();
+    if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
         double tol = 1e-2;
         if (argc == 5) {

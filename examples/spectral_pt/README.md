@@ -443,6 +443,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     `spt_ggx_sample` at relative index 1/1.4 (reflection from inside, with
     total internal reflection) against Walter's BRDF: L1 ≤ 1.1 %, albedo
     within 0.06 %.
+14. Rough exit direction: `spectral_pt --check-exit` runs `spt_k_shade` on
+    2²¹ paths that reach a rough boundary from inside (α 0.1, 0.3 and 0.6, four
+    incidence angles) and bins the directions that leave into 10 × 8 cells of
+    equal probability; χ² must stay within 5σ. It caught the internal
+    microfacet sample sharing its random numbers with the exit bounce, which
+    a furnace cannot see: χ²/dof was 17 to 13,000, and is about 1 now.
 
 ## Vulkan validation
 

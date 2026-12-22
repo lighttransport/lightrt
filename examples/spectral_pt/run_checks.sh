@@ -239,4 +239,7 @@ fi
 # 13. rough transmission lobe: spt_ggx_refract's weighted samples against
 #    Walter's analytic BTDF per (theta, phi) cell (spectral_pt --check-btdf)
 "$BIN" --check-btdf
+# 14. rough exit direction: light leaving a rough medium must follow the lobe
+#    its pdf claims (spectral_pt --check-exit runs the shading kernel)
+"$BIN" --check-exit
 echo "all checks passed"
