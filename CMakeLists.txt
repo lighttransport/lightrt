@@ -263,6 +263,11 @@ if(BUILD_TESTING)
         target_link_libraries(lightrt_ribbon_kernel_test m)
     endif()
     add_test(NAME lightrt_ribbon_kernel_test COMMAND lightrt_ribbon_kernel_test)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME lightrt_ribbon_glsl_constants COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ribbon_glsl.py)
+    endif()
 
     # Planar-quad + solid-tetra primitive self-test
     add_executable(lightrt_c_quadtetra_test
@@ -322,6 +327,33 @@ if(BUILD_TESTING)
             target_link_libraries(lightrt_c_vk_test m)
         endif()
         add_test(NAME lightrt_c_vk_test COMMAND lightrt_c_vk_test)
+
+        # Ribbon GLSL port against the C header on the same rays. With a glslang
+        # it runs the shader as it is now, else the checked-in SPIR-V.
+        add_executable(lightrt_ribbon_vk_test lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c
+            tests/test_lightrt_ribbon_vk.c)
+        target_include_directories(lightrt_ribbon_vk_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(lightrt_ribbon_vk_test ${CMAKE_DL_LIBS})
+        if(Threads_FOUND)
+            target_link_libraries(lightrt_ribbon_vk_test Threads::Threads)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(lightrt_ribbon_vk_test m)
+        endif()
+        find_program(LIGHTRT_GLSLANG glslangValidator)
+        set(_ribbon_spv)
+        if(LIGHTRT_GLSLANG)
+            set(_ribbon_spv ${CMAKE_CURRENT_BINARY_DIR}/ribbon_vk_test.spv)
+            add_custom_command(TARGET lightrt_ribbon_vk_test POST_BUILD
+                COMMAND ${LIGHTRT_GLSLANG} -V --target-env vulkan1.2 -I${CMAKE_CURRENT_SOURCE_DIR}
+                    -o ${_ribbon_spv} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ribbon_vk_test.comp)
+            set_property(TARGET lightrt_ribbon_vk_test APPEND PROPERTY LINK_DEPENDS
+                ${CMAKE_CURRENT_SOURCE_DIR}/vk/shaders/ribbon_kernel.glsl
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/ribbon_vk_test.comp)
+        endif()
+        add_test(NAME lightrt_ribbon_vk_test COMMAND lightrt_ribbon_vk_test ${_ribbon_spv})
+        set_tests_properties(lightrt_ribbon_vk_test PROPERTIES SKIP_RETURN_CODE 77)
 
         # LightBSDF GLSL port against the C header and the Lean rows, and a
         # furnace through trace_materialx_path.comp. Skips without a device.

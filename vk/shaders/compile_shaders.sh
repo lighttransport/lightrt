@@ -81,4 +81,8 @@ fi
 "${GLSLANG}" -V --target-env vulkan1.2 --vn light_hair_vk_test_spv \
     -o "${SH}/../../tests/light_hair_vk_test.spv.h" "${SH}/../../tests/light_hair_vk_test.comp"
 
+"${GLSLANG}" -V --target-env vulkan1.2 --vn ribbon_vk_test_spv "-I${SH}/../.." \
+    -o "${SH}/../../tests/ribbon_vk_test.spv.h" "${SH}/../../tests/ribbon_vk_test.comp"
+python3 "${SH}/../../tests/check_ribbon_glsl.py" --stamp
+
 echo "done."

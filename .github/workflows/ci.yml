@@ -77,11 +77,11 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Check the subd and ribbon developments
+      - name: Check the subd, ribbon and tsd developments
         run: |
           chmod -R a+rwX formal/rocq
           docker run --rm -v "$PWD:/w" -w /w rocq/rocq-prover:9.2 \
-            bash -lc 'make -C formal/rocq/subd COQC="$(command -v coqc || echo rocq c)" && make -C formal/rocq/ribbon COQC="$(command -v coqc || echo rocq c)"'
+            bash -lc 'make -C formal/rocq/subd COQC="$(command -v coqc || echo rocq c)" && make -C formal/rocq/ribbon COQC="$(command -v coqc || echo rocq c)" && make -C formal/rocq/tsd COQC="$(command -v coqc || echo rocq c)"'
 
   wasm:
     name: WebAssembly
@@ -120,8 +120,8 @@ jobs:
           use-github-cache: false
           use-mathlib-cache: true
           build: true
-          build-args: LightRT.BVH.Region LightRT.BVH.KNearest LightRT.Subd.ClipLoop LightRT.Ribbon.Strip LightRT.Ribbon.Tube LightRT.Ribbon.Split
+          build-args: LightRT.BVH.Region LightRT.BVH.KNearest LightRT.Subd.ClipLoop LightRT.Ribbon.Strip LightRT.Ribbon.Tube LightRT.Ribbon.Split LightRT.Ribbon.FirstHit LightRT.Tsd.Limit LightRT.Tsd.Locality LightRT.Tsd.Regular LightRT.Tsd.Sharpness LightRT.Tsd.Tiling tsdvec
           test: false
           lint: false
       - name: Check axioms of the subd and ribbon proofs
-        run: python3 formal/tools/check_axioms.py LightRT.Subd LightRT.Ribbon
+        run: python3 formal/tools/check_axioms.py LightRT.Subd LightRT.Ribbon LightRT.Tsd

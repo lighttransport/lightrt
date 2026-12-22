@@ -27,3 +27,7 @@ lean_exe «subdvec» where
 /-- Ribbon kernel test vectors (tests/test_ribbon_lean_vectors.c). -/
 lean_exe «ribbonvec» where
   root := `RibbonVec
+
+/-- Whole-mesh subdivision vectors for LightUSD's tinysubdiv. -/
+lean_exe «tsdvec» where
+  root := `TsdVec

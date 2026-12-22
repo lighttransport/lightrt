@@ -227,14 +227,23 @@ ribbon_test:
 	$(CC) -std=c11 -O2 -Wall -Wextra -I. -o lightrt_ribbon_lean_vectors_test tests/test_ribbon_lean_vectors.c -lm
 	./lightrt_ribbon_lean_vectors_test tests/ribbon_lean_vectors.txt
 
+# The GLSL port against the C header: constants, then the same rays on a Vulkan
+# device (exit status 77 without one). Compiles the shader as it is now.
+ribbon_vk_test:
+	python3 tests/check_ribbon_glsl.py
+	$(GLSLANG) -V --target-env vulkan1.2 -I. -o lightrt_ribbon_vk_test.spv tests/ribbon_vk_test.comp
+	$(CC) $(CFLAGS) $(C_SIMD) $(INCLUDES) -Itests -D_GNU_SOURCE -o lightrt_ribbon_vk_test tests/test_lightrt_ribbon_vk.c lightrt_vkew.c lightrt_c_tri.c $(SUBD_SRC) -ldl -lm -lpthread
+	./lightrt_ribbon_vk_test lightrt_ribbon_vk_test.spv
+
 # Regenerate the ribbon vectors from the Lean model.
 ribbon_lean_vectors:
 	cd formal && lake build ribbonvec && lake exe ribbonvec > ../tests/ribbon_lean_vectors.txt
 
-# Rocq proofs of the subd clip range and the ribbon segments.
+# Rocq proofs of the subd clip range, the ribbon segments and LightUSD's tinysubdiv.
 rocq:
 	$(MAKE) -C formal/rocq/subd
 	$(MAKE) -C formal/rocq/ribbon
+	$(MAKE) -C formal/rocq/tsd
 
 subd_lean_vectors:
 	cd formal && lake build subdvec && lake exe subdvec > ../tests/subd_lean_vectors.txt
@@ -348,7 +357,7 @@ info_cuda:
 	@echo "CUDA_ARCH: $(CUDA_ARCH)"
 	@echo "CUDA_FLAGS: $(CUDA_FLAGS)"
 
-.PHONY: ribbon_test ribbon_lean_vectors rocq subd_lean_vectors_test subd_lean_vectors subd_test subd_hip_test subd_cuda_test subd_vk_test cuda_full_test hip_rtc_test c_tri_parallel_test c_tri_seam_test test_lrt_sqrtf all clean run benchmark obj_bench info vk_test shaders info_vk hip_dev_objs hip_test benchmark_hip info_hip cuda_test info_cuda formal bench_occ
+.PHONY: ribbon_vk_test ribbon_test ribbon_lean_vectors rocq subd_lean_vectors_test subd_lean_vectors subd_test subd_hip_test subd_cuda_test subd_vk_test cuda_full_test hip_rtc_test c_tri_parallel_test c_tri_seam_test test_lrt_sqrtf all clean run benchmark obj_bench info vk_test shaders info_vk hip_dev_objs hip_test benchmark_hip info_hip cuda_test info_cuda formal bench_occ
 
 # Lean 4 formal verification (formal/): build specs+proofs, check the c2lean
 # translation is up to date, the sorry budget, the axiom allowlist, and run
