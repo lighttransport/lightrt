@@ -4,8 +4,8 @@
 #
 # These headers (vk/shaders/*.spv.h) are committed, so a normal LightRT build
 # needs NO shader toolchain — the runtime just hands the embedded uint32_t[]
-# array to vkCreateShaderModule. Run this only after editing a .comp; it needs
-# glslangValidator (Vulkan SDK) or, as a fallback, glslc (shaderc).
+# array to vkCreateShaderModule. Run this only after editing a .comp or .glsl;
+# it needs glslangValidator, glslc, spirv-opt and spirv-val (Vulkan SDK).
 #
 # Usage:  src/external/lightrt/vk/shaders/compile_shaders.sh
 #         GLSLANG=/path/to/glslangValidator vk/shaders/compile_shaders.sh
@@ -43,19 +43,19 @@ gen() {
     echo "generated ${SH}/${out}.spv.h  (${sym})"
 }
 
-gen_glslc() {
+# The same instructions without the debug names, as compact text (a third of the size).
+# trace_bvh keeps gen: d3d/shaders/gen_trace_bvh_hlsl.sh reads the 0x words of its header.
+# gen_small <out.spv.h> <symbol-name> <src.comp> [glslang-args...]
+TMP="$(mktemp -d)"
+trap 'rm -rf "${TMP}"' EXIT
+gen_small() {
     local out="$1" sym="$2" src="$3"
     shift 3
-    local tmp="${SH}/${out}.words.tmp"
-    "${GLSLC}" --target-env=vulkan1.2 -mfmt=num "$@" \
-        -o "${tmp}" "${SH}/${src}.comp"
-    {
-        printf 'const uint32_t %s[] = {\n' "${sym}"
-        cat "${tmp}"
-        printf '\n};\n'
-    } > "${SH}/${out}.spv.h"
-    rm -f "${tmp}"
-    echo "generated ${SH}/${out}.spv.h  (${sym}, glslc)"
+    "${GLSLANG}" -V --target-env vulkan1.2 "$@" -o "${TMP}/a.spv" "${src}" >/dev/null
+    "${SPIRV_OPT:-spirv-opt}" --target-env=vulkan1.2 --strip-debug "${TMP}/a.spv" -o "${TMP}/b.spv"
+    python3 "${SH}/../../scripts/spv_header.py" "${TMP}/b.spv" "${sym}" "${out}" \
+        "vk/shaders/compile_shaders.sh from $(basename "${src}")"
+    echo "generated ${out}  (${sym})"
 }
 
 if [[ "${ONLY:-}" != "trace_materialx_path" ]]; then
@@ -65,21 +65,18 @@ if [[ "${ONLY:-}" != "trace_materialx_path" ]]; then
     # Wide-id variant of the ray-query trace: 5 words/hit with instanceId + prim index
     # stored separately, so instanced scenes past the 32-bit prim_id product still trace.
     gen trace_ray_query_wide trace_ray_query_wide_spv trace_ray_query -DLRT_WIDE_ID
-    gen shade_analytic   shade_analytic_spv   shade_analytic   # analytic sphere/box forward shading
-    gen subd_trace       subd_trace_spv       subd_trace       # Bezier-clip subd patches, compute BVH
-    gen subd_trace_rtx   subd_trace_rtx_spv   subd_trace -DLRT_SUBD_RTX # ... AABB ray query
+    gen_small "${SH}/shade_analytic.spv.h" shade_analytic_spv "${SH}/shade_analytic.comp" # analytic sphere/box forward shading
+    gen_small "${SH}/subd_trace.spv.h" subd_trace_spv "${SH}/subd_trace.comp" # Bezier-clip subd patches, compute BVH
+    gen_small "${SH}/subd_trace_rtx.spv.h" subd_trace_rtx_spv "${SH}/subd_trace.comp" -DLRT_SUBD_RTX # ... AABB ray query
 fi
-if [[ -n "${GLSLC:-}" ]]; then
-    gen_glslc trace_materialx_path trace_materialx_path_spv trace_materialx_path
-else
-    gen trace_materialx_path trace_materialx_path_spv trace_materialx_path
-fi
+# Built from many small functions: keep the calls, which glslang alone does not simplify.
+TARGET_ENV=vulkan1.2 bash "${SH}/../../scripts/compact_shader.sh" "${SH}/trace_materialx_path.comp" \
+    trace_materialx_path_spv "${SH}/trace_materialx_path.spv.h"
 
-"${GLSLANG}" -V --target-env vulkan1.2 --vn lightbsdf_vk_test_spv \
-    -o "${SH}/../../tests/lightbsdf_vk_test.spv.h" "${SH}/../../tests/lightbsdf_vk_test.comp"
-
-"${GLSLANG}" -V --target-env vulkan1.2 --vn light_hair_vk_test_spv \
-    -o "${SH}/../../tests/light_hair_vk_test.spv.h" "${SH}/../../tests/light_hair_vk_test.comp"
+T="${SH}/../../tests"
+for t in lightbsdf_vk_test lightbsdf_spectral_vk_test light_hair_vk_test skin_glsl_exhaustive_vk; do
+    gen_small "${T}/${t}.spv.h" "${t}_spv" "${T}/${t}.comp" "-I${SH}/../.." "-I${SH}/../../examples/mtlxrender"
+done
 
 "${GLSLANG}" -V --target-env vulkan1.2 --vn ribbon_vk_test_spv "-I${SH}/../.." \
     -o "${SH}/../../tests/ribbon_vk_test.spv.h" "${SH}/../../tests/ribbon_vk_test.comp"
