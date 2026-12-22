@@ -19,6 +19,7 @@
 
 #include <math.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,14 @@
 
 #define TILE 16
 
+/* A connected input of a spectral surface, evaluated at every hit. */
+typedef struct {
+    const MtlxInput *in;
+    size_t at;            /* offset of its first float in SpecSurface */
+    int n;                /* floats, or 0 for a colour given as color3 */
+} SpecDyn;
+#define SPEC_MAXDYN 40
+
 /* A lightbsdf_spectral_surface node resolved at render start. */
 typedef struct {
     int is_spec;
@@ -43,6 +52,10 @@ typedef struct {
     float emis_tab[400];  /* emission shape, luminance 1 */
     SpecTex *tex[4];      /* spectral textures of the four colours, or NULL */
     int has_tex;
+    const MtlxInput *tex_uv[4]; /* connected texcoord of a spectral texture, or NULL */
+    SpecDyn dyn[SPEC_MAXDYN];
+    int ndyn;
+    const MtlxInput *dyn_normal, *dyn_emis;
     float skin_upm;       /* scene units per millimetre, for the skin exit radius */
     int is_hair;          /* light_hair_bsdf (EXT-005), directly or as a surface node's bsdf */
     LhParams hair;
@@ -139,6 +152,60 @@ static int in_spectrum(const MtlxDoc *doc, const MtlxNode *n, const char *name, 
         return 1;
     }
     return 0;
+}
+
+/* The float inputs a graph may drive. */
+static const struct { const char *name; size_t at; int n; } spec_inputs[] = {
+#define LP(f) offsetof(SpecSurface, lp.f)
+#define WV(i) (offsetof(SpecSurface, wave) + (i) * sizeof(float))
+    {"base_weight", LP(base_weight), 1}, {"base_metalness", LP(base_metalness), 1},
+    {"specular_weight", LP(specular_weight), 1}, {"specular_roughness", LP(specular_roughness), 1},
+    {"specular_ior", LP(specular_ior), 1}, {"specular_ior_sellmeier_b", LP(specular_b), 3},
+    {"specular_ior_sellmeier_c", LP(specular_c), 3}, {"transmission_weight", LP(transmission_weight), 1},
+    {"transmission_depth", LP(transmission_depth), 1}, {"subsurface_weight", LP(subsurface_weight), 1},
+    {"skin_weight", LP(skin.weight), 1}, {"skin_melanin", LP(skin.melanin), 1},
+    {"skin_eumelanin_share", LP(skin.eumelanin), 1}, {"skin_epidermis_thickness", LP(skin.epidermis), 1},
+    {"skin_blood_fraction", LP(skin.blood), 1}, {"skin_oxygenation", LP(skin.oxygen), 1},
+    {"coat_weight", LP(coat_weight), 1}, {"coat_roughness", LP(coat_roughness), 1},
+    {"coat_ior", LP(coat_ior), 1}, {"coat_ior_sellmeier_b", LP(coat_b), 3},
+    {"coat_ior_sellmeier_c", LP(coat_c), 3}, {"fluorescence_yield", LP(fluor_yield), 1},
+    {"wave_weight", WV(0), 1}, {"height_rms_nm", WV(1), 1}, {"correlation_length_nm", WV(2), 1},
+    {"coat_wave_weight", WV(3), 1}, {"coat_height_rms_nm", WV(4), 1},
+    {"coat_correlation_length_nm", WV(5), 1}};
+#undef LP
+#undef WV
+
+static const MtlxInput *connected(const MtlxNode *n, const char *name) {
+    const MtlxInput *in = find_input(n, name);
+    return in && in->src_node >= 0 ? in : NULL;
+}
+/* Collects the connected inputs of a spectral surface node. */
+static void spec_find_dyn(const MtlxNode *n, int wave_node, SpecNode *sn) {
+    for (size_t k = 0; k < sizeof spec_inputs / sizeof spec_inputs[0]; ++k) {
+        if (spec_inputs[k].at >= offsetof(SpecSurface, wave) && !wave_node) continue;
+        const MtlxInput *in = connected(n, spec_inputs[k].name);
+        if (in) sn->dyn[sn->ndyn++] = (SpecDyn){in, spec_inputs[k].at, spec_inputs[k].n};
+    }
+    sn->dyn_normal = connected(n, "geometry_normal");
+    sn->dyn_emis = connected(n, "emission_luminance");
+}
+static float *colour_coef(SpecSurface *s, int slot) {
+    return slot == SPEC_BASE ? s->lp.base_color : slot == SPEC_TRANSMISSION ? s->lp.transmission_color
+         : slot == SPEC_SUBSURFACE ? s->lp.subsurface_color : s->lp.coat_color;
+}
+/* The connected inputs at the shade point of ctx, into the per-hit copy s. */
+static void spec_eval_dyn(ShadeContext *ctx, const SpecNode *sn, SpecSurface *s) {
+    for (int k = 0; k < sn->ndyn; ++k) {
+        const SpecDyn *d = &sn->dyn[k];
+        MtlxValue v = mtlx_eval_input(ctx, d->in);
+        if (d->n) memcpy((char *)s + d->at, v.v, (size_t)d->n * sizeof(float));
+        else { /* color3, lifted like spec_surface_from_rgb */
+            float c[3];
+            for (int i = 0; i < 3; ++i) c[i] = clampf(v.v[i], 0.0f, 1.0f);
+            sp_s8_from_rgb(c, colour_coef(s, (int)d->at));
+            s->use_var[d->at] = 0;
+        }
+    }
 }
 
 /* light_hair_bsdf inputs (materialx/lighttransport/1.0/light_hair_bsdf.mtlx) */
@@ -259,6 +326,10 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             SpvReport rep;
             const char *nm;
             const MtlxInput *ci = find_input(n, colours[k].name);
+            if (ci && ci->src_node >= 0 && !strcmp(doc->nodes[ci->src_node].category, "spectrum8_from_color3")) {
+                const MtlxInput *rgb = find_input(&doc->nodes[ci->src_node], "in");
+                if (rgb) sn->dyn[sn->ndyn++] = (SpecDyn){rgb, (size_t)colours[k].slot, 0};
+            }
             if (ci && ci->src_node >= 0 && ci->src_node < doc->nnode && !strcmp(doc->nodes[ci->src_node].category, "image")) {
                 const MtlxInput *fi = find_input(&doc->nodes[ci->src_node], "file");
                 char path[1100];
@@ -268,6 +339,7 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
                     sn->tex[colours[k].slot] = spectex_load(path);
                     if (sn->tex[colours[k].slot]) {
                         sn->has_tex = 1;
+                        sn->tex_uv[colours[k].slot] = connected(&doc->nodes[ci->src_node], "texcoord");
                         if (sc->stats) fprintf(stderr, "spectral: %-24s %-18s texture %dx%d cosine-8\n", n->name, colours[k].name,
                                                sn->tex[colours[k].slot]->w, sn->tex[colours[k].slot]->h);
                     }
@@ -284,8 +356,9 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             }
         }
         lbs_prepare(l);
+        spec_find_dyn(n, wave_node, sn);
         sn->emis_lum = in_float(n, "emission_luminance", 0.0f);
-        if (sn->emis_lum > 0.0f) {
+        if (sn->emis_lum > 0.0f || sn->dyn_emis) {
             SpVar e;
             SpvReport rep;
             const char *nm;
@@ -592,20 +665,32 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         SpecSurface rgb_surf, tex_surf;
         const SpecNode *sn = (hi.surface_node >= 0 && sh->nodes[hi.surface_node].is_spec) ? &sh->nodes[hi.surface_node] : NULL;
         const SpecSurface *sp_ptr;
+        float emis_lum = 0.0f;
         if (sn) { /* lightbsdf_spectral_surface: spectra authored in the document */
             memset(&params, 0, sizeof params);
             params.normal = hi.Ns;
             params.transmission_depth = sn->surf.lp.transmission_depth;
             sp_ptr = &sn->surf;
-            if (sn->has_tex) { /* sample the spectral textures into a per-hit copy */
+            emis_lum = sn->emis_lum;
+            if (sn->ndyn || sn->has_tex || sn->dyn_normal || sn->dyn_emis) mtlx_eval_begin(&ctx);
+            if (sn->dyn_normal) {
+                MtlxValue nv = mtlx_eval_input(&ctx, sn->dyn_normal);
+                v3 wn = v3_make(nv.v[0], nv.v[1], nv.v[2]);
+                if (v3_is_finite(wn) && v3_len(wn) > 0.1f) params.normal = v3_normalize(wn);
+            }
+            if (sn->dyn_emis) emis_lum = mtlx_eval_input(&ctx, sn->dyn_emis).v[0];
+            if (sn->ndyn || sn->has_tex) { /* sample the textures and graphs into a per-hit copy */
                 tex_surf = sn->surf;
+                spec_eval_dyn(&ctx, sn, &tex_surf);
+                params.transmission_depth = tex_surf.lp.transmission_depth;
                 for (int sl = 0; sl < 4; ++sl) {
                     if (!sn->tex[sl]) continue;
-                    float c[8];
-                    spectex_sample(sn->tex[sl], hi.uv[0], hi.uv[1], c);
-                    float *dst = sl == SPEC_BASE ? tex_surf.lp.base_color : sl == SPEC_TRANSMISSION ? tex_surf.lp.transmission_color
-                               : sl == SPEC_SUBSURFACE ? tex_surf.lp.subsurface_color : tex_surf.lp.coat_color;
-                    memcpy(dst, c, sizeof c);
+                    float uv[2] = {hi.uv[0], hi.uv[1]};
+                    if (sn->tex_uv[sl]) {
+                        MtlxValue tc = mtlx_eval_input(&ctx, sn->tex_uv[sl]);
+                        uv[0] = tc.v[0]; uv[1] = tc.v[1];
+                    }
+                    spectex_sample(sn->tex[sl], uv[0], uv[1], colour_coef(&tex_surf, sl));
                     tex_surf.use_var[sl] = 0;
                 }
                 tex_surf.any_var = tex_surf.use_var[0] || tex_surf.use_var[1] || tex_surf.use_var[2] || tex_surf.use_var[3];
@@ -626,8 +711,8 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             /* radiance gathered so far keeps its three lanes: it was complete before the collapse */
         }
 
-        if (sn && sn->emis_lum > 0.0f) {
-            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * sn->emis_lum * tab_at(sn->emis_tab, path_nm[i]);
+        if (sn && emis_lum > 0.0f) {
+            for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * emis_lum * tab_at(sn->emis_tab, path_nm[i]);
         } else if (params.emission > 0.0f) {
             float E[3];
             lift(sh->d65_tab, v3_scale(params.emission_color, params.emission), path_nm, E);

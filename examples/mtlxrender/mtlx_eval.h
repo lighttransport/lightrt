@@ -205,6 +205,11 @@ void openpbr_defaults(OpenPBRParams *p);
 /* Evaluate a surface shader node into params. Returns 0 on success. */
 int mtlx_eval_surface(ShadeContext *ctx, int surface_node, OpenPBRParams *out);
 
+/* One authored input of any node at the shade point: connection, then value. Clear the memo with
+ * mtlx_eval_begin once per shade point first. */
+void mtlx_eval_begin(ShadeContext *ctx);
+MtlxValue mtlx_eval_input(ShadeContext *ctx, const MtlxInput *in);
+
 /* Evaluate a volume constructor; returns nonzero for unsupported closure or
  * connected value nodes, unresolved inputs, or exhausted graph work limits. */
 int mtlx_eval_volume(ShadeContext *ctx, int volume_node,

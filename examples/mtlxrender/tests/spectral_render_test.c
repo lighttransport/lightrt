@@ -60,13 +60,16 @@ static void write_sphere(const char *path) {
     fclose(f);
 }
 
+/* inputs: the surface's inputs, then optionally '|' and the nodes they connect to */
 static void write_mtlx_spectral(const char *path, const char *inputs) {
     FILE *f = fopen(path, "w");
+    const char *nodes = strchr(inputs, '|');
+    int len = nodes ? (int)(nodes - inputs) : (int)strlen(inputs);
     const char *node = strstr(inputs, "wave_weight") ? "lightbsdf_wave_surface" : "lightbsdf_spectral_surface";
-    fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">"
-               "<%s name=\"s\" type=\"surfaceshader\">%s</%s>"
+    fprintf(f, "<?xml version=\"1.0\"?><materialx version=\"1.39\">%s"
+               "<%s name=\"s\" type=\"surfaceshader\">%.*s</%s>"
                "<surfacematerial name=\"m\" type=\"material\"><input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"s\"/></surfacematerial>"
-               "</materialx>", node, inputs, node);
+               "</materialx>", nodes ? nodes + 1 : "", node, len, inputs, node);
     fclose(f);
 }
 
@@ -335,6 +338,39 @@ int main(int argc, char **argv) {
         fb_free(&a); fb_free(&b);
     }
     world_close(&w);
+
+    /* 6b. inputs driven by a graph: the same image as the same literal values, bit for bit; a
+     * varying roughness and a tilted normal change it */
+    {
+#define LIT(n, v) "<input name=\"" n "\" type=\"float\" value=\"" v "\"/>"
+#define CON(n, g) "<input name=\"" n "\" type=\"float\" nodename=\"" g "\"/>"
+#define RAMP(g, l, r) "<ramplr name=\"" g "\" type=\"float\"><input name=\"valuel\" type=\"float\" value=\"" l "\"/>" \
+                      "<input name=\"valuer\" type=\"float\" value=\"" r "\"/></ramplr>"
+#define CST(g, v) "<constant name=\"" g "\" type=\"float\"><input name=\"value\" type=\"float\" value=\"" v "\"/></constant>"
+#define RGB "<input name=\"base_color\" type=\"spectrum8\" nodename=\"up\"/>"
+#define UP "<spectrum8_from_color3 name=\"up\" type=\"spectrum8\"><input name=\"in\" type=\"color3\" value=\"0.8, 0.4, 0.2\"/></spectrum8_from_color3>"
+        static const char *const doc[4] = {
+            RGB LIT("base_metalness", "1") LIT("specular_roughness", "0.5") LIT("wave_weight", "1") LIT("height_rms_nm", "60") "|" UP,
+            RGB CON("base_metalness", "m") CON("specular_roughness", "q") CON("wave_weight", "m") CON("height_rms_nm", "h")
+                "|" UP CST("m", "1") CST("q", "0.5") CST("h", "60"),
+            RGB CON("base_metalness", "m") CON("specular_roughness", "q") CON("wave_weight", "m") CON("height_rms_nm", "h")
+                "|" UP CST("m", "1") CST("q", "0.5") RAMP("h", "20", "200"),
+            RGB LIT("base_metalness", "1") LIT("specular_roughness", "0.5") LIT("wave_weight", "1") LIT("height_rms_nm", "60")
+                "<input name=\"geometry_normal\" type=\"vector3\" nodename=\"nm\"/>|" UP
+                "<normalmap name=\"nm\" type=\"vector3\"><input name=\"in\" type=\"vector3\" value=\"0.6, 0.5, 0.95\"/></normalmap>"};
+        Framebuffer fb[4];
+        for (int k = 0; k < 4; ++k) {
+            World wg;
+            if (world_open_doc(&wg, dir, NULL, doc[k])) return 1;
+            render_mean(&wg, 1, 2, SC_D65, 0, 8, 5, NULL, NULL, &fb[k]);
+            world_close(&wg);
+        }
+        CHECK(!memcmp(fb[0].accum, fb[1].accum, sizeof(v3) * RES * RES), "graph constants differ from literals");
+        CHECK(memcmp(fb[0].accum, fb[2].accum, sizeof(v3) * RES * RES), "connected height ignored");
+        CHECK(memcmp(fb[0].accum, fb[3].accum, sizeof(v3) * RES * RES), "geometry_normal ignored");
+        for (int k = 0; k < 4; ++k) fb_free(&fb[k]);
+        printf("graph-driven spectral inputs match literals\n");
+    }
 
     /* 7. band-cut filter authored in the MaterialX document (spectrum_curve text, 'fit' samples) */
     {
