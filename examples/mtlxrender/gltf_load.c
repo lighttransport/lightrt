@@ -215,7 +215,8 @@ static void add_primitive(const tg3_model *m, const tg3_primitive *prim,
         float P[9], UV[6], N[9];
         for (int c = 0; c < 3; c++) {
             xform_point(world, &pos[ii[c] * 3], &P[c * 3]);
-            if (uvs && ii[c] < nu) { UV[c * 2] = uvs[ii[c] * 2]; UV[c * 2 + 1] = uvs[ii[c] * 2 + 1]; }
+            /* glTF's v grows downwards, MaterialX's upwards (as in MaterialXRender's CgltfLoader) */
+            if (uvs && ii[c] < nu) { UV[c * 2] = uvs[ii[c] * 2]; UV[c * 2 + 1] = 1.0f - uvs[ii[c] * 2 + 1]; }
             else { UV[c * 2] = 0.0f; UV[c * 2 + 1] = 0.0f; }
             if (nor && ii[c] < nn) {
                 xform_normal(nm, &nor[ii[c] * 3], &N[c * 3]);
