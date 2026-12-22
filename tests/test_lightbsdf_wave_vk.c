@@ -2,8 +2,8 @@
  * Wave diffraction (EXT-006) on the GPU: vk/shaders/lightbsdf_wave.glsl against
  * examples/mtlxrender/lightbsdf_wave.h, evaluation, sampling and pdf, first and all orders,
  * metal and coat. Skips (exit 0) without a Vulkan device.
- * Shader: glslangValidator -V --target-env vulkan1.1 --vn lightbsdf_wave_vk_test_spv
- *         -o tests/lightbsdf_wave_vk_test.spv.h tests/lightbsdf_wave_vk_test.comp
+ * Shader: scripts/compact_shader.sh tests/lightbsdf_wave_vk_test.comp
+ *         lightbsdf_wave_vk_test_spv tests/lightbsdf_wave_vk_test.spv.h
  */
 #include "lightrt_c_vk.c"
 
