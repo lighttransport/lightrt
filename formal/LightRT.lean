@@ -18,6 +18,12 @@ import LightRT.Geom.BezPatchReal
 import LightRT.Geom.BezPatchConvergence
 import LightRT.Geom.BezPatchSubdivision
 import LightRT.Subd.Bezier
+import LightRT.Subd.ClipRange
+import LightRT.Subd.ClipLoop
+import LightRT.Ribbon.Basic
+import LightRT.Ribbon.Strip
+import LightRT.Ribbon.Tube
+import LightRT.Ribbon.Split
 import LightRT.Geom.NURBSReal
 import LightRT.Geom.NURBSKnots
 import LightRT.Geom.Trim

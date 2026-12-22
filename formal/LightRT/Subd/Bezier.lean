@@ -14,9 +14,9 @@
     control point lies strictly above a line through `(a, 0)` with positive
     slope, the curve has no root right of `a` (`clip_right_sound`) -- the
     right end of the hull crossing range -- and symmetrically on the left. The
-    patch version (`patch_clip_right_sound`) is the kernel's union over the
-    four curves along the clip direction (`lrt_subd_clip_range`: t1 = max of
-    the per-curve right ends).
+    patch version (`patch_clip_right_sound`) needs every row above the axis
+    beyond its own range; the kernel's clip range, sound without that
+    assumption, is `ClipRange.lean`.
 
   All definitions are generic over a field so the vector generator
   (`SubdVec.lean`) evaluates them exactly over ℚ.
@@ -190,12 +190,12 @@ def patch (y : Fin 4 → Fin 4 → ℝ) (u v : ℝ) : ℝ :=
   bez (bez (y 0 0) (y 0 1) (y 0 2) (y 0 3) u) (bez (y 1 0) (y 1 1) (y 1 2) (y 1 3) u)
     (bez (y 2 0) (y 2 1) (y 2 2) (y 2 3) u) (bez (y 3 0) (y 3 1) (y 3 2) (y 3 3) u) v
 
-/-- Patch clip soundness (`lrt_subd_clip_range`, union over the curves): when
+/-- Patch clip soundness for rows on the same side (the general statement for
+`lrt_subd_clip_range` is `clipRange_sound` in `ClipRange.lean`): when
 each curve `a` is cut on the right at `r a` (all its control points above a
 line through `(r a, 0)` with positive slope), the patch has no zero for
-`u > max_a r a`, at any `v` in [0,1]. With the analogous statements on the left
-and for the negative side, a ray hit (both projected coordinates zero) always
-stays inside the clipped range: one clip step never discards a root. -/
+`u > max_a r a`, at any `v` in [0,1]. Rows that cross in opposite
+directions are not covered (`rowUnion_unsound`). -/
 theorem patch_clip_right_sound (y : Fin 4 → Fin 4 → ℝ) (m r : Fin 4 → ℝ)
     (hm : ∀ a, 0 < m a)
     (hc : ∀ a, m a * (0 - r a) ≤ y a 0 ∧ m a * (1 / 3 - r a) ≤ y a 1 ∧

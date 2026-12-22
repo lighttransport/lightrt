@@ -11,6 +11,10 @@
  *   3. Watertightness: a uniform bicubic B-spline sheet (converted to
  *      seam-sharing Bezier patches), rays aimed inside it must never miss.
  *   4. Occlusion agrees with closest hit.
+ *   5. Twisted patches: rays through a known surface point must hit at or
+ *      before it, including saddles whose control rows cross the clip axis in
+ *      opposite directions (a union of per-row clip ranges loses those).
+ *   6. A hit's t lies in the queried [tmin, tmax].
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -254,10 +258,106 @@ static void test_watertight(void) {
   free(cps);
 }
 
+/* ---- 6. hit depth stays inside the ray interval --------------------------- */
+static void test_interval(void) {
+  int n = 0, bad = 0;
+  for (int it = 0; it < 4000; ++it) {
+    float cp[48];
+    make_patch(cp, -0.5f, -0.5f, 0.0f, 6.0f);
+    lrt_subd_options o;
+    lrt_subd_options_init(&o);
+    o.eps = 0.1f; /* coarse leaves: bilinear and cubic depths differ */
+    char err[128];
+    lrt_subd_scene *s = lrt_subd_scene_build(cp, NULL, 1, &o, err, sizeof err);
+    CHECK(s != NULL, "build: %s", err);
+    if (!s) return;
+    float org[3] = {(float)(rnd() - 0.5) * 0.4f, (float)(rnd() - 0.5) * 0.4f, -5.0f};
+    float dir[3] = {(float)(rnd() - 0.5) * 0.1f, (float)(rnd() - 0.5) * 0.1f, 1.0f};
+    lrt_subd_hit h;
+    if (lrt_subd_intersect1(s, org, dir, 0.0f, 1e30f, 0.0f, &h)) {
+      /* end or start the interval within a leaf's depth error of the hit */
+      for (int k = -8; k <= 8; ++k) {
+        float lim = h.t * (1.0f + (float)k * 1e-4f);
+        lrt_subd_hit g;
+        n += 2;
+        if (lrt_subd_intersect1(s, org, dir, 0.0f, lim, 0.0f, &g) && g.t > lim * 1.000001f) bad++;
+        if (lrt_subd_intersect1(s, org, dir, lim, 1e30f, 0.0f, &g) && g.t < lim * 0.999999f) bad++;
+      }
+    }
+    lrt_subd_scene_free(s);
+  }
+  printf("ray interval: %d queries, %d hits outside it\n", n, bad);
+  CHECK(bad == 0, "%d hits outside [tmin, tmax]", bad);
+}
+
+/* ---- 5. known points on twisted patches ---------------------------------- */
+
+/* Shoot +z through the surface point at (u, v); xy of the patch must be
+ * centred on it. Returns 0 when nothing is hit at or before the point. */
+static int hits_known_point(const float cp[48], double u, double v) {
+  double P[3];
+  evald(cp, u, v, P);
+  lrt_subd_options o;
+  lrt_subd_options_init(&o);
+  char err[128];
+  lrt_subd_scene *s = lrt_subd_scene_build(cp, NULL, 1, &o, err, sizeof err);
+  CHECK(s != NULL, "build: %s", err);
+  if (!s) return 0;
+  float org[3] = {(float)P[0], (float)P[1], -10.0f}, dir[3] = {0, 0, 1};
+  lrt_subd_hit h;
+  int hit = lrt_subd_intersect1(s, org, dir, 0.0f, 1e30f, 0.0f, &h);
+  lrt_subd_scene_free(s);
+  return hit && h.t <= (float)(P[2] + 10.0) + 2e-2f;
+}
+
+static void test_twisted(void) {
+  /* Directed: in the sub-domain [1/4,1/2]^2, with U = 4u-1, V = 4v-1,
+   * y = (U-1/2)(V-1/2) (rows rise and fall through U = 1/2) and
+   * x = (V-1/2) + 0.3 (U-1/10): a transversal hit at U = 1/10, V = 1/2. */
+  float cp[48];
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) {
+      double U = 4.0 * i / 3.0 - 1.0, V = 4.0 * j / 3.0 - 1.0;
+      float *q = &cp[(4 * j + i) * 3];
+      q[0] = (float)((V - 0.5) + 0.3 * (U - 0.1));
+      q[1] = (float)((U - 0.5) * (V - 0.5));
+      q[2] = (float)(0.5 * U); /* the other sheet (U = 1/2) is farther */
+    }
+  int saddle = hits_known_point(cp, 1.1 / 4.0, 1.5 / 4.0);
+  CHECK(saddle, "directed saddle: hit lost");
+  int n = 0, lost = 0;
+  while (n < 40000) {
+    double g[6];
+    for (int k = 0; k < 6; ++k) g[k] = (rnd() + rnd() + rnd() - 1.5) * 2.0;
+    double amp = n & 1 ? 0.3 : 0.0;
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 4; ++i) {
+        float *q = &cp[(4 * j + i) * 3];
+        double a = i / 3.0, b = j / 3.0;
+        for (int c = 0; c < 2; ++c)
+          q[c] = (float)(g[3 * c] * a + g[3 * c + 1] * b + 3.0 * g[3 * c + 2] * a * b +
+                         amp * (rnd() - 0.5));
+        q[2] = (float)(rnd() * 0.5);
+      }
+    double u = 0.02 + 0.96 * rnd(), v = 0.02 + 0.96 * rnd();
+    /* transversal hits only: xy Jacobian away from zero */
+    float du[3], dv[3];
+    lrt_subd_eval(cp, (float)u, (float)v, NULL, du, dv);
+    if (fabsf(du[0] * dv[1] - du[1] * dv[0]) < 0.05f) continue;
+    n++;
+    if (!hits_known_point(cp, u, v)) lost++;
+  }
+  printf("twisted patches: directed saddle %s, %d / %d known hits lost\n",
+         saddle ? "ok" : "LOST", lost, n);
+  CHECK(lost == 0, "%d of %d known hits lost", lost, n);
+}
+
 int main(void) {
   test_crop_reversal();
   test_vs_brute();
   test_watertight();
+  test_twisted();
+  test_interval();
   if (g_fail) {
     fprintf(stderr, "%d failure(s)\n", g_fail);
     return 1;

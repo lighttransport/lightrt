@@ -101,3 +101,14 @@ lightrt_c_subd_hip_test
 lightrt_c_subd_cuda_test
 lightrt_c_subd_vk_test
 lightrt_subd_lean_vectors_test
+lightrt_ribbon_kernel_test
+lightrt_ribbon_lean_vectors_test
+# Rocq build products
+*.vo
+*.vok
+*.vos
+*.glob
+.*.aux
+.lia.cache
+.nia.cache
+.nra.cache

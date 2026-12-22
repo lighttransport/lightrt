@@ -167,7 +167,8 @@ Proof.
 Qed.
 
 (* Patch: each curve along the clip direction cut on the right at r a =>
-   no zero of the patch for u > max r (lrt_subd_clip_range's union). *)
+   no zero of the patch for u > max r. All rows on the same side only; the
+   kernel's range is ClipRange.v. *)
 Theorem patch_clip_right_sound : forall (y : nat -> nat -> R) (m r : nat -> R) u v,
   0 <= u <= 1 -> 0 <= v <= 1 ->
   (forall a, (a < 4)%nat ->

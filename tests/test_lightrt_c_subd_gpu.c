@@ -105,16 +105,17 @@ static void make_rays(const patches_t *p, const lrt_subd_scene *s, uint32_t n, l
 }
 
 typedef struct {
+  uint32_t mism_edge; /* of mism_hit: rays aimed at a control point (often a patch corner) */
   uint32_t mism_hit, mism_patch, mism_t, hits, ties;
   double max_dt;
 } parity_t;
 
 /* any_hit: only hit/miss is defined (any hit may be returned). */
 static parity_t compare(const lrt_subd_gpu_hit *a, const lrt_subd_gpu_hit *b, uint32_t n, int any) {
-  parity_t r = {0, 0, 0, 0, 0, 0.0};
+  parity_t r = {0};
   for (uint32_t i = 0; i < n; ++i) {
     int ha = a[i].patch != LRT_SUBD_NO_HIT, hb = b[i].patch != LRT_SUBD_NO_HIT;
-    if (ha != hb) { r.mism_hit++; continue; }
+    if (ha != hb) { r.mism_hit++; r.mism_edge += i & 1u; continue; }
     if (!ha) continue;
     r.hits++;
     if (any) continue;
@@ -134,8 +135,8 @@ static parity_t compare(const lrt_subd_gpu_hit *a, const lrt_subd_gpu_hit *b, ui
 
 static int check(const char *name, parity_t p, uint32_t n, double secs, double cpu_secs) {
   int ok = p.mism_hit + p.mism_patch <= n / 1000 && p.mism_t <= n / 1000;
-  printf("  %-12s %u rays: hits %u, hit/miss mismatch %u, patch mismatch %u (edge ties %u), |dt|>1e-4 %u, max rel dt %.2e, %.2f Mrays/s (CPU %.2f) %s\n",
-         name, n, p.hits, p.mism_hit, p.mism_patch, p.ties, p.mism_t, p.max_dt, n / secs * 1e-6,
+  printf("  %-12s %u rays: hits %u, hit/miss mismatch %u (%u at control points), patch mismatch %u (edge ties %u), |dt|>1e-4 %u, max rel dt %.2e, %.2f Mrays/s (CPU %.2f) %s\n",
+         name, n, p.hits, p.mism_hit, p.mism_edge, p.mism_patch, p.ties, p.mism_t, p.max_dt, n / secs * 1e-6,
          n / cpu_secs * 1e-6, ok ? "ok" : "FAIL");
   return ok;
 }

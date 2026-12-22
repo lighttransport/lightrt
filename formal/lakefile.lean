@@ -23,3 +23,7 @@ lean_exe «checkbvh» where
 /-- Subd kernel test vectors (tests/test_subd_lean_vectors.c). -/
 lean_exe «subdvec» where
   root := `SubdVec
+
+/-- Ribbon kernel test vectors (tests/test_ribbon_lean_vectors.c). -/
+lean_exe «ribbonvec» where
+  root := `RibbonVec
