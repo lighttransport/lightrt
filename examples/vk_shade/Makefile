@@ -13,7 +13,7 @@ CFLAGS   = $(CSTD) $(OPT) $(WARN) $(INCLUDES)
 LDFLAGS  = -lm -ldl
 
 SRC = vk_shade.c $(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_vk.c \
-      $(LIGHTRT)/lightrt_c_tri.c
+      $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c_subd.c
 
 vk_shade: $(SRC)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)

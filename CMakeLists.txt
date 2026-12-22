@@ -298,7 +298,7 @@ if(BUILD_TESTING)
     # present, so GPU-less CI stays green.
     if(LIGHTRT_BUILD_VK)
         add_executable(lightrt_c_vk_test
-            lightrt_vkew.c lightrt_c_vk.c lightrt_c_tri.c
+            lightrt_vkew.c lightrt_c_vk.c lightrt_c_tri.c lightrt_c_subd.c
             tests/test_lightrt_c_vk.c)
         target_include_directories(lightrt_c_vk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         if(LIGHTRT_C_TRI_SIMD_FLAGS)
@@ -382,7 +382,7 @@ endif()
 
 # Static library for embedding the Vulkan GPU-interop backend in other targets.
 if(LIGHTRT_BUILD_VK)
-    add_library(lightrt_vk STATIC lightrt_vkew.c lightrt_c_vk.c)
+    add_library(lightrt_vk STATIC lightrt_vkew.c lightrt_c_vk.c lightrt_c_subd.c)
     target_include_directories(lightrt_vk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(lightrt_vk PUBLIC ${CMAKE_DL_LIBS})
     if(NOT MSVC)

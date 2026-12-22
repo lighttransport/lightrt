@@ -186,7 +186,7 @@ c_tri_parallel_test: tests/test_lightrt_c_tri_parallel.c lightrt_c_tri.c
 
 # ---- Vulkan GPU interop (opt-in; runtime dlopen of libvulkan, no SDK, no -lvulkan) ----
 # Build + run the GPU-interop self-test:  make vk_test && ./lightrt_c_vk_test
-VK_SOURCES = lightrt_vkew.c lightrt_c_vk.c lightrt_c_tri.c
+VK_SOURCES = lightrt_vkew.c lightrt_c_vk.c lightrt_c_tri.c lightrt_c_subd.c
 VK_TEST_SRC = tests/test_lightrt_c_vk.c
 
 vk_test: $(VK_SOURCES) $(VK_TEST_SRC)
@@ -233,7 +233,7 @@ subd_cuda_test:
 	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_CUDA -o lightrt_c_subd_cuda_test tests/test_lightrt_c_subd_gpu.c $(SUBD_SRC) lightrt_c_subd_cuda.o -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcudart -lstdc++ -lm
 
 subd_vk_test:
-	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_VK -o lightrt_c_subd_vk_test tests/test_lightrt_c_subd_gpu.c $(SUBD_SRC) $(VK_SOURCES) -ldl -lm -lpthread
+	$(CC) $(SUBD_CFLAGS) -DLRT_SUBD_TEST_VK -o lightrt_c_subd_vk_test tests/test_lightrt_c_subd_gpu.c $(VK_SOURCES) -ldl -lm -lpthread
 
 # ---- HIP (ROCm/AMD) GPU backend (opt-in; needs hipcc) ----
 # Build + run the HIP self-test:        make hip_test && ./lightrt_c_hip_test

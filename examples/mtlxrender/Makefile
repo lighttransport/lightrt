@@ -41,7 +41,7 @@ LDFLAGS = -lm -lpthread
 # VK=1 enables the Vulkan GPU-traced backend (runtime dlopen of libvulkan).
 ifdef VK
   DEFS    += -DMTLX_HAVE_VK
-  TP_SRC  += $(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_vk.c
+  TP_SRC  += $(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_vk.c $(LIGHTRT)/lightrt_c_subd.c
   LDFLAGS += -ldl
 endif
 

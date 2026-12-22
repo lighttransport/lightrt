@@ -73,9 +73,11 @@ set_source_files_properties(${APP_VK_SRC} PROPERTIES COMPILE_OPTIONS "-Wall;-Wex
 option(MTLXRENDER_VK "Build mtlxrender with the Vulkan GPU-traced backend" OFF)
 if(MTLXRENDER_VK)
     target_sources(mtlxrender PRIVATE
-        ${LIGHTRT_ROOT}/lightrt_vkew.c ${LIGHTRT_ROOT}/lightrt_c_vk.c)
+        ${LIGHTRT_ROOT}/lightrt_vkew.c ${LIGHTRT_ROOT}/lightrt_c_vk.c
+        ${LIGHTRT_ROOT}/lightrt_c_subd.c)
     set_source_files_properties(
         ${LIGHTRT_ROOT}/lightrt_vkew.c ${LIGHTRT_ROOT}/lightrt_c_vk.c
+        ${LIGHTRT_ROOT}/lightrt_c_subd.c
         PROPERTIES COMPILE_OPTIONS "-w")
     target_compile_definitions(mtlxrender PRIVATE MTLX_HAVE_VK)
     target_link_libraries(mtlxrender PRIVATE ${CMAKE_DL_LIBS})
@@ -93,13 +95,15 @@ if(MTLXVK)
         third_party_impl.c
         ${LIGHTRT_ROOT}/lightrt_c_tri.c
         ${LIGHTRT_ROOT}/lightrt_vkew.c
-        ${LIGHTRT_ROOT}/lightrt_c_vk.c)
+        ${LIGHTRT_ROOT}/lightrt_c_vk.c
+        ${LIGHTRT_ROOT}/lightrt_c_subd.c)
     target_include_directories(mtlxvk PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS})
     target_compile_definitions(mtlxvk PRIVATE _POSIX_C_SOURCE=200809L)
     set_source_files_properties(
         third_party_impl.c ${LIGHTRT_ROOT}/lightrt_c_tri.c
         ${LIGHTRT_ROOT}/lightrt_vkew.c ${LIGHTRT_ROOT}/lightrt_c_vk.c
+        ${LIGHTRT_ROOT}/lightrt_c_subd.c
         PROPERTIES COMPILE_OPTIONS "-w")
     if(HAS_SSE41)
         set_source_files_properties(${LIGHTRT_ROOT}/lightrt_c_tri.c
