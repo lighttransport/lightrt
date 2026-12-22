@@ -382,6 +382,24 @@ static int apply_stdlib_geometry_defaults(Builder *b, const XmlNode *document) {
 
 static void mtlx_free_contents(MtlxDoc *d);
 
+/* The shader a material names: a node, or "graph|output" for the output of a nodegraph. */
+static char *shader_ref(const XmlNode *in) {
+    const char *graph = xml_attr(in, "nodegraph"), *out = xml_attr(in, "output"), *node = xml_attr(in, "nodename");
+    if (node || !graph) return strdup(node ? node : "");
+    if (!out) out = "out";
+    size_t n = strlen(graph) + strlen(out) + 2;
+    char *s = malloc(n);
+    snprintf(s, n, "%s|%s", graph, out);
+    return s;
+}
+static int find_shader(Builder *b, char *ref) {
+    char *bar = strchr(ref, '|'), *sub = NULL;
+    if (!bar) return mtlx_find_node(&b->d, -1, ref);
+    *bar = '\0';
+    int gid = find_graph(b, ref);
+    return gid >= 0 ? resolve_graph_output(b, gid, bar + 1, &sub) : -1;
+}
+
 static MtlxDoc *mtlx_build(XmlNode *root) {
     if (!root) return NULL;
     const XmlNode *mx = xml_child(root, "materialx");
@@ -448,19 +466,19 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
             m->name = strdup(xml_attr(el, "name") ? xml_attr(el, "name") : "");
             m->surface_node = -1;
             m->volume_node = -1;
-            const char *surface_name = NULL;
-            const char *volume_name = NULL;
+            char *surface_name = NULL;
+            char *volume_name = NULL;
             for (int k = 0; k < el->nchild; k++) {
                 const XmlNode *in = &el->children[k];
                 if (!strcmp(in->tag, "input") && xml_attr(in, "name") &&
                     !strcmp(xml_attr(in, "name"), "surfaceshader"))
-                    surface_name = xml_attr(in, "nodename");
+                    { free(surface_name); surface_name = shader_ref(in); }
                 if (!strcmp(in->tag, "input") && xml_attr(in, "name") &&
                     !strcmp(xml_attr(in, "name"), "volumeshader"))
-                    volume_name = xml_attr(in, "nodename");
+                    { free(volume_name); volume_name = shader_ref(in); }
             }
-            b.mat_shadernames[b.d.nmat] = strdup(surface_name ? surface_name : "");
-            b.mat_volumenames[b.d.nmat] = strdup(volume_name ? volume_name : "");
+            b.mat_shadernames[b.d.nmat] = surface_name ? surface_name : strdup("");
+            b.mat_volumenames[b.d.nmat] = volume_name ? volume_name : strdup("");
             b.d.nmat++;
         } else if (!strcmp(tag, "look")) {
             for (int k = 0; k < el->nchild; k++) {
@@ -540,8 +558,8 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
 
     /* ---- resolve material surface nodes (top-level scope) ---- */
     for (int i = 0; i < b.d.nmat; i++) {
-        b.d.mats[i].surface_node = mtlx_find_node(&b.d, -1, b.mat_shadernames[i]);
-        b.d.mats[i].volume_node = mtlx_find_node(&b.d, -1, b.mat_volumenames[i]);
+        b.d.mats[i].surface_node = find_shader(&b, b.mat_shadernames[i]);
+        b.d.mats[i].volume_node = find_shader(&b, b.mat_volumenames[i]);
         free(b.mat_shadernames[i]);
         free(b.mat_volumenames[i]);
     }
