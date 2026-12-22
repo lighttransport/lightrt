@@ -623,7 +623,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         if (!collapsed && !path_common && lbs_dispersive(&sf->lp)) { /* hero lane only, x3 */
             collapsed = 1;
             thr[0] *= 3.0f; thr[1] = thr[2] = 0.0f;
-            radiance[1] = radiance[2] = 0.0f;
+            /* radiance gathered so far keeps its three lanes: it was complete before the collapse */
         }
 
         if (sn && sn->emis_lum > 0.0f) {
