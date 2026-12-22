@@ -857,6 +857,112 @@ static int check_lb(void) {
     return ok ? 0 : 1;
 }
 
+/* The lobes of BSDF graphs (SPT_GR_LOBE): one vertex under a sky that varies over the whole sphere,
+ * through spt_k_shade. The light-sampled and the bounced part against direct integration, the density
+ * against 1, and the albedo. */
+static int check_lobes(void) {
+    enum { N = 1 << 20, EW = 8, EH = 4, NT = 1500, NP = 720 };
+    static const struct { const char *name; float lobe, rough, ax, ay, lo, hi; } cases[] = {
+        /* the albedo for white must lie in lo..hi */
+        {"translucent", SPT_LOBE_TRANSLUCENT, .5f, 1, 1, .999f, 1.001f},
+        {"sheen, Conty-Kulla", SPT_LOBE_CONTY, .3f, 1, 1, .9f, 1.1f},
+        {"sheen, Conty-Kulla, rough", SPT_LOBE_CONTY, .9f, 1, 1, .9f, 1.1f},
+        {"sheen, Zeltner", SPT_LOBE_ZELTNER, .3f, 1, 1, .999f, 1.001f},
+        {"sheen, Zeltner, rough", SPT_LOBE_ZELTNER, .9f, 1, 1, .999f, 1.001f},
+        {"anisotropic metal", SPT_LOBE_ANISO, .3f, .4f, .1f, .5f, 1.001f},
+        {"anisotropic metal, equal", SPT_LOBE_ANISO, .3f, .2f, .2f, .5f, 1.001f},
+        {"anisotropic metal, rough", SPT_LOBE_ANISO, .3f, .15f, .9f, .4f, 1.001f}};
+    static float verts[9] = {-1, 0, -1, -1, 0, 3, 3, 0, -1}, uvs[6] = {0, 0, 1, 2, 2, -1}, nrm[9], cmf[SPT_NB * 3];
+    static float tex[EW * EH * SPT_NB], cdf[EW * EH + 1], tri_light[1] = {-1.0f};
+    static uint32_t mat[1];
+    double tot = 0.0, pre[EW * EH + 1] = {0.0};
+    for (int i = 0; i < EW * EH; i++) {
+        float v = 0.5f + (float)((i * 7) % 11) * 0.1f;
+        for (int b = 0; b < SPT_NB; b++) tex[i * SPT_NB + b] = v;
+        tot += v * (cos(PI_D * (i / EW) / EH) - cos(PI_D * (i / EW + 1) / EH));
+        pre[i + 1] = tot;
+    }
+    for (int i = 0; i <= EW * EH; i++) cdf[i] = (float)(pre[i] / tot);
+    const double cvs[3] = {0.95, 0.5, 0.15};
+    const float lam[4] = {452.0f, 551.0f, 648.0f, 452.0f};
+    int ok = 1;
+    for (size_t ic = 0; ic < sizeof cases / sizeof cases[0]; ic++)
+        for (int iv = 0; iv < 3; iv++) {
+            float rec[SPT_GR_N] = {0};
+            rec[SPT_LB_ROUGH] = cases[ic].rough;
+            rec[SPT_LB_IOR] = rec[SPT_LB_COAT_IOR] = 1.5f;
+            for (int c = 0; c < 3; c++) rec[SPT_GR_BASE + c] = 1.0f;
+            rec[SPT_GR_LOBE] = cases[ic].lobe;
+            rec[SPT_GR_AX] = cases[ic].ax;
+            rec[SPT_GR_AY] = cases[ic].ay;
+            SptMatK m;
+            memset(&m, 0, sizeof m);
+            m.kd_w = m.kd_h = m.g_n = 1u;
+            m.lb = 1u;
+            m.g_flags = SPT_GF_LOBE;
+            SptKScene s;
+            memset(&s, 0, sizeof s);
+            s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m; s.tex = tex; s.rec = rec;
+            s.tri_light = tri_light; s.eps = 1e-4f; s.spp = 1u; s.max_depth = 8u; s.lb = 1u; s.glass = 1u; s.cmf = cmf;
+            s.env_w = EW; s.env_h = EH; s.env_n = EW * EH; s.env_cdf = cdf; s.p_env = 1.0f;
+            const double cv = cvs[iv], sv = sqrt(1.0 - cv * cv);
+            const float dir[3] = {(float)(sv * 0.8), (float)-cv, (float)(sv * 0.6)}, ns[3] = {0, 1, 0};
+            const float l3[3] = {lam[0], lam[1], lam[2]}, k3[3] = {1, 1, 1};
+            float du[3];
+            SptLb lb;
+            spt_lb_init(rec, NULL, 0, k3, l3, ns, dir, NULL, &lb);
+            spt_lb_glass(&lb, rec, 0, 0);
+            if (cases[ic].lobe == SPT_LOBE_ANISO) {
+                spt_tri_du(&s, 0u, du);
+                spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
+                lb.v = lb_normalize(lb_v(-spt_dot(dir, lb.tx), -spt_dot(dir, lb.ty), -spt_dot(dir, ns)));
+            }
+            double q0 = 0.0, q1 = 0.0, alb = 0.0, mass = 0.0;
+            #pragma omp parallel for reduction(+ : q0, q1, alb, mass)
+            for (int k = 0; k < 2 * NT * NP; k++) {
+                double t = (k / NP + 0.5) / NT - 1.0, z = t * fabs(t), r = sqrt(1.0 - z * z); /* dense at the horizon */
+                double a = (k % NP + 0.5) / NP * 2.0 * PI_D, dw = 2.0 * fabs(t) / NT * 2.0 * PI_D / NP;
+                LbV l = lb_v((float)(r * cos(a)), (float)(r * sin(a)), (float)z);
+                float wi[3], f[3];
+                for (int j = 0; j < 3; j++) wi[j] = l.x * lb.tx[j] + l.y * lb.ty[j] + l.z * ns[j];
+                double pb = spt_lobe_eval(&lb, rec, l, f), pl = spt_env_pdf(&s, wi), Le = spt_env(&s, wi, 551.0f);
+                double w = pl * pl / (pl * pl + pb * pb);
+                q0 += w * Le * f[1] * dw;
+                q1 += (1.0 - w) * Le * f[1] * dw;
+                alb += f[1] * dw;
+                mass += pb * dw;
+            }
+            double e0 = 0.0, e1 = 0.0, v0 = 0.0, v1 = 0.0;
+            #pragma omp parallel for reduction(+ : e0, e1, v0, v1)
+            for (int i = 0; i < N; i++) {
+                SptPath p;
+                memset(&p, 0, sizeof p);
+                for (int j = 0; j < 4; j++) { p.T[j] = j < 3 ? 1.0f : 0.0f; p.lam[j] = lam[j]; }
+                p.alive = 1u;
+                p.sample = (uint32_t)i;
+                SptRay r = {{0, 1, 0}, 0, {dir[0], dir[1], dir[2]}, 1e30f}, sr;
+                SptHit h = {1.0f, 0.25f, 0.25f, 0u}, miss = {0, 0, 0, SPT_NO_HIT};
+                SptShadow sh, sh2;
+                float xyz[3] = {0}, bands[SPT_NBANDS] = {0};
+                spt_k_shade(&s, 0u, &p, &r, &h, &sr, &sh, xyz, bands, NULL);
+                if (p.alive) spt_k_shade(&s, 0u, &p, &r, &miss, &sr, &sh2, xyz, bands, NULL);
+                double a = sh.valid ? sh.L[1] : 0.0;
+                double b = bands[(int)((lam[1] - SPT_LAMBDA0) / 5.0f)] * 5.0 / (400.0 / SPT_NLAMBDA);
+                e0 += a; v0 += a * a; e1 += b; v1 += b * b;
+            }
+            e0 /= N; e1 /= N;
+            double s0 = sqrt(fmax(0.0, v0 / N - e0 * e0) / N), s1 = sqrt(fmax(0.0, v1 / N - e1 * e1) / N), tol = 2e-3 * (q0 + q1);
+            double d0 = fabs(e0 - q0), d1 = fabs(e1 - q1);
+            int pass = d0 < 5.0 * s0 + tol && d1 < 5.0 * s1 + tol && mass < 1.002 && mass > (cases[ic].lobe == SPT_LOBE_ANISO ? 0.5 : 0.998) &&
+                       alb > cases[ic].lo && alb < cases[ic].hi;
+            ok = ok && pass;
+            printf("    %-26s cos %.2f: albedo %.4f, density %.4f, light + bounce %.4f + %.4f, worst error %.2f %%%s\n",
+                   cases[ic].name, cv, alb, mass, e0, e1, 100.0 * fmax(d0, d1) / (q0 + q1), pass ? "" : "  FAIL");
+        }
+    printf("check-lobes: %s\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 /* The image as linear sRGB against an RGB EXR of the same size, on 16x16 blocks:
  * RMS difference over the mean below 1 %. */
 static int check_rgb(const float *xyz, int w, int h, int spp, const char *path) {
@@ -942,6 +1048,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
     if (argc == 2 && strcmp(argv[1], "--check-swap") == 0) return check_swap();
     if (argc == 2 && strcmp(argv[1], "--check-lb") == 0) return check_lb();
+    if (argc == 2 && strcmp(argv[1], "--check-lobes") == 0) return check_lobes();
     if (argc >= 2 && strcmp(argv[1], "--check-nodes") == 0)
         return spt_check_nodes(argc > 2 ? argv[2] : "cpu", argc > 3 ? argv[3] : NULL);
     if (argc >= 2 && strcmp(argv[1], "--check-glass") == 0)
@@ -998,7 +1105,7 @@ int main(int argc, char **argv) {
                 "       [--clamp V] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
-                "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n"
+                "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb|--check-lobes\n"
                 "       spectral_pt --check-glass [backend [furnace|plate|prism|vertex]]\n"
                 "       spectral_pt --check-nodes [backend [dump]]\n"
                 "       spectral_pt --check-graph geometry materials.mtlx [backend [dump]]\n");

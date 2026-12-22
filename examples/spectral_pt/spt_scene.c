@@ -213,6 +213,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1},
         {"lb_wave_length_v", SPT_LB_WAVE + 7, 1, 0, 1e6f}, {"lb_coat_wave_length_v", SPT_LB_WAVE + 8, 1, 0, 1e6f},
         {"lb_wave_rotation", SPT_LB_BRUSH, 1, -1, 1},
+        {"lb_wave_fine_height", SPT_LB_FINE, 1, 0, 1e6f}, {"lb_wave_fine_length", SPT_LB_FINE + 1, 1, 0, 1e6f},
         {"lb_transmission", SPT_GR_TRANS, 1, 0, 1}, {"lb_transmission_depth", SPT_GR_TDEPTH, 1, 0, 1e30f}};
     enum { NK = sizeof K / sizeof K[0] };
     float v[SPT_GR_N] = {0};

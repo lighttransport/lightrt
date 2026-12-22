@@ -17,7 +17,7 @@ static _Thread_local LbsWaveCache wave_cache;
 
 static LbsWave spec_wave(const SpecSurface *s) {
     LbsWave w = {s->wave[0], s->wave[1], s->wave[2],
-                 s->wave[3], s->wave[4], s->wave[5], s->wave[6], s->wave[7], s->wave[8]};
+                 s->wave[3], s->wave[4], s->wave[5], s->wave[6], s->wave[7], s->wave[8], s->wave[10], s->wave[11]};
     return w;
 }
 

@@ -376,7 +376,7 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     int lb = 0, graph = 0; /* LightBSDF surfaces need the larger shader */
     for (size_t i = 0; i < s->nmats; i++) {
         lb |= s->mats[i].has_lb;
-        if (s->mats[i].code) graph |= s->mats[i].g_flags & SPT_GF_GLASS ? 3 : 1;
+        if (s->mats[i].code) graph |= s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE) ? 3 : 1;
     }
     /* a constant, so that the shader of a scene without programs is the one without the graph code */
     const uint32_t with_graph = graph == 3 ? 2u : (uint32_t)graph; /* 2: with glass */

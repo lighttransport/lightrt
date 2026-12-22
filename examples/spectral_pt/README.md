@@ -233,6 +233,7 @@ spectrum or map; the other parameters are constants or
 | `lb_wave_length_v`, `lb_coat_wave_length_v` | 0 | [brushed](#brushed-metal) surfaces: correlation length across the first one; 0 means equal |
 | `lb_wave_rotation` | 0 | turns the brushing direction in the surface; 1 is a full turn |
 | `lb_wave_all_orders` | 0 | 1: all scattering orders |
+| `lb_wave_fine_height`, `lb_wave_fine_length` | 0, 0 | a second, [finer height field](#fine-roughness) of a pure metal (nm); needs all orders |
 | `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
 | `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
 | `lb_thin_walled` | 0 | 1: a sheet without an inside |
@@ -282,6 +283,17 @@ highlight. Fitted, four samples match with an error of 0.13 to 0.26 of the
 reflected light, against 1.6 to 1.7 with a single length. The mass of a stretched lobe above the horizon has no closed
 form; an upper bound is used, which never adds light and in three test cases
 loses at most 1 % more of it than the exact mass would.
+
+### Fine roughness
+
+One height and one length leave too little light far from the mirror direction on
+measured aluminium. `lb_wave_fine_height` and `lb_wave_fine_length`
+(`fine_height_rms_nm` and `fine_correlation_length_nm` in MaterialX) add a second,
+independent height field, for instance 44 nm and 1400 nm on top of 1600 nm and
+116000 nm. It needs `lb_wave_all_orders 1` and applies to metal only. The numbers
+come from fits to reflected light: the height maps do not resolve that scale. The
+length should be much shorter than the first one, because the wide lobes are not
+convolved with the narrow ones.
 
 ### Glass
 
@@ -336,7 +348,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 57-float record that the
+every hit and writes the surface's parameters to a 62-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
@@ -359,14 +371,16 @@ is present (so `lb_wave_height 150` sets the height of white in nm).
 Supported nodes: images (`image`, `tiledimage`, `hextiledimage`, `gltf_image`,
 spectral textures), `normalmap`, geometry, math, matrices, conditionals, mixing
 and compositing, colour and channel nodes, ramps, splits, shape patterns and all
-noises. Anything else stops with an error that names the node, such as hair,
+noises. A node defined by a `nodedef` in the document with a `nodegraph` is
+replaced by a copy of that graph, also inside other such nodes; one with several
+outputs is not supported. Anything else stops with an error that names the node, such as hair,
 `hextilednormalmap` and UDIMs.
 
 ### BSDF graphs
 
 A `surface` node with a graph of BSDFs is supported: `mix`, `add`, `multiply`
-and `layer` over diffuse, subsurface, conductor, dielectric and generalized
-Schlick BSDFs, a volume's absorption under a dielectric, and uniform EDFs. Such
+and `layer` over diffuse, subsurface, translucent, sheen, conductor, dielectric
+and generalized Schlick BSDFs, a volume's absorption under a dielectric, and uniform EDFs. Such
 a graph is a weighted sum of layer stacks that LightBSDF has: a body, a
 dielectric highlight and a coat. Each hit draws one stack at random, so the
 image converges to the sum, with more noise than a single material. A surface
@@ -374,11 +388,19 @@ may also be the output of a `nodegraph`.
 
 - LightBSDF's own rule shares the energy between layers, not MaterialX's
   albedo scaling, so layered materials differ slightly from other renderers.
-- Ignored with a warning: sheen, thin film, diffuse and anisotropic roughness,
-  the subsurface radius, the tint of a dielectric reflection, opacity.
+- Three lobes are evaluated by MaterialX's formulas, since LightBSDF lacks them:
+  `translucent_bsdf` (light samples come from both sides), `sheen_bsdf` in both
+  modes, and a `conductor_bsdf` with two roughness values. The last one scatters
+  once, so it loses light when rough (up to 43 % at widths 0.15 and 0.9), and its
+  axes are the uv directions.
+- What lies below a sheen gets 1 − albedo(view), as in MaterialX: this is not
+  reciprocal. The Conty-Kulla albedo is a fit that is up to 6 % too low in the
+  tested cases, so that mode can return slightly more light than arrives.
+- Ignored with a warning: thin film, diffuse roughness, sheen below another layer,
+  anisotropic roughness of a dielectric or below a layer, the subsurface radius, the tint of a dielectric reflection, opacity.
 - Errors: more than two dielectrics over a body, more than 16 stacks, a
-  multiplied BSDF on top of a layer, a coloured one below it, `translucent_bsdf`,
-  hair, and BSDF or surface nodes defined by the document itself.
+  multiplied BSDF on top of a layer, a coloured or translucent one below it, and
+  hair.
 
 ### Textured emission
 
@@ -643,7 +665,9 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     must not exceed 1, and the sun must appear in a mirror. Worst error 0.13 %.
     Reusing a random number, giving the mirror a MIS weight, or missing the sun
     each makes it fail.
-17. LightBSDF images: `scripts/check_lb_mtlx.py` renders eight materials between
+    `spectral_pt --check-lobes` does the same for the translucent, sheen and
+    anisotropic lobes of BSDF graphs, under a sky on both sides; worst error 0.06 %.
+17. LightBSDF images: `scripts/check_lb_mtlx.py` renders eleven materials between
     a bright and a dark wall here and with `mtlxrender --spectral` (set
     `MTLXRENDER`). 16×16-pixel blocks agree within 0.75 % RMS at 256 samples
     and the means within 0.03 % (tolerance 1 % RMS).
@@ -677,9 +701,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     without, and with 4096, where both must agree (mean within 0.1 %).
 
 25. BSDF graphs: `scripts/check_bsdf_graphs.py`. Six graphs with one stack equal
-    the same `open_pbr_surface` bit for bit; four mixtures equal the weighted sum
+    the same `open_pbr_surface` bit for bit, and a node defined in the document
+    equals its graph written out; six mixtures equal the weighted sum
     of their parts (mean within 0.4 %, 8×8 blocks within 2 %); a coloured factor
-    scales the light.
+    scales the light. Under a constant sky a white translucent ball returns the
+    sky, and sheen over white what its albedo and the base predict (mean within
+    0.2 %). CUDA and Vulkan match the CPU on four graphs with the new lobes.
 26. Textured lamps: `scripts/check_emission.py` lights a floor and a wall with a
     checkered lamp of two sizes, and again with the lamp built from tiles of
     constant emission: means within 0.5 %, and on 16×16 blocks no further apart

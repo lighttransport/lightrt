@@ -164,7 +164,7 @@ typedef struct SptKScene {
     uint32_t spp, max_depth;
     float eps;
     uint32_t lb;     /* a material has lb != 0: three wavelengths per path */
-    uint32_t glass;  /* a material has SPT_GF_GLASS */
+    uint32_t glass;  /* a material has SPT_GF_GLASS or SPT_GF_LOBE */
     uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
@@ -543,10 +543,12 @@ enum {
     SPT_LB_METAL, SPT_LB_ROUGH, SPT_LB_SPEC, SPT_LB_IOR, SPT_LB_B, SPT_LB_C = SPT_LB_B + 3,
     SPT_LB_COAT = SPT_LB_C + 3, SPT_LB_COAT_ROUGH, SPT_LB_COAT_IOR,
     SPT_LB_COAT_B, SPT_LB_COAT_C = SPT_LB_COAT_B + 3,
-    SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the 9 fields of LbsWave */
+    SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the first 9 fields of LbsWave */
     SPT_LB_BRUSH = SPT_LB_WAVE + 9,  /* turns from the texture's u direction to the first length */
-    SPT_LB_N
+    SPT_LB_FINE = SPT_LB_BRUSH + 1,  /* the last two fields of LbsWave */
+    SPT_LB_N = SPT_LB_FINE + 2
 };
+typedef char spt_record_layout[(int)SPT_LB_N == (int)SPT_GR_BASEW ? 1 : -1]; /* the graph record continues it */
 typedef struct SptLb {
     LbsParams p;
     LbParams q;   /* at the path's wavelengths */
@@ -602,7 +604,7 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
         b->ns[c] = ns[c];
     }
     const float *u = t + SPT_LB_WAVE;
-    LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8]};
+    LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], t[SPT_LB_FINE], t[SPT_LB_FINE + 1]};
     b->w = w;
     lbs_lane_params(&b->p, b->nm, &b->q);
     for (int c = 0; c < 3; c++) {
@@ -675,6 +677,93 @@ SPT_FN float spt_glass_sigma(float colour, float depth, float scatter) {
  * lobes and lbs_wave_sample's wave lobes pick it. Returns 0 if absorbed, 1 for
  * a local direction *l still to be evaluated, 2 for the mirror part, whose
  * weight[] is complete. */
+/* ---- SPT_GR_LOBE ----------------------------------------------------------
+ * MaterialX's formulas (genglsl), as in ../mtlxrender/bsdf.c; graph sheen albedos: spt_graph.c. */
+SPT_FN float spt_conty_albedo(float nv, float r) {
+    float a = 13.673f - 68.78018f * nv + (799.08825f - 905.00061f * nv) * r + 60.28956f * nv * nv + 1086.96473f * r * r;
+    float b = 1.0f + 61.57746f * nv + (442.78211f + 2597.49308f * nv) * r + 121.81241f * nv * nv + 3045.55075f * r * r;
+    return fminf(fmaxf(a / b, 1e-4f), 1.0f);
+}
+SPT_FN void spt_zeltner_ltc(float x, float y, float *a, float *b) {
+    *a = (2.58126f * x + 0.813703f * y) * y / (1.0f + 0.310327f * x * x + 2.60994f * x * y);
+    *b = sqrtf(fmaxf(0.0f, 1.0f - x)) * (y - 1.0f) * y * y * y /
+         (0.0000254053f + 1.71228f * x - 1.71506f * x * y + 1.34174f * y * y);
+}
+/* Smith's Lambda + 1/2, times |w.z|, for the widths ax, ay. */
+SPT_FN float spt_aniso_len(float ax, float ay, LbV w) {
+    return 0.5f * sqrtf(ax * ax * w.x * w.x + ay * ay * w.y * w.y + w.z * w.z);
+}
+/* f |cos| for unit colour and the density at local l, for the record g; v = b->v. */
+SPT_FN float spt_lobe_value(const SptLb *b, const float *g, LbV l, float *pdf, float *voh) {
+    const float lobe = g[SPT_GR_LOBE], nv = fminf(fmaxf(b->v.z, 1e-4f), 1.0f);
+    *pdf = 0.0f;
+    *voh = 1.0f;
+    if (lobe == SPT_LOBE_TRANSLUCENT) return *pdf = fmaxf(-l.z, 0.0f) / SPT_PI;
+    if (!(l.z > 0.0f)) return 0.0f;
+    if (lobe == SPT_LOBE_CONTY) {
+        LbV h = lb_normalize(lb_v(b->v.x + l.x, b->v.y + l.y, b->v.z + l.z));
+        float r = fmaxf(g[SPT_LB_ROUGH], 0.005f), s2 = h.x * h.x + h.y * h.y;
+        *pdf = 0.5f / SPT_PI;
+        return (2.0f + 1.0f / r) * powf(s2, 0.5f / r) / (2.0f * SPT_PI) / (4.0f * (l.z + nv - l.z * nv)) * l.z /
+               spt_conty_albedo(nv, r);
+    }
+    if (lobe == SPT_LOBE_ZELTNER) {
+        float a, c, t = sqrtf(b->v.x * b->v.x + b->v.y * b->v.y);
+        float x = t > 1e-6f ? b->v.x / t : 1.0f, y = t > 1e-6f ? b->v.y / t : 0.0f;
+        spt_zeltner_ltc(nv, fminf(fmaxf(g[SPT_LB_ROUGH], 0.01f), 1.0f), &a, &c);
+        float wx = a * (l.x * x + l.y * y) + c * l.z, wy = a * (l.y * x - l.x * y);
+        float q = a / (wx * wx + wy * wy + l.z * l.z);
+        return *pdf = l.z / SPT_PI * q * q;
+    }
+    const float ax = g[SPT_GR_AX], ay = g[SPT_GR_AY]; /* SPT_LOBE_ANISO */
+    LbV h = lb_normalize(lb_v(b->v.x + l.x, b->v.y + l.y, b->v.z + l.z));
+    float hx = h.x / ax, hy = h.y / ay, d = hx * hx + hy * hy + h.z * h.z;
+    float D = 1.0f / (SPT_PI * ax * ay * d * d), sv = spt_aniso_len(ax, ay, b->v), sl = spt_aniso_len(ax, ay, l);
+    *voh = fminf(fmaxf(lb_dot(b->v, h), 0.0f), 1.0f);
+    *pdf = D / (4.0f * (sv + 0.5f * b->v.z));       /* visible normals: D G1 / (4 v.z) */
+    return D * l.z / (4.0f * (b->v.z * sl + l.z * sv)); /* D G2 / (4 v.z), height-correlated */
+}
+SPT_FN float spt_lobe_eval(const SptLb *b, const float *g, LbV l, float *f) {
+    float pdf, voh, x = spt_lobe_value(b, g, l, &pdf, &voh);
+    for (int c = 0; c < 3; c++)
+        f[c] = x * (g[SPT_GR_LOBE] == SPT_LOBE_ANISO ? lb_schlick(lb_clamp01(b->q.base_color[c]), voh) : b->q.base_color[c]);
+    return pdf;
+}
+SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, float x, float y, LbSample *o) {
+    const float lobe = g[SPT_GR_LOBE];
+    float sp, cp, r = sqrtf(x), z = sqrtf(fmaxf(0.0f, 1.0f - x));
+    lb_sincos_turn(y, &sp, &cp);
+    LbV l = lb_v(r * cp, r * sp, z);                  /* cosine */
+    if (lobe == SPT_LOBE_TRANSLUCENT) l.z = -z;
+    else if (lobe == SPT_LOBE_CONTY) {                /* uniform */
+        z = 1.0f - x;
+        r = sqrtf(fmaxf(0.0f, x * (2.0f - x)));
+        l = lb_v(r * cp, r * sp, z);
+    } else if (lobe == SPT_LOBE_ZELTNER) {
+        float a, c, t = sqrtf(b->v.x * b->v.x + b->v.y * b->v.y);
+        float ex = t > 1e-6f ? b->v.x / t : 1.0f, ey = t > 1e-6f ? b->v.y / t : 0.0f;
+        spt_zeltner_ltc(fminf(fmaxf(b->v.z, 1e-4f), 1.0f), fminf(fmaxf(g[SPT_LB_ROUGH], 0.01f), 1.0f), &a, &c);
+        float wx = (l.x - l.z * c) / a, wy = l.y / a;
+        l = lb_normalize(lb_v(wx * ex - wy * ey, wx * ey + wy * ex, l.z));
+    } else {
+        /* visible normals (Dupuy and Benyoub 2023): a cap of the sphere around the stretched v */
+        const float ax = g[SPT_GR_AX], ay = g[SPT_GR_AY];
+        LbV s = lb_normalize(lb_v(ax * b->v.x, ay * b->v.y, b->v.z));
+        z = (1.0f - x) * (1.0f + s.z) - s.z;
+        r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
+        LbV h = lb_normalize(lb_v(ax * (r * cp + s.x), ay * (r * sp + s.y), fmaxf(z + s.z, 0.0f)));
+        float d = 2.0f * lb_dot(b->v, h);
+        l = lb_normalize(lb_v(d * h.x - b->v.x, d * h.y - b->v.y, d * h.z - b->v.z));
+    }
+    o->wi = l;
+    o->delta = 0;
+    o->transmitted = l.z < 0.0f;
+    o->pdf = spt_lobe_eval(b, g, l, o->weight);
+    if (!(o->pdf > 0.0f)) return 0;
+    for (int c = 0; c < 3; c++) o->weight[c] /= o->pdf;
+    return 1;
+}
+
 SPT_FN int spt_lb_draw(SptLb *b, float u, float x, float y, float z, LbV *l, float *weight) {
     LbState st;
     float t = lbs_wave_pick(&b->p, lbs_wave_mix(&b->p, b->w, b->v));
@@ -1050,8 +1139,11 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     if (kmax <= 0.0f && !is_lb) { p->alive = 0u; spt_inert(r); return; }
     SptLb lb;
     float nee_pdf = 0.0f; /* is_lb: the light's density, 0 = no MIS */
-    const int glass = with_lb == 2 && is_lb && (m->g_flags & SPT_GF_GLASS);
-    const int thin = glass && (m->g_flags & SPT_GF_THIN), inside = glass && !thin && cos_front < 0.0f;
+    const int glass = with_lb == 2 && is_lb && (m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
+    const float *lobe = glass && (m->g_flags & SPT_GF_LOBE) && s->rec[i * SPT_GR_N + SPT_GR_LOBE] > 0.0f ? s->rec + i * SPT_GR_N : 0;
+    /* thin: light reaches the surface from both sides */
+    const int thin = lobe ? lobe[SPT_GR_LOBE] == SPT_LOBE_TRANSLUCENT : glass && (m->g_flags & SPT_GF_THIN);
+    const int inside = glass && !lobe && !thin && (m->g_flags & SPT_GF_GLASS) && cos_front < 0.0f;
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
         const float *t = g ? g : s->tex + m->lb;
@@ -1072,6 +1164,11 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (t[SPT_LB_WAVE + 7] > 0.0f || t[SPT_LB_WAVE + 8] > 0.0f) spt_tri_du(s, tri, du);
         spt_lb_init(t, g, p->mono != 0u, k3, l3, ns, r->dir, du, &lb);
         if (glass) spt_lb_glass(&lb, g, p->mono != 0u, thin);
+        if (lobe && lobe[SPT_GR_LOBE] == SPT_LOBE_ANISO) {
+            spt_tri_du(s, tri, du);
+            spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
+            lb.v = lb_normalize(lb_v(-spt_dot(r->dir, lb.tx), -spt_dot(r->dir, lb.ty), -spt_dot(r->dir, ns)));
+        }
         /* the light branches below fill in a white Lambertian without MIS;
          * the BSDF and the MIS weight are applied once after them */
         for (int j = 0; j < SPT_NLAMBDA; j++) kd[j] = 1.0f;
@@ -1212,15 +1309,17 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         float f[3], wi[3];
         if (sh->valid) {
             float cos_s = spt_dot(ns, sr->dir);
-            float pb = spt_lb_glass_eval(&lb, inside, lb_v(spt_dot(sr->dir, lb.tx), spt_dot(sr->dir, lb.ty), cos_s), f);
+            LbV wl = lb_v(spt_dot(sr->dir, lb.tx), spt_dot(sr->dir, lb.ty), cos_s);
+            float pb = lobe ? spt_lobe_eval(&lb, lobe, wl, f) : spt_lb_glass_eval(&lb, inside, wl, f);
             float w = nee_pdf > 0.0f ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0f;
             for (int j = 0; j < 3; j++) sh->L[j] *= w * SPT_PI * f[j] / fabsf(cos_s);
             if (!(f[0] + f[1] + f[2] > 0.0f)) sh->valid = 0u;
         }
         LbSample b;
-        int ok = spt_lb_glass_draw(&lb, inside, spt_rnd(i, pass, d1, 13u, s->seed), spt_rnd(i, pass, d1, 3u, s->seed),
-                                   spt_rnd(i, pass, d1, 4u, s->seed), spt_rnd(i, pass, d1, 14u, s->seed),
-                                   spt_rnd(i, pass, d1, 15u, s->seed), &b);
+        float u = spt_rnd(i, pass, d1, 13u, s->seed), x = spt_rnd(i, pass, d1, 3u, s->seed), y = spt_rnd(i, pass, d1, 4u, s->seed);
+        int ok = lobe ? spt_lobe_draw(&lb, lobe, x, y, &b)
+                      : spt_lb_glass_draw(&lb, inside, u, x, y, spt_rnd(i, pass, d1, 14u, s->seed),
+                                          spt_rnd(i, pass, d1, 15u, s->seed), &b);
         if (ok) {
             for (int c = 0; c < 3; c++) wi[c] = b.wi.x * lb.tx[c] + b.wi.y * lb.ty[c] + b.wi.z * ns[c];
             spt_normalize(wi);
@@ -1230,7 +1329,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (b.wi.z < 0.0f) {
             const float *g = s->rec + i * SPT_GR_N;
             for (int c = 0; c < 3; c++) org[c] -= 2.0f * s->eps * n[c];
-            for (int j = 0; j < 3 && !thin; j++)
+            for (int j = 0; j < 3 && !thin && !lobe; j++)
                 p->sigma[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
         }
         spt_set_ray(r, org, wi, 1e30f);

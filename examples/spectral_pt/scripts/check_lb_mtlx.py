@@ -33,6 +33,8 @@ KEYS = {"metal": ("lb_metalness", "base_metalness"), "rough": ("lb_roughness", "
         "coat_length": ("lb_coat_wave_length", "coat_correlation_length_nm"),
         "orders": ("lb_wave_all_orders", "wave_all_orders"),
         "length_v": ("lb_wave_length_v", "correlation_length_v_nm"), "turn": ("lb_wave_rotation", "wave_rotation"),
+        "fine_height": ("lb_wave_fine_height", "fine_height_rms_nm"),
+        "fine_length": ("lb_wave_fine_length", "fine_correlation_length_nm"),
         "coat_length_v": ("lb_coat_wave_length_v", "coat_correlation_length_v_nm")}
 CASES = {
     "metal": dict(metal=1, rough=0.3),
@@ -45,6 +47,7 @@ CASES = {
     "coat_wave_all": dict(rough=0.6, coat=1, coat_rough=0.2, coat_wave=1, coat_height=120, coat_length=3000,
                           orders=1),
     "brushed": dict(metal=1, wave=1, height=120, length=8000, length_v=600, turn=0.1, orders=1),
+    "two_scales": dict(metal=1, wave=1, height=300, length=30000, orders=1, fine_height=44, fine_length=1400),
     "brushed_coat": dict(rough=0.6, coat=1, coat_rough=0.2, coat_wave=1, coat_height=40, coat_length=600,
                          coat_length_v=8000, turn=-0.05)}
 WALLS = {"bright": (dict(rough=0.5), [(380, 0.8), (780, 0.8)]), "dark": (dict(rough=0.5), [(380, 0.03), (780, 0.03)])}

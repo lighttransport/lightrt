@@ -7,6 +7,7 @@ struct LbsWave {
   float coat_wave_weight, coat_height_rms_nm, coat_correlation_length_nm;
   float all_orders;
   float correlation_length_v_nm, coat_correlation_length_v_nm; // brushed: along local y; 0 = the same
+  float fine_height_rms_nm, fine_correlation_length_nm; // metal, all orders: a second, finer height field; 0 = none
 };
 
 // 1 - exp(-x); GLSL has no expm1, so its Taylor series to x^7 below 0.25 (truncation < 1e-9)
@@ -143,6 +144,17 @@ vec2 lbs_wave_lengths(LbsWave w, bool c) {
 }
 // Probability of the wave proposal; a coat leaves half of the samples to the EXT-004 sampler.
 float lbs_wave_pick(LbsParams p, float t) { return p.base_metalness == 0.0 ? 0.5 * t : t; }
+bool lbs_wave_fine(LbsWave w, bool c) {
+  return !c && w.all_orders != 0.0 && w.fine_height_rms_nm > 0.0 && w.fine_height_rms_nm <= 1e6
+      && w.fine_correlation_length_nm > 0.0 && w.fine_correlation_length_nm <= 1e6;
+}
+// The fine lobes' part of a direction's budget
+float lbs_wave_fine_share(float mu, float k, float kf, float s) {
+  float st = sqrt(max(0.0, 1.0 - mu * mu)), t = max(0.0, st - 1.0 / s), z = mu + sqrt(1.0 - t * t);
+  float g = k * z, f = kf * z;
+  g *= g; f *= f;
+  return g + f > 0.0 ? lbs_wave_mass(f) / lbs_wave_mass(g + f) : 0.0;
+}
 vec3 lbs_wave_budget(LbState s, float mu) {
   float u = lb_clamp01(s.p.coat_weight) * lb_albedo_upper(s.ac, s.f0c, mu);
   return lb_clamp013(min(vec3(u), vec3(1.0) - lbs_coat_skin_through(s, mu)));
@@ -151,6 +163,7 @@ vec3 lbs_wave_budget(LbState s, float mu) {
 vec3 lbs_wave_coherent(LbsParams p, LbsWave w, LbState s, float mu, vec3 nm, out vec3 rest) {
   bool c = lbs_wave_is_coat(p);
   float cw = c ? lb_clamp01(s.p.coat_weight) : 1.0, h = c ? w.coat_height_rms_nm : w.height_rms_nm;
+  if (lbs_wave_fine(w, c)) h = sqrt(h * h + w.fine_height_rms_nm * w.fine_height_rms_nm);
   vec3 b = c ? lbs_wave_budget(s, mu) : vec3(1.0), z = 4.0 * LB_PI * h * mu / nm, d;
   for (int i = 0; i < 3; ++i)
     d[i] = min(b[i], cw * lb_schlick(c ? s.f0c : lb_clamp01(s.p.base_color[i]), mu) * exp(-z[i] * z[i]));
@@ -176,22 +189,37 @@ float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 w
   float tp = lbs_wave_pick(p, t);
   pdf *= 1.0 - tp;
   vec3 ro, ri, wave;
+  bool fine = lbs_wave_fine(w, c);
   lbs_wave_coherent(p, w, s, s.v.z, nm, ro);
   lbs_wave_coherent(p, w, s, wi.z, nm, ri);
   for (int i = 0; i < 3; ++i) {
     float k = 2.0 * LB_PI * h / nm[i], z = k * a.z;
     vec2 r = l / nm[i];
-    float raw = cw * lb_schlick(c ? s.f0c : lb_clamp01(s.p.base_color[i]), vh) * lbs_wave_mass(z * z);
+    float fr = cw * lb_schlick(c ? s.f0c : lb_clamp01(s.p.base_color[i]), vh), raw = fr * lbs_wave_mass(z * z);
     if (w.all_orders != 0.0) {
-      float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], f, sum = 0.0, pl = 0.0;
-      lbs_wl_budgets(wi, k, r, bn, disc);
-      float total = lbs_wl_budgets(s.v, k, r, bo, disc);
-      int row = lbs_wl_row(z * z, f);
-      for (int j = 0; j < LBS_WL_N; ++j) {
-        if (!(bo[j] > 0.0)) continue;
-        float pj = (r.x == r.y ? lbs_wl_density(j, r.x, q2) : lbs_wl_density2(j, r, a.xy)) * wi.z;
-        pl += bo[j] * pj;
-        sum += pj * min(raw * lbs_wl_share(row, f, j), min(ro[i] * bo[j], ri[i] * bn[j]));
+      float sum = 0.0, pl = 0.0, total = 0.0, kf = 0.0, fo = 0.0, fi = 0.0;
+      if (fine) {
+        kf = 2.0 * LB_PI * w.fine_height_rms_nm / nm[i];
+        fo = lbs_wave_fine_share(s.v.z, k, kf, w.fine_correlation_length_nm / nm[i]);
+        fi = lbs_wave_fine_share(wi.z, k, kf, w.fine_correlation_length_nm / nm[i]);
+      }
+      for (int m = 0; m < (fine ? 2 : 1); ++m) { // the coarse lobes, then the fine ones
+        float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], f, wo = 1.0, wn = 1.0;
+        if (fine) {
+          float x = kf * a.z;
+          raw = fr * (m == 1 ? lbs_wave_mass(x * x) : exp(-x * x) * lbs_wave_mass(z * z));
+          wo = m == 1 ? fo : 1.0 - fo; wn = m == 1 ? fi : 1.0 - fi;
+          if (m == 1) { k = kf; z = x; r = vec2(w.fine_correlation_length_nm / nm[i]); }
+        }
+        lbs_wl_budgets(wi, k, r, bn, disc);
+        total += wo * lbs_wl_budgets(s.v, k, r, bo, disc);
+        int row = lbs_wl_row(z * z, f);
+        for (int j = 0; j < LBS_WL_N; ++j) {
+          if (!(bo[j] > 0.0)) continue;
+          float pj = (r.x == r.y ? lbs_wl_density(j, r.x, q2) : lbs_wl_density2(j, r, a.xy)) * wi.z;
+          pl += wo * bo[j] * pj;
+          sum += pj * min(raw * lbs_wl_share(row, f, j), min(ro[i] * (wo * bo[j]), ri[i] * (wn * bn[j])));
+        }
       }
       if (pl > 0.0) pdf += tp * pl / (6.0 * total);
       wave[i] = sum;
@@ -224,7 +252,18 @@ bool lbs_wave_draw(LbsParams p, LbsWave w, vec3 v, float x, float y, float z, ve
   wi = vec3(0.0);
   if (w.all_orders != 0.0) {
     float beta[LBS_WL_N], disc[LBS_WL_N], e = 3.0 * z - float(lane);
-    e *= lbs_wl_budgets(v, 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n, s, beta, disc);
+    float k = 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n;
+    float total = lbs_wl_budgets(v, k, s, beta, disc);
+    if (lbs_wave_fine(w, c)) {
+      float kf = 2.0 * LB_PI * w.fine_height_rms_nm / n, sf = w.fine_correlation_length_nm / n;
+      float wf = lbs_wave_fine_share(v.z, k, kf, sf), bf[LBS_WL_N], df[LBS_WL_N];
+      float coarse = (1.0 - wf) * total, tf = lbs_wl_budgets(v, kf, vec2(sf), bf, df);
+      e *= coarse + wf * tf;
+      if (e >= coarse && wf > 0.0) {
+        e = (e - coarse) / wf;
+        beta = bf; disc = df; s = l = vec2(sf);
+      } else e /= 1.0 - wf;
+    } else e *= total;
     int last = -1;
     for (int j = 0; j < LBS_WL_N; ++j) {
       if (!(beta[j] > 0.0)) continue;

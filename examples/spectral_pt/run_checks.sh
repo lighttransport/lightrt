@@ -249,6 +249,7 @@ fi
 #    light-sampled and the bounce part each against direct integration (within
 #    five standard errors + 0.2 %), albedo <= 1, and the sun in a mirror
 "$BIN" --check-lb
+"$BIN" --check-lobes
 # 17. LightBSDF images against mtlxrender --spectral (MTLXRENDER=binary), 1 %
 #    on 16x16 blocks, for eight materials on every backend
 if [ -x "${MTLXRENDER:-}" ]; then

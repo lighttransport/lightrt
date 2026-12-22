@@ -11,6 +11,8 @@ typedef struct {
     float all_orders;   /* 0: first-order lobe (default); else the mix of wave_lobes.h */
     /* brushed: the length along local y, the first length being along x; 0 = the same */
     float correlation_length_v_nm, coat_correlation_length_v_nm;
+    /* metal with all_orders: a second, finer and independent height field on the first; 0 = none */
+    float fine_height_rms_nm, fine_correlation_length_nm;
 } LbsWave;
 
 SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
@@ -29,6 +31,22 @@ SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
 SP_FN float lbs_wave_length_v(LbsWave w, int c) {
     float l = c ? w.coat_correlation_length_v_nm : w.correlation_length_v_nm;
     return l > 0 ? l : c ? w.coat_correlation_length_nm : w.correlation_length_nm;
+}
+
+SP_FN int lbs_wave_fine(LbsWave w, int c) {
+    return !c && w.all_orders && w.fine_height_rms_nm > 0 && w.fine_height_rms_nm <= 1e6f
+        && w.fine_correlation_length_nm > 0 && w.fine_correlation_length_nm <= 1e6f;
+}
+/* Two independent height fields multiply their characteristic functions, so with phase variances
+ * g, gf the scattered part 1 - exp(-g-gf) is exp(-gf) (1 - exp(-g)) of the coarse lobes and
+ * 1 - exp(-gf) of the fine ones (narrower coarse lobes than fine ones are not convolved).
+ * This is the fine lobes' part of a direction's budget: any value in [0,1] keeps the energy
+ * bound. It is the largest that partners up to the fine lobe's width from the mirror need. */
+SP_FN float lbs_wave_fine_share(float mu, float k, float kf, float s) {
+    float st = sqrtf(lbs_wl_max(0,1-mu*mu)), t = lbs_wl_max(0,st-1/s);
+    float z = mu+sqrtf(1-t*t), g = k*z, f = kf*z;
+    g *= g; f *= f;
+    return g+f > 0 ? expm1f(-f)/expm1f(-g-f) : 0;
 }
 
 /* Probability of the wave proposal (mirror, then continuous, half each) for a mix t. A coat
@@ -68,28 +86,43 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
         float k = 2*LB_PI*h/n, r = l/n, rv = lv/n;
         float f = c ? s.f0c : lb_clamp01(q.base_color[i]);
         float b = c ? lbs_wave_budget(&s,s.v.z,i) : 1;
-        float z = 2*k*s.v.z;
+        int fine = lbs_wave_fine(w,c);
+        float kf = fine ? 2*LB_PI*w.fine_height_rms_nm/n : 0, ks = fine ? sqrtf(k*k+kf*kf) : k;
+        float z = 2*ks*s.v.z;
         float d = fminf(b,cw*lb_schlick(f,s.v.z)*expf(-z*z));
         if (delta) { delta[i]=t*d; continue; }
         float bi = c ? lbs_wave_budget(&s,wi.z,i) : 1;
-        z = 2*k*wi.z;
+        z = 2*ks*wi.z;
         float di = fminf(bi,cw*lb_schlick(f,wi.z)*expf(-z*z));
-        z = k*a.z;
+        z = ks*a.z;
         float raw = cw*lb_schlick(f,vh)*(-expm1f(-z*z));
         if (w.all_orders) {
-            float share[LBS_WL_N], sum = 0, pl = 0;
+            float share[LBS_WL_N], sum = 0, pl = 0, total = 0;
             float q2 = a.x*a.x+a.y*a.y;
-            const LbsWlBudget *o = lbs_wl_cached2(&cache->out,s.v,k,r,rv);
-            const float *bo = o->beta;
-            const float *bn = lbs_wl_cached2(&cache->in,wi,k,r,rv)->beta;
-            lbs_wl_shares(z*z,share);
-            for (int j=0;j<LBS_WL_N;j++) {
-                if (!(bo[j] > 0)) continue;
-                float pj = (l == lv ? lbs_wl_density(j,r,q2) : lbs_wl_density2(j,r,rv,a.x,a.y))*wi.z;
-                pl += bo[j]*pj;
-                sum += pj*lbs_wl_min(raw*share[j],lbs_wl_min((b-d)*bo[j],(bi-di)*bn[j]));
+            for (int m=0;m<=fine;m++) {      /* the coarse lobes, then the fine ones */
+                float ko = m ? kf : k, sx = m ? w.fine_correlation_length_nm/n : r, sy = m ? sx : rv;
+                float wo = 1, wn = 1, part = raw;
+                if (fine) {
+                    float sf = w.fine_correlation_length_nm/n, x = kf*a.z, y = k*a.z;
+                    wo = lbs_wave_fine_share(s.v.z,k,kf,sf);
+                    wn = lbs_wave_fine_share(wi.z,k,kf,sf);
+                    if (!m) { wo = 1-wo; wn = 1-wn; }
+                    part = cw*lb_schlick(f,vh)*(m ? -expm1f(-x*x) : expf(-x*x)*-expm1f(-y*y));
+                }
+                const LbsWlBudget *o = lbs_wl_cached2(&cache->out,s.v,ko,sx,sy);
+                const float *bo = o->beta;
+                const float *bn = lbs_wl_cached2(&cache->in,wi,ko,sx,sy)->beta;
+                z = ko*a.z;
+                lbs_wl_shares(z*z,share);
+                total += wo*o->total;
+                for (int j=0;j<LBS_WL_N;j++) {
+                    if (!(bo[j] > 0)) continue;
+                    float pj = (sx == sy ? lbs_wl_density(j,sx,q2) : lbs_wl_density2(j,sx,sy,a.x,a.y))*wi.z;
+                    pl += wo*bo[j]*pj;
+                    sum += pj*lbs_wl_min(part*share[j],lbs_wl_min((b-d)*(wo*bo[j]),(bi-di)*(wn*bn[j])));
+                }
             }
-            if (pl > 0) pdf += tp*pl/(6*o->total);
+            if (pl > 0) pdf += tp*pl/(6*total);
             out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
             continue;
         }
@@ -129,8 +162,22 @@ SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, 
     if (w.all_orders) {
         float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
         const LbsWlBudget *b = lbs_wl_cached2(&cache->out,v,2*LB_PI*h/n,l/n,lv/n);
-        const float *beta = b->beta, *disc = b->disc;
         float e = (3*z-lane)*b->total;
+        if (lbs_wave_fine(w,c)) {
+            float kf = 2*LB_PI*w.fine_height_rms_nm/n, sf = w.fine_correlation_length_nm/n;
+            float wf = lbs_wave_fine_share(v.z,2*LB_PI*h/n,kf,sf);
+            float coarse = (1-wf)*b->total;
+            const LbsWlBudget *bf = lbs_wl_cached2(&cache->out,v,kf,sf,sf);
+            e = (3*z-lane)*(coarse+wf*bf->total);
+            if (e >= coarse && wf > 0) {
+                e = (e-coarse)/wf;
+                b = bf; l = lv = w.fine_correlation_length_nm;
+            } else {
+                e /= 1-wf;
+                b = lbs_wl_cached2(&cache->out,v,2*LB_PI*h/n,l/n,lv/n);   /* bf may have replaced it */
+            }
+        }
+        const float *beta = b->beta, *disc = b->disc;
         int j = 0, last = -1;
         for (;j<LBS_WL_N;j++) {
             if (!(beta[j] > 0)) continue;

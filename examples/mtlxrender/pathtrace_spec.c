@@ -172,7 +172,8 @@ static const struct { const char *name; size_t at; int n; } spec_inputs[] = {
     {"wave_weight", WV(0), 1}, {"height_rms_nm", WV(1), 1}, {"correlation_length_nm", WV(2), 1},
     {"coat_wave_weight", WV(3), 1}, {"coat_height_rms_nm", WV(4), 1},
     {"coat_correlation_length_nm", WV(5), 1}, {"correlation_length_v_nm", WV(7), 1},
-    {"coat_correlation_length_v_nm", WV(8), 1}, {"wave_rotation", WV(9), 1}};
+    {"coat_correlation_length_v_nm", WV(8), 1}, {"wave_rotation", WV(9), 1},
+    {"fine_height_rms_nm", WV(10), 1}, {"fine_correlation_length_nm", WV(11), 1}};
 #undef LP
 #undef WV
 
@@ -279,6 +280,8 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             s->wave[7] = in_float(n, "correlation_length_v_nm", 0.0f);
             s->wave[8] = in_float(n, "coat_correlation_length_v_nm", 0.0f);
             s->wave[9] = in_float(n, "wave_rotation", 0.0f);
+            s->wave[10] = in_float(n, "fine_height_rms_nm", 0.0f);
+            s->wave[11] = in_float(n, "fine_correlation_length_nm", 0.0f);
         }
         LbsParams *l = &s->lp;
         l->base_weight = in_float(n, "base_weight", 1.0f);

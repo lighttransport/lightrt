@@ -76,6 +76,7 @@ typedef struct {
     /* pending material shader nodenames (top-level scope) */
     char **mat_shadernames;
     char **mat_volumenames;
+    const char *root_pre;
 } Builder;
 
 static int add_graph(Builder *b, const char *name) {
@@ -400,6 +401,173 @@ static int find_shader(Builder *b, char *ref) {
     return gid >= 0 ? resolve_graph_output(b, gid, bar + 1, &sub) : -1;
 }
 
+/* Nodes, interface inputs and outputs of a nodegraph element. */
+static void add_graph_children(Builder *b, const XmlNode *el, int gid, const char *gpre) {
+    for (int j = 0; j < el->nchild; j++) {
+        const XmlNode *c = &el->children[j];
+        if (!strcmp(c->tag, "output")) {
+            b->outs = realloc(b->outs, sizeof(*b->outs) * (b->nout + 1));
+            b->outs[b->nout].graph_id = gid;
+            b->outs[b->nout].name = strdup(xml_attr(c, "name") ? xml_attr(c, "name") : "");
+            const char *nn = xml_attr(c, "nodename");
+            b->outs[b->nout].nodename = strdup(nn ? nn : "");
+            const char *sub = xml_attr(c, "output");
+            b->outs[b->nout].sub = sub ? strdup(sub) : NULL;
+            b->nout++;
+        } else if (!strcmp(c->tag, "input")) {
+            /* nodegraph interface input: a node of category "input"
+             * whose self-input carries the interface's value (or an
+             * upstream connection). Referenced via interfacename. */
+            int nid = add_node(b, "input", xml_attr(c, "name"), parse_type(xml_attr(c, "type")), gid);
+            node_add_input(&b->d.nodes[nid], c, gpre);
+        } else {
+            int nid = add_node(b, c->tag, xml_attr(c, "name"), parse_type(xml_attr(c, "type")), gid);
+            node_set_nodedef(&b->d.nodes[nid], c);
+            const char *npre = xml_attr(c, "fileprefix") ? xml_attr(c, "fileprefix") : gpre;
+            for (int k = 0; k < c->nchild; k++)
+                if (!strcmp(c->children[k].tag, "input"))
+                    node_add_input(&b->d.nodes[nid], &c->children[k], npre);
+        }
+    }
+}
+
+/* ---- custom node definitions -------------------------------------------
+ * A node whose category is defined by a <nodedef> of the document with a nodegraph
+ * implementation becomes a private copy of that graph. The copy's interface inputs take
+ * the instance's inputs, else the definition's defaults; the instance itself turns into a node of
+ * category "input", which forwards the graph's output. */
+static const XmlNode *custom_nodedef(const XmlNode *mx, const MtlxNode *n) {
+    for (int i = 0; i < mx->nchild; i++) {
+        const XmlNode *d = &mx->children[i];
+        const char *name = xml_attr(d, "name"), *node = xml_attr(d, "node");
+        if (strcmp(d->tag, "nodedef") || !name || !node || strcmp(node, n->category)) continue;
+        if (n->nodedef) {
+            if (!strcmp(n->nodedef, name)) return d;
+            continue;
+        }
+        /* overloads: the first with the instance's inputs */
+        int match = 1;
+        for (int j = 0; j < n->ninput && match; j++) {
+            match = 0;
+            for (int k = 0; k < d->nchild && !match; k++) {
+                const XmlNode *in = &d->children[k];
+                match = !strcmp(in->tag, "input") && xml_attr(in, "name") && !strcmp(xml_attr(in, "name"), n->inputs[j].name) &&
+                        parse_type(xml_attr(in, "type")) == n->inputs[j].type;
+            }
+        }
+        if (match) return d;
+    }
+    return NULL;
+}
+static const XmlNode *custom_graph(const XmlNode *mx, const char *def) {
+    const char *graph = NULL;
+    for (int i = 0; i < mx->nchild; i++) {
+        const XmlNode *g = &mx->children[i];
+        const char *of = xml_attr(g, "nodedef");
+        if (!of || strcmp(of, def)) continue;
+        if (!strcmp(g->tag, "nodegraph")) return g;
+        if (!strcmp(g->tag, "implementation") && !graph) graph = xml_attr(g, "nodegraph");
+    }
+    for (int i = 0; graph && i < mx->nchild; i++) {
+        const XmlNode *g = &mx->children[i];
+        if (!strcmp(g->tag, "nodegraph") && xml_attr(g, "name") && !strcmp(xml_attr(g, "name"), graph)) return g;
+    }
+    return NULL;
+}
+static void expand_custom_nodes(Builder *b, const XmlNode *mx) {
+    enum { MAX_NODES = 1 << 16 }; /* a definition that contains itself never ends */
+    for (int i = 0; i < b->d.nnode && b->d.nnode < MAX_NODES; i++) {
+        const MtlxNode *n = &b->d.nodes[i];
+        if (!strcmp(n->category, "input")) continue;
+        const XmlNode *def = custom_nodedef(mx, n);
+        const XmlNode *graph = def ? custom_graph(mx, xml_attr(def, "name")) : NULL;
+        const char *out = NULL;
+        int nout = 0;
+        for (int k = 0; graph && k < graph->nchild; k++)
+            if (!strcmp(graph->children[k].tag, "output")) { out = xml_attr(&graph->children[k], "name"); nout++; }
+        if (nout != 1 || !out) continue; /* several outputs: stays an unknown node */
+        char name[48];
+        snprintf(name, sizeof name, "__mtlx_instance_%d", i);
+        int gid = add_graph(b, name), scope = n->graph_id;
+        const char *pre = xml_attr(graph, "fileprefix") ? xml_attr(graph, "fileprefix") : b->root_pre;
+        for (int k = 0; k < def->nchild; k++) {
+            const XmlNode *x = &def->children[k];
+            if (strcmp(x->tag, "input") || !xml_attr(x, "name")) continue;
+            int id = add_node(b, "input", xml_attr(x, "name"), parse_type(xml_attr(x, "type")), gid);
+            MtlxNode *port = &b->d.nodes[id], *inst = &b->d.nodes[i];
+            node_add_input(port, x, pre);
+            MtlxInput *to = &port->inputs[0];
+            for (int j = 0; j < inst->ninput; j++) {
+                MtlxInput *from = &inst->inputs[j];
+                if (strcmp(from->name, to->name)) continue;
+                MtlxInput old = *to;
+                *to = *from; /* moves its strings */
+                *from = old;
+                if (to->src_output) { /* resolved in the scope of the instance */
+                    size_t size = strlen(to->src_output) + 16;
+                    char *s = malloc(size);
+                    snprintf(s, size, "@%d:%s", scope, to->src_output);
+                    free(to->src_output);
+                    to->src_output = s;
+                }
+                break;
+            }
+            const char *geom = xml_attr(x, "defaultgeomprop");
+            to = &b->d.nodes[id].inputs[0];
+            if (geom && !to->has_value && !to->has_connection) {
+                const char *category = NULL;
+                for (size_t g = 0; g < sizeof(g_std_geomprops) / sizeof(g_std_geomprops[0]); g++)
+                    if (!strcmp(g_std_geomprops[g].name, geom)) category = g_std_geomprops[g].category;
+                if (category) {
+                    char from[64];
+                    snprintf(from, sizeof from, "__mtlx_default_%s", xml_attr(x, "name"));
+                    int at = add_node(b, category, from, parse_type(xml_attr(x, "type")), gid);
+                    if (!strcmp(geom, "Nworld") || !strcmp(geom, "Tworld") || !strcmp(geom, "Bworld") || !strcmp(geom, "Pworld"))
+                        node_add_geometry_literal(&b->d.nodes[at], "space", MV_STRING, "world");
+                    to = &b->d.nodes[id].inputs[0];
+                    to->src_node = at;
+                    to->has_connection = 1;
+                }
+            }
+        }
+        /* The graph's own children; an <input> element there would hide the definition's. */
+        for (int k = 0; k < graph->nchild; k++) {
+            XmlNode one = *graph;
+            one.children = &graph->children[k];
+            one.nchild = 1;
+            if (strcmp(graph->children[k].tag, "input")) add_graph_children(b, &one, gid, pre);
+        }
+        MtlxNode *inst = &b->d.nodes[i];
+        for (int j = 0; j < inst->ninput; j++) {
+            free(inst->inputs[j].name); free(inst->inputs[j].value.s);
+            free(inst->inputs[j].src_output); free(inst->inputs[j].channels);
+        }
+        inst->inputs = realloc(inst->inputs, sizeof(MtlxInput));
+        memset(inst->inputs, 0, sizeof(MtlxInput));
+        inst->ninput = 1;
+        inst->inputs[0].name = strdup("in");
+        inst->inputs[0].type = inst->type;
+        inst->inputs[0].src_node = -1;
+        inst->inputs[0].has_connection = 1;
+        size_t size = strlen(name) + strlen(out) + 4;
+        inst->inputs[0].src_output = malloc(size);
+        snprintf(inst->inputs[0].src_output, size, "G:%s|%s", name, out);
+        free(inst->category);
+        inst->category = strdup("input");
+        free(inst->nodedef);
+        inst->nodedef = NULL;
+    }
+}
+/* The node that a chain of forwarding "input" nodes ends at. */
+static int forwarded(const MtlxDoc *d, int id) {
+    for (int k = 0; k < 64 && id >= 0; k++) {
+        const MtlxNode *n = &d->nodes[id];
+        if (strcmp(n->category, "input") || n->ninput != 1 || n->inputs[0].src_node < 0) break;
+        id = n->inputs[0].src_node;
+    }
+    return id;
+}
+
 static MtlxDoc *mtlx_build(XmlNode *root) {
     if (!root) return NULL;
     const XmlNode *mx = xml_child(root, "materialx");
@@ -411,6 +579,7 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
     /* document-level file prefix (prepended to all filename values in scope) */
     const char *root_pre = xml_attr(mx, "fileprefix");
     if (!root_pre) root_pre = "";
+    b.root_pre = root_pre;
 
     /* ---- pass A: create nodes, graphs, outputs, materials, assigns ---- */
     for (int i = 0; i < mx->nchild; i++) {
@@ -422,32 +591,7 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
             /* a nodegraph fileprefix replaces the document one within the graph */
             const char *gfp = xml_attr(el, "fileprefix");
             const char *gpre = gfp ? gfp : root_pre;
-            for (int j = 0; j < el->nchild; j++) {
-                const XmlNode *c = &el->children[j];
-                if (!strcmp(c->tag, "output")) {
-                    b.outs = realloc(b.outs, sizeof(*b.outs) * (b.nout + 1));
-                    b.outs[b.nout].graph_id = gid;
-                    b.outs[b.nout].name = strdup(xml_attr(c, "name") ? xml_attr(c, "name") : "");
-                    const char *nn = xml_attr(c, "nodename");
-                    b.outs[b.nout].nodename = strdup(nn ? nn : "");
-                    const char *sub = xml_attr(c, "output");
-                    b.outs[b.nout].sub = sub ? strdup(sub) : NULL;
-                    b.nout++;
-                } else if (!strcmp(c->tag, "input")) {
-                    /* nodegraph interface input: a node of category "input"
-                     * whose self-input carries the interface's value (or an
-                     * upstream connection). Referenced via interfacename. */
-                    int nid = add_node(&b, "input", xml_attr(c, "name"), parse_type(xml_attr(c, "type")), gid);
-                    node_add_input(&b.d.nodes[nid], c, gpre);
-                } else {
-                    int nid = add_node(&b, c->tag, xml_attr(c, "name"), parse_type(xml_attr(c, "type")), gid);
-                    node_set_nodedef(&b.d.nodes[nid], c);
-                    const char *npre = xml_attr(c, "fileprefix") ? xml_attr(c, "fileprefix") : gpre;
-                    for (int k = 0; k < c->nchild; k++)
-                        if (!strcmp(c->children[k].tag, "input"))
-                            node_add_input(&b.d.nodes[nid], &c->children[k], npre);
-                }
-            }
+            add_graph_children(&b, el, gid, gpre);
         } else if (!strcmp(tag, "geompropdef")) {
             /* Consumed by geometry-default resolution below. */
         } else if (is_shader_category(tag)) {
@@ -502,6 +646,8 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
         }
     }
 
+    expand_custom_nodes(&b, mx);
+
     /* Bind every input a standard-library definition declares but the
      * instance omits to the definition's default value. */
     for (int i = 0; i < b.d.nnode; i++) apply_stdlib_defaults(&b.d.nodes[i]);
@@ -526,18 +672,24 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
             MtlxInput *in = &n->inputs[j];
             if (!in->src_output) continue; /* literal or unconnected */
             char *enc = in->src_output;
+            int scope = n->graph_id;
+            if (enc[0] == '@') { /* an input of a custom node: names of the instance's graph */
+                char *end;
+                scope = (int)strtol(enc + 1, &end, 10);
+                memmove(enc, end + 1, strlen(end + 1) + 1);
+            }
             if (enc[0] == 'N' && enc[1] == ':') {
                 char *sep = strchr(enc + 2, '\x01');
                 char *sub = NULL;
                 if (sep) { *sep = '\0'; if (sep[1]) sub = sep + 1; }
-                int nid = mtlx_find_node(&b.d, n->graph_id, enc + 2);
+                int nid = mtlx_find_node(&b.d, scope, enc + 2);
                 in->src_node = nid;
                 char *subdup = sub ? strdup(sub) : NULL;
                 free(in->src_output);
                 in->src_output = subdup;
             } else if (enc[0] == 'I' && enc[1] == ':') {
                 /* interface input: bind to the owning graph's "input" node. */
-                int nid = mtlx_find_node(&b.d, n->graph_id, enc + 2);
+                int nid = mtlx_find_node(&b.d, scope, enc + 2);
                 in->src_node = nid;
                 free(in->src_output);
                 in->src_output = NULL;
@@ -556,10 +708,29 @@ static MtlxDoc *mtlx_build(XmlNode *root) {
         }
     }
 
+    /* Closures are looked up by node, not evaluated: point them past the forwarding nodes. */
+    for (int i = 0; i < b.d.nnode; i++)
+        for (int j = 0; j < b.d.nodes[i].ninput; j++) {
+            MtlxInput *in = &b.d.nodes[i].inputs[j];
+            if (in->type == MV_NONE) in->src_node = forwarded(&b.d, in->src_node);
+            /* Names cannot be computed, so one that comes through an interface is a literal. */
+            if ((in->type == MV_FILENAME || in->type == MV_STRING) && in->src_node >= 0) {
+                const MtlxNode *from = &b.d.nodes[forwarded(&b.d, in->src_node)];
+                if (strcmp(from->category, "input") || from->ninput != 1 || from->inputs[0].has_connection ||
+                    !from->inputs[0].value.s) continue;
+                free(in->value.s);
+                in->value = from->inputs[0].value;
+                in->value.s = strdup(in->value.s);
+                in->has_value = 1;
+                in->has_connection = 0;
+                in->src_node = -1;
+            }
+        }
+
     /* ---- resolve material surface nodes (top-level scope) ---- */
     for (int i = 0; i < b.d.nmat; i++) {
-        b.d.mats[i].surface_node = find_shader(&b, b.mat_shadernames[i]);
-        b.d.mats[i].volume_node = find_shader(&b, b.mat_volumenames[i]);
+        b.d.mats[i].surface_node = forwarded(&b.d, find_shader(&b, b.mat_shadernames[i]));
+        b.d.mats[i].volume_node = forwarded(&b.d, find_shader(&b, b.mat_volumenames[i]));
         free(b.mat_shadernames[i]);
         free(b.mat_volumenames[i]);
     }

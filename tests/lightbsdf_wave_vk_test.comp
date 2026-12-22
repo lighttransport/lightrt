@@ -3,7 +3,7 @@
 #include "../vk/shaders/lightbsdf.glsl"
 #include "../vk/shaders/lightbsdf_spectral.glsl"
 #include "../vk/shaders/lightbsdf_wave.glsl"
-// Row (104 floats, WaveRow): LbsParams (81 words), wo.xyz, wi.xyz, nm.xyz, r.xyzw, seed, LbsWave (9 words).
+// Row (106 floats, WaveRow): LbsParams (81 words), wo.xyz, wi.xyz, nm.xyz, r.xyzw, seed, LbsWave (11 words).
 // Result (16 floats): eval value.xyz, pdf, ok, sample weight.xyz, sample pdf, wi.xyz, transmitted, delta.
 layout(local_size_x = 64) in;
 layout(binding=0, std430) readonly buffer In { float in_[]; };
@@ -15,7 +15,7 @@ vec3 v3(uint k) { return vec3(in_[k], in_[k+1u], in_[k+2u]); }
 bool b(uint k) { return floatBitsToInt(in_[k]) != 0; }
 void main() {
   uint i = gl_GlobalInvocationID.x; if (i >= pc.count) return;
-  uint o = i * 104u;
+  uint o = i * 106u;
   LbsParams p;
   p.base_weight = f(o); p.base_lo = v4(o+1u); p.base_hi = v4(o+5u); p.base_metalness = f(o+9u);
   p.specular_weight = f(o+10u); p.specular_roughness = f(o+11u); p.specular_ior = f(o+12u);
@@ -30,7 +30,7 @@ void main() {
   vec3 wo = v3(o+81u), wi = v3(o+84u), nm = v3(o+87u);
   vec4 r = v4(o+90u);
   uint seed = floatBitsToUint(in_[o+94u]);
-  LbsWave w = LbsWave(f(o+95u), f(o+96u), f(o+97u), f(o+98u), f(o+99u), f(o+100u), f(o+101u), f(o+102u), f(o+103u));
+  LbsWave w = LbsWave(f(o+95u), f(o+96u), f(o+97u), f(o+98u), f(o+99u), f(o+100u), f(o+101u), f(o+102u), f(o+103u), f(o+104u), f(o+105u));
   vec3 value; float pdf = lbs_wave_eval(p, w, wo, wi, nm, value);
   vec3 sw, swi; float spdf; bool tr, dl;
   bool ok = lbs_wave_sample(p, w, wo, r, seed, nm, swi, sw, spdf, tr, dl);

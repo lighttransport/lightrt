@@ -288,12 +288,15 @@ static V channels(SptGraph *g, V v, const char *ch, MtlxType type) {
     return pack(g, n == 2 ? MV_VEC2 : n == 3 ? (type == MV_VEC3 ? MV_VEC3 : MV_COLOR3)
                    : type == MV_VEC4 ? MV_VEC4 : MV_COLOR4, l[0], l[1], l[2], l[3]);
 }
+static V artistic_ior(SptGraph *g, const MtlxNode *n, int extinction);
 static V input(SptGraph *g, const MtlxInput *in) {
     V r;
     if (!in) return zero(g, MV_NONE);
     if (in->src_node >= 0) {
         const char *cat = g->doc->nodes[in->src_node].category, *out = in->src_output;
-        if (out && (!strcmp(cat, "artistic_ior") || !strcmp(cat, "chiang_hair_roughness") || !strncmp(cat, "flake", 5))) {
+        if (out && !strcmp(cat, "artistic_ior"))
+            return channels(g, artistic_ior(g, &g->doc->nodes[in->src_node], !strcmp(out, "extinction")), in->channels, in->type);
+        if (out && (!strcmp(cat, "chiang_hair_roughness") || !strncmp(cat, "flake", 5))) {
             fail(g, "input '%s': output '%s' of a %s node is not supported", in->name, out, cat);
             return zero(g, in->type);
         }
@@ -904,6 +907,18 @@ static V compile(SptGraph *g, const MtlxNode *n) {
     if (IS("transformpoint") || IS("transformvector")) return to_v3(g, in_or(g, n, "in", zero(g, MV_VEC3)), MV_VEC3);
     if (IS("transformnormal")) return normalize(g, to_v3(g, in_or(g, n, "in", zero(g, MV_VEC3)), MV_VEC3));
     if (IS("viewdirection") || IS("viewdir")) return geom(g, SPT_GG_V, MV_VEC3);
+    if (IS("roughness_anisotropy")) {
+        V r = to_float(g, in_f(g, n, "roughness", 0.0f)), a = to_float(g, in_f(g, n, "anisotropy", 0.0f));
+        r = clamp(g, mul(g, r, r), 1e-8f, 1.0f);
+        V s = un(g, SPT_G_SQRT, one_minus(g, clamp(g, a, 0.0f, 0.98f)));
+        return pack(g, MV_VEC2, bin(g, SPT_G_MIN, quo(g, r, s), flt(g, 1.0f)), mul(g, r, s), z, z);
+    }
+    if (IS("roughness_dual")) {
+        V r = in_or(g, n, "roughness", zero(g, MV_VEC2)), x = lane(g, r, 0), y = lane(g, r, 1);
+        x = clamp(g, mul(g, x, x), 1e-8f, 1.0f);
+        y = sel(g, SPT_G_SELGT, flt(g, 0.0f), y, x, clamp(g, mul(g, y, y), 1e-8f, 1.0f));
+        return pack(g, MV_VEC2, x, y, z, z);
+    }
     if (IS("constant")) return in_or(g, n, "value", z);
     if (IS("dot")) return in_or(g, n, "in", z);
     if (IS("place2d")) {
@@ -1693,7 +1708,8 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         {"correlation_length_nm", SPT_LB_WAVE + 2, 1, 1000}, {"coat_wave_weight", SPT_LB_WAVE + 3, 1, 0},
         {"coat_height_rms_nm", SPT_LB_WAVE + 4, 1, 20}, {"coat_correlation_length_nm", SPT_LB_WAVE + 5, 1, 1000},
         {"wave_all_orders", SPT_LB_WAVE + 6, 1, 0}, {"correlation_length_v_nm", SPT_LB_WAVE + 7, 1, 0},
-        {"coat_correlation_length_v_nm", SPT_LB_WAVE + 8, 1, 0}, {"wave_rotation", SPT_LB_BRUSH, 1, 0}};
+        {"coat_correlation_length_v_nm", SPT_LB_WAVE + 8, 1, 0}, {"wave_rotation", SPT_LB_BRUSH, 1, 0},
+        {"fine_height_rms_nm", SPT_LB_FINE, 1, 0}, {"fine_correlation_length_nm", SPT_LB_FINE + 1, 1, 0}};
     const int wave = !strcmp(n->category, "lightbsdf_wave_surface");
     int glass = 0, thin = 0, diffracts = 0;
     for (size_t i = 0; i < sizeof P / sizeof P[0]; i++) {
@@ -1742,9 +1758,11 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
  * a probability proportional to its weight; its record then describes that stack, and
  * SPT_GR_SCALE carries the sum of the weights. Within a stack LightBSDF's coat and base
  * share the energy by its own rule, not by MaterialX's albedo scaling. */
-enum { BODY_NONE, BODY_DIFFUSE, BODY_SSS, BODY_METAL, BODY_GLASS };
+/* A body from BODY_TRANSLUCENT on is a lobe of its own (SPT_GR_LOBE), without interfaces over it. */
+enum { BODY_NONE, BODY_DIFFUSE, BODY_SSS, BODY_METAL, BODY_GLASS, BODY_TRANSLUCENT, BODY_CONTY, BODY_ZELTNER, BODY_ANISO };
 typedef struct {
     V w, colour, rough, ior, coat_rough, coat_ior; /* colour: of the body */
+    V ax, ay;                                      /* GGX widths of BODY_ANISO */
     V tint;                                        /* factor of the whole stack, when tinted */
     int body, spec, coat, tinted, depth;
     const MtlxInput *normal;
@@ -1802,6 +1820,9 @@ static void stacks(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d, int dept
 static Stack cover(SptGraph *g, const Stack *t, const Stack *b, Notes *d) {
     Stack s = *b;
     if (b->tinted) fail(g, "a layer over a BSDF multiplied by a colour is not supported");
+    if (b->body == BODY_TRANSLUCENT) fail(g, "a layer over a translucent BSDF is not supported");
+    if (b->body == BODY_CONTY || b->body == BODY_ZELTNER) { note(d, "sheen below a layer"); return *t; }
+    if (b->body == BODY_ANISO) { note(d, "anisotropic roughness below a layer"); s.body = BODY_METAL; }
     if (!s.normal) s.normal = t->normal;
     else if (t->normal && (t->normal->src_node != s.normal->src_node)) note(d, "normal (of an upper layer)");
     if (!b->spec && b->body != BODY_METAL) {
@@ -1815,12 +1836,50 @@ static Stack cover(SptGraph *g, const Stack *t, const Stack *b, Notes *d) {
     } else fail(g, "more than two dielectric layers over a body are not supported");
     return s;
 }
+/* a polynomial c0 + c1 x + ... in the scalar x */
+static V poly(SptGraph *g, V x, int n, const float *c) {
+    V r = flt(g, c[n - 1]);
+    for (int k = n - 2; k >= 0; k--) r = add(g, mul(g, r, x), flt(g, c[k]));
+    return r;
+}
+/* MaterialX's fits (genglsl mx_microfacet_sheen.glsl). Conty-Kulla's is also in spt_conty_albedo, which
+ * divides it out again: rounding aside, only its use below the sheen matters. */
+static V sheen_albedo(SptGraph *g, const MtlxInput *normal, V y, int zeltner) {
+    V nn = normal ? normalize(g, to_v3(g, node(g, normal->src_node), MV_VEC3)) : geom(g, SPT_GG_N, MV_VEC3);
+    V x = dotn(g, nn, geom(g, SPT_GG_V, MV_VEC3), 3);
+    x = clamp(g, un(g, SPT_G_ABS, x), 1e-4f, 1.0f);
+    if (zeltner) {
+        static const float s0[] = {0, 0.0206607f, 1.58491f}, s1[] = {0.0379424f, 1.32227f, 1},
+                           m0[] = {0, -0.193854f, -1.14885f, 1.7932f, 0, -0.95943f}, m1[] = {0.046391f, 1},
+                           o0[] = {0, 0.000654023f, -0.0207818f, 0.119681f}, o1[] = {1.26264f, -1.92021f, 1};
+        V s = quo(g, poly(g, y, 3, s0), poly(g, y, 3, s1)), m = quo(g, poly(g, y, 6, m0), poly(g, y, 2, m1));
+        V o = quo(g, poly(g, y, 4, o0), poly(g, y, 3, o1)), q = quo(g, sub(g, x, m), s);
+        V e = un(g, SPT_G_EXP, mul(g, flt(g, -0.5f), mul(g, q, q)));
+        return clamp(g, add(g, quo(g, e, mul(g, s, flt(g, 2.5066283f))), o), 0.0f, 1.0f);
+    }
+    static const float a0[] = {13.673f, 799.08825f, 1086.96473f}, a1[] = {-68.78018f, -905.00061f},
+                       b0[] = {1, 442.78211f, 3045.55075f}, b1[] = {61.57746f, 2597.49308f};
+    V a = add(g, poly(g, y, 3, a0), mul(g, x, add(g, poly(g, y, 2, a1), mul(g, x, flt(g, 60.28956f)))));
+    V b = add(g, poly(g, y, 3, b0), mul(g, x, add(g, poly(g, y, 2, b1), mul(g, x, flt(g, 121.81241f)))));
+    return clamp(g, quo(g, a, b), 1e-4f, 1.0f);
+}
+/* Gulbrandsen's metal: the index and extinction of a reflectivity and an edge tint */
+static V artistic_ior(SptGraph *g, const MtlxNode *n, int extinction) {
+    V r = clamp(g, rgb_in(g, n, "reflectivity", .944f, .776f, .373f), 0.0f, 0.99f);
+    V e = rgb_in(g, n, "edge_color", 1, 1, 1), s = un(g, SPT_G_SQRT, r), one = cvec(g, MV_COLOR3, 1, 1, 1, 0);
+    V lo = quo(g, sub(g, one, r), add(g, one, r)), hi = quo(g, add(g, one, s), sub(g, one, s));
+    V ior = add(g, hi, mul(g, sub(g, lo, hi), e));
+    if (!extinction) return ior;
+    V p = add(g, ior, one), m = sub(g, ior, one);
+    V k2 = quo(g, sub(g, mul(g, mul(g, p, p), r), mul(g, m, m)), sub(g, one, r));
+    return un(g, SPT_G_SQRT, bin(g, SPT_G_MAX, k2, zero(g, MV_COLOR3)));
+}
 static void leaf(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d) {
     const char *c = n->category;
     Stack s;
     memset(&s, 0, sizeof s);
     s.colour = s.tint = cvec(g, MV_COLOR3, 1, 1, 1, 0);
-    s.rough = s.coat_rough = flt(g, 1.0f);
+    s.rough = s.coat_rough = s.ax = s.ay = flt(g, 1.0f);
     s.ior = s.coat_ior = flt(g, 1.5f);
     s.normal = find(n, "normal");
     if (s.normal && s.normal->src_node < 0) s.normal = NULL;
@@ -1839,7 +1898,7 @@ static void leaf(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d) {
         /* the closures take GGX widths per axis, LightBSDF a roughness whose square is the width */
         V r = in_or(g, n, "roughness", cvec(g, MV_VEC2, 0.05f, 0.05f, 0, 0));
         V ax = lane(g, r, 0), ay = r.n > 1 ? lane(g, r, 1) : ax;
-        if (ay.id != ax.id && !(is_const(g, ax.id) && is_const(g, ay.id) && cval(g, ax)[0] == cval(g, ay)[0])) note(d, "anisotropic roughness");
+        int aniso = ay.id != ax.id && !(is_const(g, ax.id) && is_const(g, ay.id) && cval(g, ax)[0] == cval(g, ay)[0]);
         V a = un(g, SPT_G_SQRT, bin(g, SPT_G_MAX, mul(g, ax, ay), flt(g, 0.0f)));
         s.rough = clamp(g, un(g, SPT_G_SQRT, a), 0.01f, 1.0f);
         if (!equals(g, to_float(g, in_f(g, n, "thinfilm_thickness", 0.0f)), 0.0f)) note(d, "thin film");
@@ -1865,15 +1924,30 @@ static void leaf(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d) {
                 } else if (!strchr(mode, 'T')) { s.body = BODY_METAL; s.spec = 0; s.colour = f0; }
             }
             if (strchr(mode, 'T')) {
+                if (aniso) note(d, "anisotropic roughness");
+                aniso = 0;
                 s.body = BODY_GLASS;
                 s.colour = tint;
                 if (!strcmp(mode, "T")) s.spec = 0; /* an interface above it may set the reflection */
             } else if (!equals(g, tint, 1.0f)) note(d, "tint");
         }
+        if (aniso && s.body == BODY_METAL) {
+            const MtlxInput *t = find(n, "tangent");
+            if (t && t->src_node >= 0 && strcmp(g->doc->nodes[t->src_node].category, "tangent")) note(d, "tangent");
+            s.body = BODY_ANISO;
+            s.ax = clamp(g, ax, 1e-3f, 1.0f);
+            s.ay = clamp(g, ay, 1e-3f, 1.0f);
+        } else if (aniso) note(d, "anisotropic roughness of a dielectric");
     } else if (!strcmp(c, "sheen_bsdf")) {
-        note(d, "sheen_bsdf");
-        o->total = flt(g, 0.0f); /* absent: what lies below stays as it is */
-        return;
+        /* what lies below gets 1 - weight albedo(view), and the lobe is divided by the albedo */
+        const int zeltner = !strcmp(in_string(n, "mode", "conty_kulla"), "zeltner");
+        s.body = zeltner ? BODY_ZELTNER : BODY_CONTY;
+        s.colour = rgb_in(g, n, "color", 1, 1, 1);
+        s.rough = clamp(g, to_float(g, in_f(g, n, "roughness", 0.3f)), zeltner ? 0.01f : 0.005f, 1.0f);
+        o->total = w = mul(g, w, sheen_albedo(g, s.normal, s.rough, zeltner));
+    } else if (!strcmp(c, "translucent_bsdf")) {
+        s.body = BODY_TRANSLUCENT;
+        s.colour = rgb_in(g, n, "color", 1, 1, 1);
     } else {
         fail(g, "%s is not supported", c);
         return;
@@ -2001,11 +2075,12 @@ static void bsdf_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     rec[SPT_LB_IOR] = rec[SPT_LB_COAT_IOR] = 1.5f;
     if (!o.n) { put_rgb(g, SPT_GR_BASE, zero(g, MV_COLOR3)); return; } /* black */
     V cum[MAX_STACKS], v[MAX_STACKS], black = zero(g, MV_COLOR3), nil = flt(g, 0.0f), one = flt(g, 1.0f), sum = nil;
-    int glass = 0, normal = 0, tinted = 0;
+    int glass = 0, normal = 0, tinted = 0, lobes = 0;
     for (int i = 0; i < o.n; i++) {
         cum[i] = sum = i ? add(g, sum, o.s[i].w) : o.s[i].w;
         glass |= o.s[i].body == BODY_GLASS;
         normal |= o.s[i].normal != NULL;
+        lobes |= o.s[i].body >= BODY_TRANSLUCENT;
         tinted |= o.s[i].tinted;
     }
     V at = o.n > 1 ? mul(g, geom(g, SPT_GG_RND, MV_FLOAT), sum) : nil;
@@ -2021,7 +2096,13 @@ static void bsdf_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     PICK(SPT_LB_COAT_ROUGH, s->coat_rough);
     PICK(SPT_LB_COAT_IOR, s->coat_ior);
     PICK(SPT_GR_SSW, s->body == BODY_SSS ? one : nil);
-    PICK_RGB(SPT_GR_BASE, s->body == BODY_DIFFUSE || s->body == BODY_METAL ? s->colour : black);
+    PICK_RGB(SPT_GR_BASE, s->body == BODY_DIFFUSE || s->body == BODY_METAL || s->body >= BODY_TRANSLUCENT ? s->colour : black);
+    if (lobes) {
+        g->flags |= SPT_GF_LOBE;
+        PICK(SPT_GR_LOBE, s->body < BODY_TRANSLUCENT ? nil : flt(g, (float)(s->body - BODY_TRANSLUCENT) + SPT_LOBE_TRANSLUCENT));
+        PICK(SPT_GR_AX, s->ax);
+        PICK(SPT_GR_AY, s->ay);
+    }
     int sss = 0;
     for (int i = 0; i < o.n; i++) sss |= o.s[i].body == BODY_SSS;
     if (sss) PICK_RGB(SPT_GR_SSC, s->body == BODY_SSS ? s->colour : black);

@@ -454,7 +454,7 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tr
     b.p.thin_walled = false; b.p.compensate = false;
     b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
     b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
-    b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u));
+    b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u), lbf(29u), lbf(30u));
     b.nm = lam3; b.ns = ns;
     b.q = lbs_lane_params(b.p, lam3);
     b.q.base_color = kd3;
@@ -493,6 +493,79 @@ float lb_glass_eval(Lb b, bool inside, vec3 wi, out vec3 f) { // wi in the viewe
     f = vec3(0.0);
     if (wi.z == 0.0 || !lb_prepare(b.q, inside ? vec3(b.v.xy, -b.v.z) : b.v, st)) return 0.0;
     return lb_eval_terms_mode(st, wi, f, true, true);
+}
+
+// SPT_GR_LOBE: spt_lobe_eval and spt_lobe_draw
+float conty_albedo(float nv, float r) {
+    float a = 13.673 - 68.78018 * nv + (799.08825 - 905.00061 * nv) * r + 60.28956 * nv * nv + 1086.96473 * r * r;
+    float b = 1.0 + 61.57746 * nv + (442.78211 + 2597.49308 * nv) * r + 121.81241 * nv * nv + 3045.55075 * r * r;
+    return clamp(a / b, 1e-4, 1.0);
+}
+vec2 zeltner_ltc(float x, float y) {
+    return vec2((2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y),
+                sqrt(max(0.0, 1.0 - x)) * (y - 1.0) * y * y * y /
+                    (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y));
+}
+float aniso_len(vec2 a, vec3 w) { return 0.5 * sqrt(a.x * a.x * w.x * w.x + a.y * a.y * w.y * w.y + w.z * w.z); }
+float lobe_rough(float lo) { return clamp(REC[g_rec + 1u], lo, 1.0); }
+vec2 lobe_az(vec3 v) { float t = sqrt(v.x * v.x + v.y * v.y); return t > 1e-6 ? v.xy / t : vec2(1.0, 0.0); }
+float lobe_eval(Lb b, vec3 l, out vec3 f) {
+    const float kind = REC[g_rec + SPT_GR_LOBE], nv = clamp(b.v.z, 1e-4, 1.0);
+    f = vec3(0.0);
+    float pdf = 0.0;
+    if (kind == SPT_LOBE_TRANSLUCENT) {
+        pdf = max(-l.z, 0.0) / PI;
+        f = pdf * b.q.base_color;
+        return pdf;
+    }
+    if (!(l.z > 0.0)) return 0.0;
+    if (kind == SPT_LOBE_CONTY) {
+        vec3 h = lb_normalize(b.v + l);
+        float r = lobe_rough(0.005), s2 = h.x * h.x + h.y * h.y, p = s2 > 0.0 ? pow(s2, 0.5 / r) : 0.0;
+        f = b.q.base_color * ((2.0 + 1.0 / r) * p / (2.0 * PI) / (4.0 * (l.z + nv - l.z * nv)) * l.z / conty_albedo(nv, r));
+        return 0.5 / PI;
+    }
+    if (kind == SPT_LOBE_ZELTNER) {
+        vec2 e = lobe_az(b.v), m = zeltner_ltc(nv, lobe_rough(0.01));
+        float wx = m.x * dot(l.xy, e) + m.y * l.z, wy = m.x * (l.y * e.x - l.x * e.y);
+        float q = m.x / (wx * wx + wy * wy + l.z * l.z);
+        pdf = l.z / PI * q * q;
+        f = pdf * b.q.base_color;
+        return pdf;
+    }
+    const vec2 a = vec2(REC[g_rec + SPT_GR_AX], REC[g_rec + SPT_GR_AY]);
+    vec3 h = lb_normalize(b.v + l);
+    float d = h.x / a.x * (h.x / a.x) + h.y / a.y * (h.y / a.y) + h.z * h.z;
+    float D = 1.0 / (PI * a.x * a.y * d * d), sv = aniso_len(a, b.v), sl = aniso_len(a, l);
+    float voh = clamp(lb_dot(b.v, h), 0.0, 1.0), x = D * l.z / (4.0 * (b.v.z * sl + l.z * sv));
+    for (int c = 0; c < 3; ++c) f[c] = x * lb_schlick(lb_clamp01(b.q.base_color[c]), voh);
+    return D / (4.0 * (sv + 0.5 * b.v.z));
+}
+bool lobe_draw(Lb b, float x, float y, out vec3 l, out vec3 weight, out float pdf) {
+    const float kind = REC[g_rec + SPT_GR_LOBE];
+    float sp, cp, r = sqrt(x), z = sqrt(max(0.0, 1.0 - x));
+    lb_sincos_turn(y, sp, cp);
+    l = vec3(r * cp, r * sp, z);
+    if (kind == SPT_LOBE_TRANSLUCENT) l.z = -z;
+    else if (kind == SPT_LOBE_CONTY) {
+        r = sqrt(max(0.0, x * (2.0 - x)));
+        l = vec3(r * cp, r * sp, 1.0 - x);
+    } else if (kind == SPT_LOBE_ZELTNER) {
+        vec2 e = lobe_az(b.v), m = zeltner_ltc(clamp(b.v.z, 1e-4, 1.0), lobe_rough(0.01));
+        vec2 w = vec2(l.x - l.z * m.y, l.y) / m.x;
+        l = lb_normalize(vec3(w.x * e.x - w.y * e.y, w.x * e.y + w.y * e.x, l.z));
+    } else {
+        const vec2 a = vec2(REC[g_rec + SPT_GR_AX], REC[g_rec + SPT_GR_AY]);
+        vec3 s = lb_normalize(vec3(a * b.v.xy, b.v.z));
+        z = (1.0 - x) * (1.0 + s.z) - s.z;
+        r = sqrt(max(0.0, 1.0 - z * z));
+        vec3 h = lb_normalize(vec3(a * (vec2(r * cp, r * sp) + s.xy), max(z + s.z, 0.0)));
+        l = lb_normalize(2.0 * lb_dot(b.v, h) * h - b.v);
+    }
+    pdf = lobe_eval(b, l, weight);
+    if (!(pdf > 0.0)) return false;
+    weight /= pdf;
+    return true;
 }
 
 vec3 glass_sigma(vec3 colour, float dist, float scatter) { // spt_glass_sigma
@@ -798,8 +871,11 @@ void shade(uint i) {
     Lb lbs;
     float nee_pdf = 0.0; // is_lb: the light's density, 0 = no MIS
     const uint gf = mats(mb + 23u);
-    const bool glass = GLASS && is_lb && (gf & SPT_GF_GLASS) != 0u;
-    const bool thin = glass && (gf & SPT_GF_THIN) != 0u, inside = glass && !thin && cos_front < 0.0;
+    const bool glass = GLASS && is_lb && (gf & (SPT_GF_GLASS | SPT_GF_LOBE)) != 0u;
+    const float kind = glass && (gf & SPT_GF_LOBE) != 0u ? REC[i * SPT_GR_N + SPT_GR_LOBE] : 0.0;
+    const bool lobe = kind > 0.0; // thin: light reaches the surface from both sides
+    const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT : glass && (gf & SPT_GF_THIN) != 0u;
+    const bool inside = glass && !lobe && !thin && (gf & SPT_GF_GLASS) != 0u && cos_front < 0.0;
     if (is_lb) {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
             g_rec = i * SPT_GR_N;
@@ -814,6 +890,10 @@ void shade(uint i) {
         bool mono = P[i].mono != 0u;
         lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir, tri);
         if (glass) lb_glass(lbs, mono, thin);
+        if (lobe && kind == SPT_LOBE_ANISO) {
+            lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
+            lbs.v = lb_normalize(-vec3(dot(rdir, lbs.tx), dot(rdir, lbs.ty), dot(rdir, ns)));
+        }
         // the light branches fill in a white Lambertian without MIS; the BSDF and the MIS weight follow
         kd = vec4(1.0);
     }
@@ -946,7 +1026,8 @@ void shade(uint i) {
         if (S[i].valid != 0u) {
             vec3 f, wl = vec3(sr[4], sr[5], sr[6]);
             float cos_s = dot(ns, wl);
-            float pb = lb_glass_eval(lbs, inside, vec3(dot(wl, lbs.tx), dot(wl, lbs.ty), cos_s), f);
+            wl = vec3(dot(wl, lbs.tx), dot(wl, lbs.ty), cos_s);
+            float pb = lobe ? lobe_eval(lbs, wl, f) : lb_glass_eval(lbs, inside, wl, f);
             float w = nee_pdf > 0.0 ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0;
             S[i].L.xyz *= w * PI * f / abs(cos_s);
             if (!(f.x + f.y + f.z > 0.0)) S[i].valid = 0u;
@@ -955,14 +1036,16 @@ void shade(uint i) {
         vec3 l, weight;
         float lpdf;
         bool crossed, delta;
-        bool ok = lb_sample_mode(lbs.q, true, inside ? vec3(lbs.v.xy, -lbs.v.z) : lbs.v, u,
+        bool ok;
+        if (lobe) { ok = lobe_draw(lbs, u.y, u.z, l, weight, lpdf); delta = false; }
+        else ok = lb_sample_mode(lbs.q, true, inside ? vec3(lbs.v.xy, -lbs.v.z) : lbs.v, u,
                                  uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, lpdf, crossed, delta);
         if (inside) l.z = -l.z;
         vec3 wi = safe_normalize(l.x * lbs.tx + l.y * lbs.ty + l.z * ns);
         if (!ok || !(dot(wi, n) * l.z > 0.0)) { kill(i, T); return; }
         if (l.z < 0.0) {
             org -= 2.0 * pc.eps * n;
-            if (!thin) P[i].sigma.xyz = inside ? vec3(0.0)
+            if (!thin && !lobe) P[i].sigma.xyz = inside ? vec3(0.0)
                 : glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
         }
         float lr[8];

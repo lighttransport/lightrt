@@ -86,21 +86,31 @@
 #define SPT_GT_LOD 64u
 
 /* The record of a hit, in floats: the SPT_LB_* parameters, then */
-#define SPT_GR_BASEW 29u /* base_weight */
-#define SPT_GR_SSW 30u   /* subsurface_weight */
-#define SPT_GR_BASE 31u  /* colours at the path's first three wavelengths */
-#define SPT_GR_COATC 34u
-#define SPT_GR_SSC 37u
-#define SPT_GR_NORMAL 40u /* unit shading normal, on the viewer's side */
-#define SPT_GR_TRANS 43u  /* glass: transmission_weight, transmission_depth, */
-#define SPT_GR_TDEPTH 44u
-#define SPT_GR_TSCAT 45u  /* the mean of transmission_scatter, */
-#define SPT_GR_TRANSC 46u /* and transmission_color at the first three wavelengths */
-#define SPT_GR_EMIT 49u  /* emission: factors of the material's ke spectrum at the first */
-#define SPT_GR_EMITS 52u /* three wavelengths, and the strength */
-#define SPT_GR_SCALE 53u /* factor of the whole BSDF at the first three wavelengths, */
-#define SPT_GR_SCALES 56u /* and its scalar part */
-#define SPT_GR_N 57u
+#define SPT_GR_BASEW 31u /* base_weight */
+#define SPT_GR_SSW 32u   /* subsurface_weight */
+#define SPT_GR_BASE 33u  /* colours at the path's first three wavelengths */
+#define SPT_GR_COATC 36u
+#define SPT_GR_SSC 39u
+#define SPT_GR_NORMAL 42u /* unit shading normal, on the viewer's side */
+#define SPT_GR_TRANS 45u  /* glass: transmission_weight, transmission_depth, */
+#define SPT_GR_TDEPTH 46u
+#define SPT_GR_TSCAT 47u  /* the mean of transmission_scatter, */
+#define SPT_GR_TRANSC 48u /* and transmission_color at the first three wavelengths */
+#define SPT_GR_EMIT 51u  /* emission: factors of the material's ke spectrum at the first */
+#define SPT_GR_EMITS 54u /* three wavelengths, and the strength */
+#define SPT_GR_SCALE 55u /* factor of the whole BSDF at the first three wavelengths, */
+#define SPT_GR_SCALES 58u /* and its scalar part */
+#define SPT_GR_LOBE 59u  /* SPT_LOBE_*: the hit has this lobe instead of LightBSDF, */
+#define SPT_GR_AX 60u    /* and SPT_LOBE_ANISO's GGX widths along the uv tangent and across */
+#define SPT_GR_AY 61u
+#define SPT_GR_N 62u
+
+/* Lobes that LightBSDF lacks. Their colour is the base colour, their roughness SPT_LB_ROUGH. The
+ * sheen lobes are divided by the albedo fits that weight them against what lies below. */
+#define SPT_LOBE_TRANSLUCENT 1.0f /* Lambertian to the other side */
+#define SPT_LOBE_CONTY 2.0f       /* Conty-Kulla sheen */
+#define SPT_LOBE_ZELTNER 3.0f     /* Zeltner's sheen, a linearly transformed cosine */
+#define SPT_LOBE_ANISO 4.0f       /* anisotropic GGX metal, single scattering */
 
 /* SptMatK.g_flags */
 #define SPT_GF_KD 1u     /* the base colour is the material's Kd texture */
@@ -108,6 +118,7 @@
 #define SPT_GF_GLASS 4u  /* transmission_weight may be positive */
 #define SPT_GF_EMIT 16u  /* the graph writes SPT_GR_EMIT; spt_k_emit applies it to light samples */
 #define SPT_GF_SCALE 32u /* the program writes SPT_GR_SCALE */
+#define SPT_GF_LOBE 64u  /* the program may write SPT_GR_LOBE */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif
