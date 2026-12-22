@@ -133,7 +133,8 @@ typedef struct {
     /* lightbsdf_surface (lightbsdf.h) shades by its own model; the fields above
      * that share OpenPBR names carry its inputs. */
     int   surface_model; /* MTLX_SURFACE_* */
-    int   thin_walled;   /* geometry_thin_walled, read for LightBSDF */
+    int   thin_walled;   /* thin walls, used by LightBSDF */
+    float abbe;          /* Abbe number of the interior, 0 = no dispersion; used by LightBSDF */
 } OpenPBRParams;
 
 /* Preserve distinct phase functions in composed VDFs. Exceeding this bound

@@ -2148,6 +2148,9 @@ int mtlx_eval_surface(ShadeContext *ctx, int surface_node, OpenPBRParams *out) {
         out->transmission_depth = in_float(ctx, n, "transmission_depth", 0.0f);
         out->transmission_scatter = in_color(ctx, n, "transmission_scatter", v3_splat(0.0f));
         out->transmission_scatter_anisotropy = in_float(ctx, n, "transmission_scatter_anisotropy", 0.0f);
+        { float ds = in_float(ctx, n, "transmission_dispersion_scale", 0.0f);
+          out->abbe = ds > 0.0f ? in_float(ctx, n, "transmission_dispersion_abbe_number", 20.0f) / ds : 0.0f; }
+        out->thin_walled = in_float(ctx, n, "geometry_thin_walled", 0.0f) != 0.0f;
         out->subsurface = in_float(ctx, n, "subsurface_weight", 0.0f);
         out->subsurface_color = in_color(ctx, n, "subsurface_color", out->subsurface_color);
         out->subsurface_radius = v3_mul(
@@ -2257,6 +2260,8 @@ int mtlx_eval_surface(ShadeContext *ctx, int surface_node, OpenPBRParams *out) {
         out->transmission_depth = in_float(ctx, n, "transmission_depth", 0.0f);
         out->transmission_scatter = in_color(ctx, n, "transmission_scatter", v3_splat(0.0f));
         out->transmission_scatter_anisotropy = in_float(ctx, n, "transmission_scatter_anisotropy", 0.0f);
+        out->abbe = in_float(ctx, n, "transmission_dispersion", 0.0f);
+        out->thin_walled = in_float(ctx, n, "thin_walled", 0.0f) != 0.0f;
         out->subsurface = in_float(ctx, n, "subsurface", 0.0f);
         out->subsurface_color = in_color(ctx, n, "subsurface_color", out->subsurface_color);
         out->subsurface_radius = in_color(ctx, n, "subsurface_radius", v3_splat(1.0f));

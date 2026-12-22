@@ -1,4 +1,5 @@
 #include "bsdf_spec.h"
+#include "dispersion.h"
 
 #include <string.h>
 
@@ -84,6 +85,8 @@ void spec_surface_from_rgb(SpecSurface *s, const OpenPBRParams *p) {
     clamp3(p->transmission_color, c); sp_s8_from_rgb(c, l->transmission_color);
     clamp3(p->subsurface_color, c); sp_s8_from_rgb(c, l->subsurface_color);
     clamp3(p->coat_color, c); sp_s8_from_rgb(c, l->coat_color);
+    if (l->transmission_weight != 0.0f && p->abbe > 0.0f)
+        lb_sellmeier_from_abbe(lb_ior(l->specular_ior), p->abbe, l->specular_b, l->specular_c);
     lbs_prepare(l);
     s->medium_thin = p->thin_walled;
 }
