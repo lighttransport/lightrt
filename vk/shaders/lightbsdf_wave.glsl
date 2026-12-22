@@ -73,6 +73,8 @@ float lbs_wave_mix(LbsParams p, LbsWave w, vec3 v) {
   if (!(h >= 0.0 && h <= 1e6 && l > 0.0 && l <= 1e6)) return 0.0;
   return lb_clamp01(c ? w.coat_wave_weight : w.wave_weight);
 }
+// Probability of the wave proposal; a coat leaves half of the samples to the EXT-004 sampler.
+float lbs_wave_pick(LbsParams p, float t) { return p.base_metalness == 0.0 ? 0.5 * t : t; }
 vec3 lbs_wave_budget(LbState s, float mu) {
   float u = lb_clamp01(s.p.coat_weight) * lb_albedo_upper(s.ac, s.f0c, mu);
   return lb_clamp013(min(vec3(u), vec3(1.0) - lbs_coat_skin_through(s, mu)));
@@ -88,12 +90,12 @@ vec3 lbs_wave_coherent(LbsParams p, LbsWave w, LbState s, float mu, vec3 nm, out
   return d;
 }
 
-// Adds the wave terms to lbs_eval's value and pdf.
-float lbs_wave_terms(LbsParams p, LbsWave w, vec3 v, vec3 wi, vec3 nm, inout vec3 value, float pdf) {
+// Adds the wave terms to lbs_eval's value and pdf. q: the parameters at the wavelengths nm.
+float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 wi, vec3 nm, inout vec3 value, float pdf) {
   float t = lbs_wave_mix(p, w, v);
   if (t == 0.0 || wi.z <= 0.0) return pdf;
   LbState s;
-  if (!lb_prepare(lbs_lane_params(p, nm), v, s)) return 0.0;
+  if (!lb_prepare(q, v, s)) return 0.0;
   if (lbs_dispersive(p)) nm = nm.xxx;
   bool c = lbs_wave_is_coat(p);
   float cw = c ? lb_clamp01(s.p.coat_weight) : 1.0;
@@ -103,7 +105,8 @@ float lbs_wave_terms(LbsParams p, LbsWave w, vec3 v, vec3 wi, vec3 nm, inout vec
   float vh = lb_clamp01(lb_dot(s.v, halfv)), old = 0.0, q2 = a.x * a.x + a.y * a.y;
   if (c && vh > 0.0)
     old = cw * lb_schlick(s.f0c, vh) * lb_mask(s.ac, s.v, wi.x, wi.y, wi.z) * lb_visible_d(s.ac, s.v, halfv) / (4.0 * vh);
-  pdf *= 1.0 - t;
+  float tp = lbs_wave_pick(p, t);
+  pdf *= 1.0 - tp;
   vec3 ro, ri, wave;
   lbs_wave_coherent(p, w, s, s.v.z, nm, ro);
   lbs_wave_coherent(p, w, s, wi.z, nm, ri);
@@ -121,16 +124,21 @@ float lbs_wave_terms(LbsParams p, LbsWave w, vec3 v, vec3 wi, vec3 nm, inout vec
         pl += bo[j] * pj;
         sum += pj * min(raw * lbs_wl_share(row, f, j), min(ro[i] * bo[j], ri[i] * bn[j]));
       }
-      pdf += t * pl / 6.0;
+      pdf += tp * pl / 6.0;
       wave[i] = sum;
     } else {
       float den = 1.0 + r * r * q2, density = r * r * wi.z / (LB_PI * den * den);
-      pdf += t * density / 6.0;
+      pdf += tp * density / 6.0;
       wave[i] = density * min(raw, min(ro[i], ri[i]));
     }
   }
   value = c ? max(vec3(0.0), value - old) + (1.0 - t) * old + t * wave : (1.0 - t) * value + t * wave;
   return pdf;
+}
+
+float lbs_wave_terms(LbsParams p, LbsWave w, vec3 v, vec3 wi, vec3 nm, inout vec3 value, float pdf) {
+  if (lbs_wave_mix(p, w, v) == 0.0) return pdf;
+  return lbs_wave_terms_prepared(p, w, lbs_lane_params(p, nm), v, wi, nm, value, pdf);
 }
 
 float lbs_wave_eval(LbsParams p, LbsWave w, vec3 v, vec3 wi, vec3 nm, out vec3 value) {
@@ -169,6 +177,8 @@ bool lbs_wave_sample(LbsParams p, LbsWave w, vec3 v, vec4 r, uint seed, vec3 nm,
                      out float pdf, out bool transmitted, out bool delta) {
   float t = lbs_wave_mix(p, w, v), u = r.x;
   if (t == 0.0) return lbs_sample(p, v, r, seed, nm, wi, weight, pdf, transmitted, delta);
+  float tm = t;
+  t = lbs_wave_pick(p, t);
   if (u < 1.0 - t) {
     if (!lbs_sample(p, v, vec4(u / (1.0 - t), r.yzw), seed, nm, wi, weight, pdf, transmitted, delta)) return false;
   } else {
@@ -182,7 +192,7 @@ bool lbs_wave_sample(LbsParams p, LbsWave w, vec3 v, vec4 r, uint seed, vec3 nm,
       wi = vec3(-v.xy, v.z);
       pdf = t * 0.5;
       if (!lb_prepare(lbs_lane_params(p, nm), v, s)) return false;
-      weight = 2.0 * lbs_wave_coherent(p, w, s, s.v.z, lbs_dispersive(p) ? nm.xxx : nm, rest);
+      weight = 2.0 * tm / t * lbs_wave_coherent(p, w, s, s.v.z, lbs_dispersive(p) ? nm.xxx : nm, rest);
       return true;
     }
     weight = vec3(0.0); pdf = 0.0;

@@ -34,6 +34,7 @@ static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, floa
     LbsWave w = spec_wave(s);
     float t = lbs_wave_mix(&s->lp, w, wo);
     if (!t) return spec_sample_local(s, wo, u, x, y, z, seed, nm, o);
+    t = lbs_wave_pick(&s->lp, t);
     if (u < 1-t) {
         if (!spec_sample_local(s, wo, u/(1-t), x, y, z, seed, nm, o)) return 0;
         float pdf = spec_wave_eval(s, wo, o->wi, nm, o->weight);

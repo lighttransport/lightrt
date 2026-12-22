@@ -22,6 +22,12 @@ SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
     return lb_clamp01(c ? w.coat_wave_weight : w.wave_weight);
 }
 
+/* Probability of the wave proposal (mirror, then continuous, half each) for a mix t. A coat
+ * leaves half of the samples to the EXT-004 sampler: the diffuse base below it has no wave part. */
+SP_FN float lbs_wave_pick(const LbsParams *p, float t) {
+    return p->base_metalness == 0 ? 0.5f*t : t;
+}
+
 SP_FN float lbs_wave_budget(const LbState *s, float mu, int i) {
     float u = lb_clamp01(s->p.coat_weight)*lb_albedo_upper(s->ac,s->f0c,mu);
     return lb_clamp01(fminf(u,1-lbs_coat_skin_through(s,mu,i)));
@@ -46,7 +52,8 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
     float vh = lb_clamp01(lb_dot(s.v,halfv));
     float old = c && vh > 0 ? cw*lb_schlick(s.f0c,vh)*lb_mask(s.ac,s.v,wi.x,wi.y,wi.z)
                            *lb_visible_d(s.ac,s.v,halfv)/(4*vh) : 0;
-    if (!delta) pdf *= 1-t;
+    float tp = lbs_wave_pick(p,t);
+    if (!delta) pdf *= 1-tp;
     for (int i=0;i<3;i++) {
         float n = nm[lbs_dispersive(p)?0:i];
         float k = 2*LB_PI*h/n, r = l/n;
@@ -72,13 +79,13 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
                 pl += bo[j]*pj;
                 sum += pj*lbs_wl_min(raw*share[j],lbs_wl_min((b-d)*bo[j],(bi-di)*bn[j]));
             }
-            pdf += t*pl/6;
+            pdf += tp*pl/6;
             out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
             continue;
         }
         float den = 1+r*r*(a.x*a.x+a.y*a.y);
         float density = r*r*wi.z/(LB_PI*den*den);
-        pdf += t*density/6;
+        pdf += tp*density/6;
         float wave = density*fminf(raw,fminf(b-d,bi-di));
         out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*wave : (1-t)*out[i]+t*wave;
     }
@@ -135,6 +142,7 @@ SP_FN int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,float x,flo
                                   float z,uint32_t seed,const float *nm,LbSample *o) {
     float t = lbs_wave_mix(p,w,v);
     if (!t) return lbs_sample(p,v,u,x,y,z,seed,nm,o);
+    t = lbs_wave_pick(p,t);
     LbsWaveCache cache;
     memset(&cache,0,sizeof cache);
     if (u < 1-t) {
