@@ -48,9 +48,21 @@ Nothing is tessellated; the intersection is computed per ray.
   `lrt_subd_hull_range` uses the exact form: the hull meets the axis in
   [min, max] of the axis crossings of all opposite-sign point pairs (plus
   points on the axis). Found by the Lean vectors.
+* **Clip range of a patch.** `lrt_subd_clip_range` takes the hull of all 16
+  points against the band, through the polygons of the per-column minima and
+  maxima. Until 2026-12-22 it took the union of the four rows' own ranges,
+  which loses hits when rows cross the axis in opposite directions (saddles,
+  folded patches): 131 of 40000 known hits on random twisted patches in
+  `test_lightrt_c_subd`, 0 with the hull. The earlier proof assumed all rows
+  have the same sign beyond the range.
+* **Leaf depth.** The depth re-evaluated on the cubic is checked against
+  [zmin, zmax] again, so a farther hit never replaces a nearer one.
 * **Rounding margins.** Bounds use `max(eps*1e-3, 2^-18 * |ray-space xy|,
-  2^-19 * max(|scene bounds|, |org|))`. The clip uses a band |y| <= m/4 (union of
-  the hull crossings of y = +-m/4), and convergence `eps + 2m`. Without this, two
+  2^-19 * max(|scene bounds|, |org|))`. The clip uses a band |y| <= m/2 and
+  convergence `eps + 2m`. The largest error of rotation plus crop measured on
+  1.6M random patches (camera distance 0 to 10^4) is 7.4e-7 of the scene scale:
+  below the bound margin (2^-19 = 1.9e-6), and 6.1e-7 in x and y, below the
+  band (9.5e-7; the former m/4 = 4.8e-7 was not). Without this, two
   patches sharing an edge can both reject a ray through it (numerical cracks),
   and edge roots converge only linearly.
 
@@ -87,11 +99,26 @@ make subd_vk_test   && ./lightrt_c_subd_vk_test [patches.bin ...]
     reparameterisation and reversal-invariant.
   * `bspline_to_bezier`: the conversion is the same polynomial.
   * Convex-hull bounds and `crop_bounds`: sub-patch boxes are conservative.
-  * `clip_right_sound`, `clip_left_sound`, `patch_clip_right_sound`: one clip
-    step never discards a root (curve and tensor-product patch, including the
-    union over the four curves).
-  * `formal/SubdVec.lean` (`lake exe subdvec`) evaluates the model exactly over
-    Q and writes `tests/subd_lean_vectors.txt`.
+  * `clip_right_sound`, `clip_left_sound`: a curve above a line has no root
+    beyond it (`patch_clip_right_sound`: a patch whose rows all lie on the same
+    side).
+* Lean (`formal/LightRT/Subd/ClipRange.lean`): the range the kernel computes.
+  * `clipRange_sound`: a patch value within the band at (u, v) puts u inside
+    `lrt_subd_clip_range`, whatever the signs of the control values.
+  * `rowUnion_unsound`: the former per-row union is `[1/2, 1/2]` on a saddle
+    that vanishes at u = 0.
+* Lean (`formal/LightRT/Subd/ClipLoop.lean`): the loop of `lrt_subd_clip`, in
+  exact arithmetic, for any rotation / convergence / clip-start choices.
+  * `run_covers`: a hit always ends up inside an accepted leaf rectangle.
+  * `run_terminates`, `run_stack`: it ends, with at most max_level + 1 pending
+    entries (stack size 40 for level 32).
+  * Not covered: float rounding (the margins above are measured, not proven)
+    and the bilinear leaf test.
+* `formal/SubdVec.lean` (`lake exe subdvec`) evaluates the model exactly over Q
+  and writes `tests/subd_lean_vectors.txt`.
+* Rocq (`formal/rocq/subd/ClipRange.v`): the four cases of the clip range (both
+  ends, lower and upper polygon) by a separating line, independent of the Lean
+  proof, and the saddle.
 * Rocq (`formal/rocq/subd/Bezier.v`, `make` with the `lattix-rocq` switch, no
   Admitted): an independent proof of crop reparameterisation and reversal,
   convex hull for curve and patch, sub-patch bounds, and clip soundness.

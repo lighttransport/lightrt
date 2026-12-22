@@ -5,6 +5,8 @@
 * Every other theorem may depend only on the allowlist below.
 * `native_decide` / `bv_decide` (which add `Lean.ofReduceBool` / trust the
   compiler) are forbidden under LightRT/Robust and LightRT/C/Proofs.
+
+Usage: check_axioms.py [MODULE_PREFIX ...]   (default: every module)
 """
 import os
 import re
@@ -50,7 +52,12 @@ def main():
                         if re.search(r"(?<![`\w])" + kw + r"(?![`\w])", re.sub(r"--.*", "", txt)):
                             print(f"FORBIDDEN {kw} in {os.path.join(d, f)}")
                             bad += 1
-    ths = theorems()
+    pre = tuple(sys.argv[1:])
+    ths = [t for t in theorems()
+           if not pre or any(t[0] == p or t[0].startswith(p + ".") for p in pre)]
+    if not ths:
+        print("ERROR no theorems selected")
+        return 1
     mods = sorted({m for m, _, _ in ths})
     src = "\n".join(f"import {m}" for m in mods) + "\n"
     src += "\n".join(f"#print axioms {n}" for _, n, _ in ths) + "\n"

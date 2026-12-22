@@ -5,6 +5,8 @@
  *   crop  lrt_subd_crop_curve vs the exact crop (relative rounding bound)
  *   root  lrt_subd_hull_range must cover every exact sign change of the cubic
  *         (Bezier clipping never discards a root: Lean clip_*_sound)
+ *   clip  lrt_subd_clip_range must equal the exact range, which covers the
+ *         patch's zero (Lean clipRange_sound), along u and along v
  *   bsp   (checked by LightUSD's test_subdiv_patch against tsd)
  *
  *   test_subd_lean_vectors [tests/subd_lean_vectors.txt]
@@ -19,7 +21,7 @@
 #include "../lightrt_subd_kernel.h"
 
 static double rat(const char *tok) {
-  char *slash = strchr(tok, '/');
+  const char *slash = strchr(tok, '/');
   double n = strtod(tok, NULL);
   double d = slash ? strtod(slash + 1, NULL) : 1.0;
   return n / d;
@@ -33,12 +35,12 @@ int main(int argc, char **argv) {
     return 2;
   }
   char line[1024];
-  long ncrop = 0, nroot = 0, fail = 0;
+  long ncrop = 0, nroot = 0, nclip = 0, fail = 0;
   double max_crop_err = 0.0;
   while (fgets(line, sizeof(line), f)) {
-    char *tok[16];
+    char *tok[24];
     int nt = 0;
-    for (char *t = strtok(line, " \n"); t && nt < 16; t = strtok(NULL, " \n")) tok[nt++] = t;
+    for (char *t = strtok(line, " \n"); t && nt < 24; t = strtok(NULL, " \n")) tok[nt++] = t;
     if (nt == 11 && !strcmp(tok[0], "crop")) {
       float p[12];
       double ex[4];
@@ -74,12 +76,31 @@ int main(int argc, char **argv) {
         fail++;
       }
       nroot++;
+    } else if (nt == 20 && !strcmp(tok[0], "clip")) {
+      double t0 = rat(tok[17]), t1 = rat(tok[18]), u = rat(tok[19]);
+      for (int dir = 0; dir < 2; ++dir) {
+        float tp[48] = {0}, rng[2] = {2.0f, -1.0f};
+        for (int r = 0; r < 4; ++r)
+          for (int c = 0; c < 4; ++c) {
+            int i = dir == 0 ? c : r, j = dir == 0 ? r : c;
+            tp[(4 * j + i) * 3 + 1] = (float)rat(tok[1 + 4 * r + c]);
+          }
+        int ok = lrt_subd_clip_range(tp, dir, 1.0f / 1024.0f, rng);
+        if (!ok || fabs(rng[0] - t0) > 1e-5 || fabs(rng[1] - t1) > 1e-5 || rng[0] > u + 1e-5 ||
+            rng[1] < u - 1e-5) {
+          if (fail < 10)
+            fprintf(stderr, "clip mismatch (dir %d): [%g, %g] vs exact [%g, %g], zero at %g\n", dir,
+                    rng[0], rng[1], t0, t1, u);
+          fail++;
+        }
+      }
+      nclip++;
     }
   }
   fclose(f);
-  printf("crop vectors %ld (max abs err %.3g), root brackets %ld, failures %ld\n", ncrop,
-         max_crop_err, nroot, fail);
-  if (!ncrop || !nroot) {
+  printf("crop vectors %ld (max abs err %.3g), root brackets %ld, patch clips %ld, failures %ld\n", ncrop,
+         max_crop_err, nroot, nclip, fail);
+  if (!ncrop || !nroot || !nclip) {
     fprintf(stderr, "no vectors read\n");
     return 2;
   }

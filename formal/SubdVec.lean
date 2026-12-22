@@ -9,9 +9,16 @@
                                             range must cover it (no missed root,
                                             Bezier.lean clip_*_sound)
 
+    clip  y00 .. y33  t0 t1  u              clipRange (tol = 1/1024) of a patch
+                                            (row by row) with an exact zero at
+                                            clip parameter u: lrt_subd_clip_range
+                                            must return the same range, which
+                                            covers u (ClipRange.lean
+                                            clipRange_sound)
+
   Numbers are printed as `num/den`. Usage: lake exe subdvec > subd_vectors.txt
 -/
-import LightRT.Subd.Bezier
+import LightRT.Subd.ClipRange
 
 open LightRT.Subd
 
@@ -59,3 +66,31 @@ def main : IO Unit := do
       let f1 := bez y0 y1 y2 y3 (((k + 1 : Nat) : ℚ) / 64)
       if sgn f0 * sgn f1 ≤ 0 then
         IO.println s!"root {q y0} {q y1} {q y2} {q y3} {k}"
+  -- patches with an exact zero at (i/8, j/8); half of them twisted
+  for n in [0:3000] do
+    let mut a : Array ℚ := #[]
+    for _ in [0:16] do
+      let (s1, x) := rnd s
+      s := s1
+      a := a.push (((x * 16).floor : ℚ) / 16)
+    if n % 2 = 1 then
+      -- saddle-like: rows 0,1 rise, rows 2,3 fall
+      for r in [0:4] do
+        for c in [0:4] do
+          let d : ℚ := (2 * (c : ℚ) - 3) / 4 * (if r < 2 then 1 else -1)
+          a := a.set! (4 * r + c) (a[4 * r + c]! / 8 + d)
+    let (s1, x) := rnd01 s
+    let (s2, z) := rnd01 s1
+    s := s2
+    let u : ℚ := ((x * 8).floor : ℚ) / 8
+    let v : ℚ := ((z * 8).floor : ℚ) / 8
+    let b := a
+    let y0 : Fin 4 → Fin 4 → ℚ := fun r c => b[4 * r.val + c.val]!
+    let row := fun r : Fin 4 => bez (y0 r 0) (y0 r 1) (y0 r 2) (y0 r 3) u
+    let c0 := bez (row 0) (row 1) (row 2) (row 3) v
+    let y : Fin 4 → Fin 4 → ℚ := fun r c => y0 r c - c0
+    match clipRange y (1 / 1024) with
+    | none => throw (IO.userError "clipRange undefined on a patch with a zero")
+    | some (t0, t1) =>
+      let ys := String.intercalate " " (((List.range 16).map fun k => q (b[k]! - c0)))
+      IO.println s!"clip {ys} {q t0} {q t1} {q u}"

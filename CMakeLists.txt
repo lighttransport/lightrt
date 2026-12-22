@@ -256,6 +256,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME lightrt_c_ribbon_test COMMAND lightrt_c_ribbon_test)
 
+    # Shared CPU/CUDA/HIP ribbon kernel against brute-force references
+    add_executable(lightrt_ribbon_kernel_test tests/test_lightrt_ribbon_kernel.c)
+    target_include_directories(lightrt_ribbon_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(NOT MSVC)
+        target_link_libraries(lightrt_ribbon_kernel_test m)
+    endif()
+    add_test(NAME lightrt_ribbon_kernel_test COMMAND lightrt_ribbon_kernel_test)
+
     # Planar-quad + solid-tetra primitive self-test
     add_executable(lightrt_c_quadtetra_test
         lightrt_c_tri.c tests/test_lightrt_c_quadtetra.c)
