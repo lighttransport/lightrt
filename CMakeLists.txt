@@ -256,6 +256,23 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME lightrt_c_ribbon_test COMMAND lightrt_c_ribbon_test)
 
+    # Render-time cubic spans against the same curves stored as segments.
+    add_executable(lightrt_c_cubic_curves_test lightrt_c_tri.c tests/test_lightrt_c_cubic_curves.c)
+    if(LIGHTRT_C_TRI_SIMD_FLAGS)
+        target_compile_options(lightrt_c_cubic_curves_test PRIVATE ${LIGHTRT_C_TRI_SIMD_FLAGS})
+    endif()
+    if(Threads_FOUND)
+        target_link_libraries(lightrt_c_cubic_curves_test Threads::Threads)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(lightrt_c_cubic_curves_test m)
+    endif()
+    add_test(NAME lightrt_c_cubic_curves_test COMMAND lightrt_c_cubic_curves_test)
+    if(NOT MSVC)
+        # The test makes the polyline itself: same rounding as the SSE kernel.
+        target_compile_options(lightrt_c_cubic_curves_test PRIVATE -ffp-contract=off)
+    endif()
+
     # Shared CPU/CUDA/HIP ribbon kernel against brute-force references
     add_executable(lightrt_ribbon_kernel_test tests/test_lightrt_ribbon_kernel.c)
     target_include_directories(lightrt_ribbon_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
