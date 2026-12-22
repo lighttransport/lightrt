@@ -458,6 +458,283 @@ static V ramp_step(SptGraph *g, V r, V x, V lo, V hi, V next, int interp) {
 }
 static V as4(SptGraph *g, V a) { return mk(full(g, a, 4).id, 4, MV_COLOR4); }
 
+/* ---- hexagonal tiling: eval_hextiledimage ------------------------------------------- */
+static V vec2(SptGraph *g, V x, V y) { return pack(g, MV_VEC2, x, y, flt(g, 0), flt(g, 0)); }
+static void hash2(SptGraph *g, V x, V y, V *ox, V *oy) {
+    V p[3] = {fract(g, mul(g, x, flt(g, 0.1031f))), fract(g, mul(g, y, flt(g, 0.1030f))),
+              fract(g, mul(g, x, flt(g, 0.0973f)))}, k = flt(g, 33.33f);
+    V d = add(g, add(g, mul(g, p[0], add(g, p[1], k)), mul(g, p[1], add(g, p[2], k))), mul(g, p[2], add(g, p[0], k)));
+    for (int i = 0; i < 3; i++) p[i] = add(g, p[i], d);
+    *ox = fract(g, mul(g, add(g, p[0], p[1]), p[2]));
+    *oy = fract(g, mul(g, add(g, p[0], p[2]), p[1]));
+}
+static V hextiled_node(SptGraph *g, const MtlxNode *n) {
+    const MtlxInput *f = find(n, "file"), *t = find(n, "texcoord");
+    const char *path = f && f->value.s ? f->value.s : NULL, *filter = in_string(n, "filtertype", "linear");
+    MtlxType ty = n->type == MV_FLOAT || n->type == MV_VEC2 || n->type == MV_VEC3 || n->type == MV_COLOR4 ? n->type : MV_COLOR3;
+    if (f && f->has_connection) fail(g, "a connected file name is not supported");
+    if (path && strstr(path, "<UDIM>")) fail(g, "UDIM textures are not supported");
+    if (strcmp(filter, "linear") && strcmp(filter, "closest")) fail(g, "filter '%s' is not supported", filter);
+    const Img *m = path && !g->err[0] ? image(g, path, 0) : NULL;
+    if (!m) return in_or(g, n, "default", zero(g, n->type));
+    uint32_t ext = (f->colorspace_srgb ? SPT_GT_SRGB : 0u) | (strcmp(filter, "closest") ? 0u : SPT_GT_CLOSEST);
+    V at = t && (t->src_node >= 0 || t->has_value) ? input(g, t) : uv(g), z = flt(g, 0), one = flt(g, 1);
+    V tv = in_or(g, n, "tiling", cvec(g, MV_VEC2, 1, 1, 0, 0)), rr = in_or(g, n, "rotationrange", cvec(g, MV_VEC2, 0, 360, 0, 0));
+    V sr = in_or(g, n, "scalerange", cvec(g, MV_VEC2, 0.5f, 2, 0, 0)), orr = in_or(g, n, "offsetrange", cvec(g, MV_VEC2, 0, 1, 0, 0));
+    V rotation = to_float(g, in_f(g, n, "rotation", 1)), scale = to_float(g, in_f(g, n, "scale", 1));
+    V offset = to_float(g, in_f(g, n, "offset", 1)), falloff = to_float(g, in_f(g, n, "falloff", 0.5f));
+    V con = to_float(g, in_f(g, n, "falloffcontrast", 0.5f));
+    V luma3 = to_v3(g, in_or(g, n, "lumacoeffs", cvec(g, MV_COLOR3, 0.2722287f, 0.6740818f, 0.0536895f, 0)), MV_COLOR3);
+    V ty1 = lane(g, tv, 1), cx = mul(g, lane(g, at, 0), lane(g, tv, 0));
+    V cy = mul(g, lane(g, at, 1), sel(g, SPT_G_SELEQ, ty1, z, lane(g, tv, 0), ty1));
+    /* the simplex cell of the point, its three corners and their weights */
+    V k = flt(g, 3.46410162f), sx = mul(g, cx, k), sy = mul(g, cy, k);
+    V kx = sub(g, sx, mul(g, flt(g, 0.57735027f), sy)), ky = mul(g, flt(g, 1.15470054f), sy);
+    V bx = un(g, SPT_G_FLOOR, kx), by = un(g, SPT_G_FLOOR, ky), fx = sub(g, kx, bx), fy = sub(g, ky, by);
+    V tz = sub(g, sub(g, one, fx), fy), s = sel(g, SPT_G_SELGT, tz, z, z, one), s2 = sub(g, mul(g, flt(g, 2), s), one);
+    V w[3] = {sub(g, z, mul(g, tz, s2)), sub(g, s, mul(g, fy, s2)), sub(g, s, mul(g, fx, s2))};
+    V o = sub(g, one, s), ix[3] = {add(g, bx, s), add(g, bx, s), add(g, bx, o)}, iy[3] = {add(g, by, s), add(g, by, o), add(g, by, s)};
+    V c[3], bw[3], sum = flt(g, 1e-8f), deg = flt(g, (float)MTLX_PI / 180.0f);
+    for (int i = 0; i < 3; i++) {
+        V ax = quo(g, ix[i], k), ay = quo(g, iy[i], k), rx, ry;
+        V mx = add(g, ax, mul(g, flt(g, 0.5f), ay)), my = mul(g, flt(g, 0.866025404f), ay);
+        hash2(g, add(g, ix[i], flt(g, 0.12345f)), add(g, iy[i], flt(g, 0.12345f)), &rx, &ry);
+        V r0 = mul(g, lane(g, rr, 0), deg), rot = add(g, r0, mul(g, sub(g, mul(g, lane(g, rr, 1), deg), r0), mul(g, rx, rotation)));
+        V sc = add(g, lane(g, sr, 0), mul(g, sub(g, lane(g, sr, 1), lane(g, sr, 0)), ry));
+        sc = add(g, one, mul(g, sub(g, sc, one), scale));
+        V o0 = lane(g, orr, 0), od = sub(g, lane(g, orr, 1), o0);
+        V dx = sub(g, cx, mx), dy = sub(g, cy, my), cr = un(g, SPT_G_COS, rot), sn = un(g, SPT_G_SIN, rot);
+        V px = add(g, add(g, quo(g, sub(g, mul(g, dx, cr), mul(g, dy, sn)), sc), mx), add(g, o0, mul(g, od, mul(g, rx, offset))));
+        V py = add(g, add(g, quo(g, add(g, mul(g, dx, sn), mul(g, dy, cr)), sc), my), add(g, o0, mul(g, od, mul(g, ry, offset))));
+        c[i] = tex(g, m, ext, vec2(g, px, py), zero(g, MV_COLOR3));
+        V l = add(g, one, mul(g, sub(g, dotn(g, c[i], luma3, 3), one), con));
+        V b = bin(g, SPT_G_MAX, w[i], z), b2 = mul(g, b, b);
+        bw[i] = mul(g, l, mul(g, mul(g, mul(g, b2, b2), b2), b));
+        sum = add(g, sum, bw[i]);
+    }
+    for (int i = 0; i < 3; i++) bw[i] = quo(g, bw[i], sum);
+    if (!is_const(g, falloff.id) || cval(g, falloff)[0] != 0.5f) {
+        V r = clamp(g, falloff, 0.001f, 0.999f), q = sub(g, quo(g, one, r), flt(g, 2)), gain[3], half = flt(g, 0.5f);
+        sum = flt(g, 1e-8f);
+        for (int i = 0; i < 3; i++) {
+            V a = mul(g, q, sub(g, one, mul(g, flt(g, 2), bw[i])));
+            gain[i] = sel(g, SPT_G_SELGT, half, bw[i], quo(g, bw[i], add(g, a, one)), quo(g, sub(g, a, bw[i]), sub(g, a, one)));
+            sum = add(g, sum, gain[i]);
+        }
+        for (int i = 0; i < 3; i++) bw[i] = sel(g, SPT_G_SELEQ, falloff, half, bw[i], quo(g, gain[i], sum));
+    }
+    V r = add(g, add(g, mul(g, c[0], bw[0]), mul(g, c[1], bw[1])), mul(g, c[2], bw[2]));
+    return mk(r.id, ncomp(ty), ty);
+}
+
+/* ---- shapes ------------------------------------------------------------------------- */
+static V sq(SptGraph *g, V x) { return mul(g, x, x); }
+static V fabs1(SptGraph *g, V x) { return un(g, SPT_G_ABS, x); }
+static V mod1(SptGraph *g, V x, V y) { return sub(g, x, mul(g, y, un(g, SPT_G_FLOOR, quo(g, x, y)))); }
+static V within(SptGraph *g, V a, V b) { return sel(g, SPT_G_SELGE, b, a, flt(g, 1), flt(g, 0)); } /* a <= b */
+static V beyond(SptGraph *g, V a, V b) { return sel(g, SPT_G_SELGT, a, b, flt(g, 1), flt(g, 0)); }
+static V either(SptGraph *g, V a, V b) { return bin(g, SPT_G_MAX, a, b); }
+enum { DISC, CLOVER, HEX };
+static V shape(SptGraph *g, V x, V y, V r, int kind) { /* 1 inside, centred at 0 */
+    if (kind == DISC) return within(g, add(g, sq(g, x), sq(g, y)), sq(g, r));
+    if (kind == CLOVER) {
+        V sx = mul(g, flt(g, 2), x), sy = mul(g, flt(g, 2), y), r2 = sq(g, r);
+        V a = either(g, within(g, add(g, sq(g, add(g, sx, r)), sq(g, sy)), r2), within(g, add(g, sq(g, sub(g, sx, r)), sq(g, sy)), r2));
+        V b = either(g, within(g, add(g, sq(g, sx), sq(g, sub(g, sy, r))), r2), within(g, add(g, sq(g, sx), sq(g, add(g, sy, r))), r2));
+        return either(g, a, b);
+    }
+    V px = fabs1(g, y), py = fabs1(g, x), kx = flt(g, -0.866025f), ky = flt(g, 0.5f), kz = flt(g, 0.57735f);
+    V p = mul(g, flt(g, 2), bin(g, SPT_G_MIN, add(g, mul(g, kx, px), mul(g, ky, py)), flt(g, 0))), e = mul(g, kz, r);
+    px = sub(g, px, mul(g, p, kx));
+    py = sub(g, sub(g, py, mul(g, p, ky)), r);
+    px = sub(g, px, tri(g, SPT_G_CLAMP, px, sub(g, flt(g, 0), e), e));
+    V d = un(g, SPT_G_SQRT, add(g, sq(g, px), sq(g, py)));
+    return within(g, sel(g, SPT_G_SELGT, flt(g, 0), py, sub(g, flt(g, 0), d), d), flt(g, 0));
+}
+static V shape_node(SptGraph *g, const MtlxNode *n) {
+    static const char *const name[] = {"grid", "crosshatch", "tiledcircles", "tiledcloverleafs", "tiledhexagons",
+                                       "circle", "cloverleaf", "hexagon", "line"};
+    int k = 0;
+    while (k < 9 && strcmp(name[k], n->category)) k++;
+    V p = tc(g, n), x = lane(g, p, 0), y = lane(g, p, 1), one = flt(g, 1), two = flt(g, 2), half = flt(g, 0.5f);
+    if (k >= 5) {
+        const float mid = k == 6 || k == 7 ? 0.5f : 0.0f;
+        V c = in_or(g, n, "center", cvec(g, MV_VEC2, mid, mid, 0, 0)), r = lane(g, in_f(g, n, "radius", k == 8 ? 0.1f : 0.5f), 0);
+        x = sub(g, x, lane(g, c, 0));
+        y = sub(g, y, lane(g, c, 1));
+        if (k < 8) return shape(g, x, y, r, k - 5);
+        V a = in_or(g, n, "point1", cvec(g, MV_VEC2, 0.25f, 0.25f, 0, 0)), b = in_or(g, n, "point2", cvec(g, MV_VEC2, 0.75f, 0.75f, 0, 0));
+        V ax = lane(g, a, 0), ay = lane(g, a, 1), bx = sub(g, lane(g, b, 0), ax), by = sub(g, lane(g, b, 1), ay);
+        x = sub(g, x, ax);
+        y = sub(g, y, ay);
+        V bb = add(g, sq(g, bx), sq(g, by)), t = quo(g, add(g, mul(g, x, bx), mul(g, y, by)), bb);
+        t = clamp(g, sel(g, SPT_G_SELGT, bb, flt(g, 1e-12f), t, flt(g, 0)), 0, 1);
+        V d = un(g, SPT_G_SQRT, add(g, sq(g, sub(g, x, mul(g, bx, t))), sq(g, sub(g, y, mul(g, by, t)))));
+        return within(g, d, r);
+    }
+    V tile = in_or(g, n, "uvtiling", cvec(g, MV_VEC2, 1, 1, 0, 0)), off = in_or(g, n, "uvoffset", zero(g, MV_VEC2)), q;
+    V r = lane(g, in_f(g, n, k <= 1 ? "thickness" : "size", k <= 1 ? 0.05f : 0.5f), 0);
+    const int stag = in_static(g, n, "staggered", 0) != 0.0f;
+    x = sub(g, mul(g, x, lane(g, tile, 0)), lane(g, off, 0));
+    y = sub(g, mul(g, y, lane(g, tile, 1)), lane(g, off, 1));
+    if (k <= 1) {
+        if (stag) x = add(g, x, mul(g, half, beyond(g, mod1(g, y, two), one)));
+        x = sub(g, mul(g, two, mod1(g, x, one)), one);
+        y = sub(g, mul(g, two, mod1(g, y, one)), one);
+        V d = flt(g, 0.70710678f), e = sub(g, one, r);
+        if (k == 0) q = either(g, beyond(g, fabs1(g, x), e), beyond(g, fabs1(g, y), e));
+        else q = either(g, within(g, mul(g, fabs1(g, sub(g, x, y)), d), r), within(g, mul(g, fabs1(g, add(g, x, y)), d), r));
+    } else if (!stag) q = shape(g, sub(g, mul(g, two, mod1(g, x, one)), one), sub(g, mul(g, two, mod1(g, y, one)), one), r, k - 2);
+    else {
+        V h = flt(g, k == 3 ? 0.5f : 0.866025f), sh = mul(g, half, beyond(g, mod1(g, y, mul(g, two, h)), h));
+        V mx = mod1(g, add(g, x, sh), one), my = mod1(g, y, h);
+        r = mul(g, r, half);
+        q = either(g, shape(g, mx, my, r, k - 2), either(g, shape(g, sub(g, one, mx), my, r, k - 2),
+                                                        shape(g, sub(g, mx, half), sub(g, h, my), r, k - 2)));
+    }
+    return to_v3(g, q, MV_COLOR3);
+}
+
+/* ---- matrices ------------------------------------------------------------------------- */
+/* c[i] holds elements i*dim .. i*dim+dim-1 of an MtlxValue. Registers are vec4,
+ * so a matrix exists only while the nodes that use it are compiled. */
+typedef struct { int dim; V c[4]; } M;
+static int mdim(MtlxType t) { return t == MV_MATRIX33 ? 3 : t == MV_MATRIX44 ? 4 : 0; }
+static MtlxType mcol(int dim) { return dim == 3 ? MV_VEC3 : MV_VEC4; }
+static M mzero(SptGraph *g, int dim) {
+    M r = {dim, {{0, 0, MV_NONE}}};
+    for (int i = 0; i < 4; i++) r.c[i] = zero(g, mcol(dim));
+    return r;
+}
+static V mrow(SptGraph *g, M m, int k) { /* element k of every c */
+    V l[4];
+    for (int i = 0; i < 4; i++) l[i] = i < m.dim ? lane(g, m.c[i], k) : flt(g, 0);
+    return pack(g, mcol(m.dim), l[0], l[1], l[2], l[3]);
+}
+static V mdet3(SptGraph *g, V a, V b, V c) {
+    V x = mk(op4(g, SPT_G_CROSS, 0, 0, 0, (S){b.id, 0}, (S){c.id, 0}, NOSRC, NOSRC), 3, MV_VEC3);
+    return dotn(g, a, x, 3);
+}
+static V but(SptGraph *g, V a, int k) { /* the three lanes other than k */
+    return pack(g, MV_VEC3, lane(g, a, k > 0 ? 0 : 1), lane(g, a, k > 1 ? 1 : 2), lane(g, a, k > 2 ? 2 : 3), flt(g, 0));
+}
+static V cofactor(SptGraph *g, M m, int i, int k) {
+    if (m.dim == 3) {
+        V x = mk(op4(g, SPT_G_CROSS, 0, 0, 0, (S){m.c[(i + 1) % 3].id, 0}, (S){m.c[(i + 2) % 3].id, 0}, NOSRC, NOSRC), 3, MV_VEC3);
+        return lane(g, x, k);
+    }
+    V r[3];
+    for (int j = 0, q = 0; j < 4; j++) if (j != i) r[q++] = but(g, m.c[j], k);
+    V d = mdet3(g, r[0], r[1], r[2]);
+    return (i + k) & 1 ? sub(g, flt(g, 0), d) : d;
+}
+static V mdet(SptGraph *g, M m) {
+    if (m.dim == 3) return mdet3(g, m.c[0], m.c[1], m.c[2]);
+    V k = pack(g, MV_VEC4, cofactor(g, m, 0, 0), cofactor(g, m, 0, 1), cofactor(g, m, 0, 2), cofactor(g, m, 0, 3));
+    return dotn(g, m.c[0], k, 4);
+}
+static M matrix_node(SptGraph *g, int id);
+static M matrix_in(SptGraph *g, const MtlxNode *n, const char *name, int dim) {
+    const MtlxInput *in = find(n, name);
+    M r = mzero(g, dim);
+    if (!in) return r;
+    if (in->src_node >= 0) return matrix_node(g, in->src_node);
+    if (in->has_connection) { fail(g, "input '%s': unresolved connection", name); return r; }
+    r.dim = mdim(in->value.type) ? mdim(in->value.type) : dim;
+    const float *v = in->value.v;
+    for (int i = 0; in->has_value && mdim(in->value.type) && i < r.dim; i++, v += r.dim)
+        r.c[i] = cvec(g, mcol(r.dim), v[0], v[1], v[2], r.dim == 4 ? v[3] : 0.0f);
+    return r;
+}
+static M matrix_compile(SptGraph *g, const MtlxNode *n) {
+    const char *c = n->category;
+    const int dim = mdim(n->type);
+    M a = mzero(g, dim), b, r = a;
+#define IS(s) (!strcmp(c, s))
+    if (!dim) { fail(g, "a matrix is expected here"); return mzero(g, 4); }
+    if (IS("constant")) return matrix_in(g, n, "value", dim);
+    if (IS("dot")) return matrix_in(g, n, "in", dim);
+    if (IS("creatematrix")) {
+        for (int i = 0; i < dim; i++) {
+            char name[8];
+            snprintf(name, sizeof name, "in%d", i + 1);
+            V v = in_or(g, n, name, zero(g, mcol(dim))), l[4];
+            for (int k = 0; k < 4; k++) l[k] = k < v.n ? lane(g, v, k) : flt(g, k == 3 && i == 3 ? 1.0f : 0.0f);
+            r.c[i] = pack(g, mcol(dim), l[0], l[1], l[2], l[3]);
+        }
+        return r;
+    }
+    if (IS("transpose")) {
+        a = matrix_in(g, n, "in", dim);
+        for (int i = 0; i < dim; i++) r.c[i] = mrow(g, a, i);
+        return r;
+    }
+    if (IS("invertmatrix")) { /* the matrix itself where it is singular */
+        a = matrix_in(g, n, "in", dim);
+        V det = mdet(g, a), tiny = flt(g, 1e-12f), inv = quo(g, flt(g, 1), det);
+        for (int i = 0; i < dim; i++) {
+            V l[4];
+            for (int k = 0; k < 4; k++) l[k] = k < dim ? mul(g, cofactor(g, a, k, i), inv) : flt(g, 0);
+            r.c[i] = sel(g, SPT_G_SELGT, un(g, SPT_G_ABS, det), tiny, pack(g, mcol(dim), l[0], l[1], l[2], l[3]), a.c[i]);
+        }
+        return r;
+    }
+    if (IS("ifgreater") || IS("ifgreatereq") || IS("ifequal")) {
+        V x = to_float(g, in_f(g, n, "value1", 0)), y = to_float(g, in_f(g, n, "value2", 0));
+        a = matrix_in(g, n, "in1", dim);
+        b = matrix_in(g, n, "in2", dim);
+        for (int i = 0; i < dim; i++)
+            r.c[i] = sel(g, IS("ifgreater") ? SPT_G_SELGT : IS("ifequal") ? SPT_G_SELEQ : SPT_G_SELGE, x, y, a.c[i], b.c[i]);
+        return r;
+    }
+    if (IS("switch")) {
+        V w = un(g, SPT_G_FLOOR, to_float(g, in_f(g, n, "which", 0)));
+        a = matrix_in(g, n, "in10", dim);
+        for (int k = 9; k >= 1; k--) {
+            char name[8];
+            snprintf(name, sizeof name, "in%d", k);
+            b = matrix_in(g, n, name, dim);
+            for (int i = 0; i < dim; i++) a.c[i] = sel(g, SPT_G_SELGT, flt(g, (float)k), w, b.c[i], a.c[i]);
+        }
+        return a;
+    }
+    const uint32_t op = IS("add") ? SPT_G_ADD : IS("subtract") ? SPT_G_SUB : IS("multiply") ? SPT_G_MUL : IS("divide") ? SPT_G_DIV : 0u;
+    if (op) {
+        const MtlxInput *q = find(n, "in2");
+        const MtlxType t = !q ? MV_FLOAT : q->src_node >= 0 ? g->doc->nodes[q->src_node].type : q->has_value ? q->value.type : q->type;
+        a = matrix_in(g, n, "in1", dim);
+        if (!mdim(t)) {
+            V x = in_f(g, n, "in2", op == SPT_G_MUL || op == SPT_G_DIV ? 1.0f : 0.0f);
+            if (x.n != 1) fail(g, "input 'in2': a matrix or a number is expected");
+            for (int i = 0; i < dim; i++) r.c[i] = bin(g, op, a.c[i], x);
+            return r;
+        }
+        b = matrix_in(g, n, "in2", dim);
+        for (int i = 0; i < dim; i++) {
+            if (op != SPT_G_MUL) { r.c[i] = bin(g, op, a.c[i], b.c[i]); continue; }
+            r.c[i] = mul(g, b.c[0], lane(g, a.c[i], 0));
+            for (int k = 1; k < dim; k++) r.c[i] = add(g, r.c[i], mul(g, b.c[k], lane(g, a.c[i], k)));
+        }
+        return r;
+    }
+#undef IS
+    fail(g, "this node is not supported for matrices");
+    return a;
+}
+static M matrix_node(SptGraph *g, int id) {
+    const MtlxNode *n = &g->doc->nodes[id], *outer = g->at;
+    M r = mzero(g, mdim(n->type) ? mdim(n->type) : 4);
+    g->at = n;
+    if (g->state[id] == 1) fail(g, "the graph has a cycle here");
+    else if (!g->err[0]) {
+        g->state[id] = 1;
+        r = matrix_compile(g, n);
+        g->state[id] = 0; /* equal values are shared, so it needs no memo */
+    }
+    g->at = outer;
+    return r;
+}
+
 static V compile(SptGraph *g, const MtlxNode *n) {
     const char *c = n->category;
     V a, b, z = ncomp(n->type) <= 4 ? zero(g, n->type) : zero(g, MV_FLOAT);
@@ -465,6 +742,26 @@ static V compile(SptGraph *g, const MtlxNode *n) {
     if (IS("input")) return n->ninput > 0 ? input(g, &n->inputs[0]) : z;
     /* textures and geometry */
     if (IS("image") || IS("tiledimage") || IS("gltf_image") || IS("gltf_colorimage")) return image_node(g, n);
+    if (IS("hextiledimage")) return hextiled_node(g, n);
+    if (IS("grid") || IS("crosshatch") || IS("tiledcircles") || IS("tiledcloverleafs") || IS("tiledhexagons") ||
+        IS("circle") || IS("cloverleaf") || IS("hexagon") || IS("line")) return shape_node(g, n);
+    if (IS("determinant")) return mdet(g, matrix_in(g, n, "in", 4));
+    if (IS("transformmatrix")) {
+        a = in_or(g, n, "in", z);
+        M m = matrix_in(g, n, "mat", 4);
+        V r = zero(g, m.dim == 3 ? MV_VEC3 : MV_VEC4);
+        for (int k = 0; k < m.dim; k++) /* one more coordinate than the vector has: a point */
+            if (k < a.n || (k == m.dim - 1 && a.n + 1 == m.dim)) r = add(g, r, k < a.n ? mul(g, m.c[k], lane(g, a, k)) : m.c[k]);
+        return mk(full(g, r, a.n).id, a.n, a.type);
+    }
+    if (IS("disjointover")) {
+        V z4 = zero(g, MV_COLOR4), fg = as4(g, in_or(g, n, "fg", z4)), bg = as4(g, in_or(g, n, "bg", z4));
+        V fa = lane(g, fg, 3), ba = lane(g, bg, 3), s = add(g, fa, ba), one = flt(g, 1);
+        V over = add(g, fg, mul(g, bg, quo(g, sub(g, one, fa), ba)));
+        over = sel(g, SPT_G_SELGE, un(g, SPT_G_ABS, ba), flt(g, 1e-6f), over, z4);
+        V q = sel(g, SPT_G_SELGE, one, s, add(g, fg, bg), over), al = bin(g, SPT_G_MIN, s, one);
+        return lerp(g, keep_alpha(g, q, pack(g, MV_COLOR4, al, al, al, al)), bg, in_f(g, n, "mix", 1));
+    }
     if (IS("normalmap") || IS("gltf_normalmap")) {
         const MtlxInput *in = find(n, "in");
         a = in && (in->src_node >= 0 || in->has_value) ? input(g, in) : find(n, "file") ? image_node(g, n)
@@ -888,6 +1185,12 @@ static void put_table(SptGraph *g, int slot, const SpVar *s) {
 }
 
 int spt_graph_node(SptGraph *g, int id, SptMaterial *m, char *err, size_t errlen) {
+    if (mdim(g->doc->nodes[id].type)) {
+        M a = matrix_node(g, id);
+        for (int i = 0; i < a.dim && !g->err[0]; i++)
+            op4(g, SPT_G_OUT, (uint32_t)a.dim, (uint32_t)(i * a.dim), 0, (S){a.c[i].id, 0}, NOSRC, NOSRC, NOSRC);
+        return spt_graph_finish(g, m, err, errlen);
+    }
     V v = node(g, id);
     if (!g->err[0]) op4(g, SPT_G_OUT, 4u, 0u, 0, full(g, v, 4), NOSRC, NOSRC, NOSRC);
     return spt_graph_finish(g, m, err, errlen);
@@ -1088,6 +1391,14 @@ static int emission(SptMaterial *m, const float tab[SPT_NB]) {
     m->emissive = 1;
     return 1;
 }
+/* The graph writes the emission, as a factor of tab at the path's wavelengths and
+ * a strength. Only paths that hit the surface find it: light sampling would have
+ * to run the graph at the light. */
+static void varying_emission(SptGraph *g, SptMaterial *m, const float tab[SPT_NB]) {
+    emission(m, tab);
+    m->emissive = 0;
+    g->flags |= SPT_GF_EMIT;
+}
 static float bin_nm(int b) { return SPT_LAMBDA0 + SPT_DLAMBDA * (float)b; }
 
 static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
@@ -1103,7 +1414,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     float abbe = 0.0f, disp = 1.0f;
     int thin = 0;
     char dropped[256] = "";
-    float emit = gltf || usd ? 1.0f : 0.0f;
+    V emit = flt(g, gltf || usd ? 1.0f : 0.0f);
     rec[SPT_GR_BASEW] = 1.0f;
     rec[SPT_LB_SPEC] = 1.0f;
     rec[SPT_LB_COAT_IOR] = 1.5f;
@@ -1144,8 +1455,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         int fixed = is_const(g, v.id);
         float x = fixed ? cval(g, v)[0] : e->def;
         if (e->slot == EMIT) {
-            if (!fixed) fail(g, "input '%s': emission must be constant", e->name);
-            emit = x;
+            emit = v;
         } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP) {
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
             if (e->slot == THIN) thin = x != 0.0f;
@@ -1174,13 +1484,20 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     if (dropped[0]) fprintf(stderr, "warning: material %s: LightBSDF has no counterpart, ignored:%s\n", m->name, dropped);
     const MtlxInput *ec = find(n, gltf ? "emissive" : usd ? "emissiveColor" : "emission_color");
     V col = ec ? to_v3(g, input(g, ec), MV_COLOR3) : flt(g, gltf || usd || !strcmp(cat, "disney_principled") ? 0.0f : 1.0f);
-    if (ec && !is_const(g, col.id)) {
-        if (emit != 0.0f) fail(g, "input '%s': emission must be constant", ec->name);
+    if (gltf) emit = to_float(g, in_f(g, n, "emissive_strength", 1.0f));
+    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(SC_D65, 0.0f);
+    if (!is_const(g, col.id) || !is_const(g, emit.id)) {
+        const float *q = cval(g, col);
+        if (!present(g, emit) || (is_const(g, col.id) && q[0] <= 0.0f && (col.n == 1 || (q[1] <= 0.0f && q[2] <= 0.0f)))) return;
+        V e = bin(g, SPT_G_MAX, mul(g, col.n == 1 ? wide(g, col, zero(g, MV_COLOR3)) : col, emit), flt(g, 0));
+        V p = bin(g, SPT_G_MAX, bin(g, SPT_G_MAX, lane(g, e, 0), lane(g, e, 1)), lane(g, e, 2));
+        put(g, rec, SPT_GR_EMITS, p, 1);
+        put_rgb(g, SPT_GR_EMIT, divz(g, e, p));
+        for (int b = 0; b < SPT_NB; b++) t[b] = k * sc_illum(SC_D65, 0.0f, bin_nm(b));
+        varying_emission(g, m, t);
         return;
     }
-    if (gltf) emit = in_static(g, n, "emissive_strength", 1.0f);
-    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(SC_D65, 0.0f);
-    for (int i = 0; i < 3; i++) { c[i] = fmaxf(cval(g, col)[col.n == 1 ? 0 : i] * emit, 0.0f); peak = fmaxf(peak, c[i]); }
+    for (int i = 0; i < 3; i++) { c[i] = fmaxf(cval(g, col)[col.n == 1 ? 0 : i] * cval(g, emit)[0], 0.0f); peak = fmaxf(peak, c[i]); }
     if (!(peak > 0.0f)) return;
     for (int i = 0; i < 3; i++) c[i] /= peak;
     sp_s8_from_rgb(c, s8);
@@ -1266,7 +1583,9 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         if (diffracts) fail(g, "diffraction cannot be combined with transmission");
     }
     put_normal(g, m->rec0, find(n, "geometry_normal"));
-    float lum = in_static(g, n, "emission_luminance", 0.0f), t[SPT_NB];
+    V strength = to_float(g, in_f(g, n, "emission_luminance", 0.0f));
+    const int varies = !is_const(g, strength.id);
+    float lum = varies ? 1.0f : cval(g, strength)[0], t[SPT_NB];
     SpVar e;
     if (lum > 0.0f && spectrum(g, n, "emission_color", 1.0f, 0, &e)) {
         double y = 0.0;
@@ -1277,7 +1596,11 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         }
         for (int b = 0; b < SPT_NB; b++)
             t[b] = y > 0.0 ? lum * (float)(SP_YBAR_INTEGRAL / y) * spv_eval(&e, bin_nm(b), 0.0f, 1e30f) : 0.0f;
-        emission(m, t);
+        if (varies) {
+            put(g, m->rec0, SPT_GR_EMITS, bin(g, SPT_G_MAX, strength, flt(g, 0)), 1);
+            for (int i = 0; i < 3; i++) m->rec0[SPT_GR_EMIT + i] = 1.0f;
+            varying_emission(g, m, t);
+        } else emission(m, t);
     }
 }
 

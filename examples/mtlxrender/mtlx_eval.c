@@ -876,7 +876,9 @@ static MtlxValue eval_hextiledimage(ShadeContext *ctx, const MtlxNode *n) {
     MtlxValue lv = in_or(ctx, n, "lumacoeffs", mv_color3(v3_make(0.2722287f, 0.6740818f, 0.0536895f)));
     v3 luma = mv_as_v3(&lv);
 
-    float coord_x = ctx->uv[0] * tile_x, coord_y = ctx->uv[1] * tile_y;
+    const MtlxInput *at = find_input(n, "texcoord");
+    MtlxValue uv = at && (at->src_node >= 0 || at->has_value) ? eval_input(ctx, at) : mv_vec2(ctx->uv[0], ctx->uv[1]);
+    float coord_x = uv.v[0] * tile_x, coord_y = uv.v[1] * tile_y;
     const float sqrt3_2 = 3.46410162f;
     /* skew into the simplex grid: to_skewed * (coord*sqrt3_2) */
     float stx = coord_x * sqrt3_2, sty = coord_y * sqrt3_2;

@@ -285,7 +285,7 @@ for be in cpu cuda vk; do
         --out "$OUT/probe_$be" >/dev/null 2>&1; then
         "$BIN" --check-nodes "$be" 2>/dev/null
         if [ -d "$MR" ]; then
-            for m in brass_tiled wood_tiled brick_procedural marble_solid greysphere_calibration; do
+            for m in brass_tiled wood_tiled brick_procedural marble_solid greysphere_calibration onyx_hextiled; do
                 "$BIN" --check-graph "$MR/Geometry/shaderball.glb" \
                     "$MR/Materials/Examples/StandardSurface/standard_surface_$m.mtlx" "$be" 2>/dev/null
             done
@@ -293,11 +293,13 @@ for be in cpu cuda vk; do
                 OpenPbr/open_pbr_glass OpenPbr/open_pbr_honey OpenPbr/open_pbr_soapbubble; do
                 "$BIN" --check-graph "$MR/Geometry/shaderball.glb" "$MR/Materials/Examples/$m.mtlx" "$be" 2>/dev/null
             done
+            "$BIN" --check-graph "$MR/Geometry/boombox.glb" \
+                "$MR/Materials/Examples/GltfPbr/gltf_pbr_boombox.mtlx" "$be" 2>/dev/null
             "$BIN" --check-graph "$MR/Geometry/chess_set.glb" \
                 "$MR/Materials/Examples/StandardSurface/standard_surface_chess_set.mtlx" "$be" 2>/dev/null
             if [ -x "${MTLXRENDER:-}" ]; then
                 python3 "$HERE/scripts/check_mtlx_graph.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
-                    --resources "$MR" --out "$OUT/graph" --backend "$be" --jobs 5
+                    --resources "$MR" --out "$OUT/graph" --backend "$be" --jobs 7
             fi
         else
             echo "skip: 20, 21 (set MATERIALX_RESOURCES)"

@@ -92,12 +92,15 @@
 #define SPT_GR_TDEPTH 41u
 #define SPT_GR_TSCAT 42u  /* the mean of transmission_scatter, */
 #define SPT_GR_TRANSC 43u /* and transmission_color at the first three wavelengths */
-#define SPT_GR_N 48u
+#define SPT_GR_EMIT 46u  /* emission: factors of the material's ke spectrum at the first */
+#define SPT_GR_EMITS 49u /* three wavelengths, and the strength */
+#define SPT_GR_N 50u
 
 /* SptMatK.g_flags */
 #define SPT_GF_KD 1u     /* the base colour is the material's Kd texture */
 #define SPT_GF_NORMAL 2u /* the program writes SPT_GR_NORMAL */
 #define SPT_GF_GLASS 4u  /* transmission_weight may be positive */
+#define SPT_GF_EMIT 16u  /* the graph writes SPT_GR_EMIT; not a sampled light */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif

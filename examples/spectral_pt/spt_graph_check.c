@@ -133,7 +133,7 @@ int spt_check_nodes(const char *backend, const char *dump) {
         double want[16];
         int nw = payload(v, want);
         for (int c = 0; c < nw; c++) {
-            double got = c < 4 ? rec[i * SPT_GR_N + c] : NAN, e = fabs(got - want[c]) / fmax(1.0, fabs(want[c]));
+            double got = rec[i * SPT_GR_N + c], e = fabs(got - want[c]) / fmax(1.0, fabs(want[c]));
             if (e <= v->tol) { worst = fmax(worst, e / v->tol); continue; }
             if (bad++ < 20) printf("FAIL %d channel %d: got %.7g want %.7g\n     %s\n", v->id, c, got, want[c], v->body);
             break;
@@ -161,6 +161,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
         [SPT_LB_B] = "sellmeier", [SPT_LB_C] = "sellmeier", [SPT_GR_TRANS] = "transmission", [SPT_GR_TDEPTH] = "transmission_depth",
         [SPT_GR_TSCAT] = "transmission_scatter", [SPT_GR_TRANSC] = "transmission_color",
         [SPT_GR_TRANSC + 1] = "transmission_color", [SPT_GR_TRANSC + 2] = "transmission_color",
+        [SPT_GR_EMIT] = "emission", [SPT_GR_EMIT + 1] = "emission", [SPT_GR_EMIT + 2] = "emission", [SPT_GR_EMITS] = "emission strength",
         [SPT_GR_NORMAL] = "normal", [SPT_GR_NORMAL + 1] = "normal", [SPT_GR_NORMAL + 2] = "normal"};
     enum { N = 1 << 17 };
     const double tol = !strcmp(backend, "cpu") ? 1e-5 : 1e-3;
@@ -252,6 +253,14 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
                     want[cat[q] + (uint32_t)k] = sp_s8_eval(s8, P[i].lam[k], 0.0f, 1.0f);
             }
             const float *got = rec + i * SPT_GR_N;
+            if (s.mats[s.mat[t]].g_flags & SPT_GF_EMIT) {
+                float c[3] = {p->emission_color.x, p->emission_color.y, p->emission_color.z}, s8[8], peak = 0.0f;
+                for (int k = 0; k < 3; k++) { c[k] = fmaxf(c[k] * p->emission, 0.0f); peak = fmaxf(peak, c[k]); }
+                for (int k = 0; k < 3; k++) c[k] = peak > 0.0f ? c[k] / peak : 0.0f;
+                sp_s8_from_rgb(c, s8);
+                want[SPT_GR_EMITS] = peak;
+                for (int k = 0; k < 3; k++) want[SPT_GR_EMIT + (uint32_t)k] = sp_s8_eval(s8, P[i].lam[k], 0.0f, 1.0f);
+            }
             const int nrm = s.mats[s.mat[t]].g_flags & SPT_GF_NORMAL;
             float a[3] = {p->normal.x, p->normal.y, p->normal.z};
             /* up to the side, which the pass turns to the viewer's */

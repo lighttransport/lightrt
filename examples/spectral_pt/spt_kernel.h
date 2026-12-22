@@ -971,9 +971,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     }
 
     /* emission hit by the path (front face only), MIS against NEE */
-    if (!exiting && m->emissive && cos_front > 0.0f) {
+    const int varying = with_lb && (m->g_flags & SPT_GF_EMIT); /* emission from the graph, not a sampled light */
+    if (!exiting && (m->emissive || varying) && cos_front > 0.0f) {
         float w = 1.0f;
-        if (p->pdf_bsdf > 0.0f) {
+        if (p->pdf_bsdf > 0.0f && !varying) {
             uint32_t li = (uint32_t)s->tri_light[tri];
             float pl = s->p_light * s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
             w = p->pdf_bsdf * p->pdf_bsdf / (p->pdf_bsdf * p->pdf_bsdf + pl * pl);
@@ -982,6 +983,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         for (int j = 0; j < SPT_NLAMBDA; j++)
             L[j] = w * p->T[j] *
                    spt_tex(s->tex, m->ke_off, m->ke_w, m->ke_h, sp.uv[0], sp.uv[1], p->lam[j]);
+        if (varying) {
+            const float *g = s->rec + i * SPT_GR_N;
+            for (int j = 0; j < SPT_NLAMBDA; j++) L[j] *= j < 3 ? g[SPT_GR_EMIT + (uint32_t)j] * g[SPT_GR_EMITS] : 0.0f;
+        }
         if (s->clamp > 0.0f && depth > 0u && p->pdf_bsdf == 0.0f)
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
         spt_accum(s->cmf, pxyz, pbands, p->lam, L);

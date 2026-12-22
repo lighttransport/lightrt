@@ -306,7 +306,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 48-float record that the
+every hit and writes the surface's parameters to a 50-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
@@ -317,12 +317,15 @@ In an `.mtl` file, `map_lb_<parameter> image.png` varies any single-valued
 is present (so `lb_wave_height 150` sets the height of white in nm).
 `map_lb_normal` is a tangent-space normal map.
 
-Supported nodes: images (`image`, `tiledimage`, `gltf_image`, spectral
-textures), `normalmap`, geometry, math, conditionals, mixing and compositing,
-colour and channel nodes, ramps and splits, and all noises. Anything else stops
-with an error that names the node: matrices, textured
-emission, `hextiledimage`, layered BSDF graphs, hair, UDIMs and the shape
-patterns (`grid`, `circle`, `hexagon`, ...).
+Supported nodes: images (`image`, `tiledimage`, `hextiledimage`, `gltf_image`,
+spectral textures), `normalmap`, geometry, math, matrices, conditionals, mixing
+and compositing, colour and channel nodes, ramps, splits, shape patterns and all
+noises. Anything else stops with an error that names the node: layered BSDF
+graphs, hair, `hextilednormalmap` and UDIMs.
+
+Emission that varies over a surface is found only by paths that hit it, because
+sampling it as a light would mean running the graph there. A small, bright
+textured emitter is therefore noisy; one with constant emission is sampled.
 
 The pass adds 7 % to a 1024×1024 render of a textured metal on Vulkan and 22 %
 on CUDA limited to a quarter of the GPU.
@@ -585,18 +588,17 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     and the means within 0.03 % (tolerance 1 % RMS).
 18. The same materials under an area light, a sky map and a sun in a mirror
     direction, CUDA and Vulkan against the CPU (rel RMSE < 1e-2).
-19. Graph nodes: `spectral_pt --check-nodes <backend>` compiles 1266 of the 1485
-    Lean node vectors of materialx-conformance without constant folding (6637
-    instructions) and runs them on the backend, within each vector's tolerance
-    (worst 0.26 of it). The others have no value or an unsupported node. It
+19. Graph nodes: `spectral_pt --check-nodes <backend>` compiles 1429 of the 1485
+    Lean node vectors of materialx-conformance without constant folding and runs them on the backend, within each vector's tolerance
+    (worst 0.26 of it). The others have no value. It
     caught Vulkan's built-in `sin`, which is inaccurate for large angles.
 20. Whole graphs: `spectral_pt --check-graph <mesh> <mtlx> <backend>` compares
     every parameter at 131072 random surface points with `mtlxrender`'s
     evaluator: at most 2e-7 on the CPU, 3e-7 on CUDA and 7e-6 on Vulkan
     (limits 1e-5 and 1e-3). Set `MATERIALX_RESOURCES` to MaterialX's `resources`.
-21. Graph images: `scripts/check_mtlx_graph.py` renders brass, wood, marble and a
-    textured diffracting metal here and with `mtlxrender --spectral`: 0.50 to
-    0.64 % RMS on 16×16 blocks at 256 samples (limit 1 %), brick 1.28 % (limit
+21. Graph images: `scripts/check_mtlx_graph.py` renders brass, wood, marble,
+    hex-tiled onyx, a textured diffracting metal and a surface glowing through a
+    pattern here and with `mtlxrender --spectral`: 0.49 to 0.64 % RMS on 16×16 blocks at 256 samples (limit 1 %), brick 1.28 % (limit
     2 %, see above).
 
 22. Glass: `spectral_pt --check-glass <backend>`. A constant sky seen through

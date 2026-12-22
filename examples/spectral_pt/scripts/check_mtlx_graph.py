@@ -21,7 +21,7 @@ import sys
 
 EXAMPLES = "Materials/Examples/StandardSurface/standard_surface_%s.mtlx"
 CASES = {"brass": "brass_tiled", "wood": "wood_tiled", "brick": "brick_procedural", "marble": "marble_solid",
-         "wave": None}
+         "onyx": "onyx_hextiled", "wave": None, "glow": None}
 # Limit on the block RMS in percent. A normal map can reflect light below the
 # surface: mtlxrender follows that ray into the object, spectral_pt drops it.
 # With such rays followed, brick agrees like the others (0.9 %, mean -0.05 %).
@@ -79,6 +79,37 @@ WAVE = """<?xml version="1.0"?>
   </surfacematerial>
 </materialx>
 """
+# emission whose colour and strength vary: a texture seen through a pattern of discs
+GLOW = """<?xml version="1.0"?>
+<materialx version="1.39">
+  <nodegraph name="g">
+    <tiledimage name="color" type="color3">
+      <input name="file" type="filename" value="brass_color.jpg" colorspace="srgb_texture"/>
+      <input name="uvtiling" type="vector2" value="2, 2"/>
+    </tiledimage>
+    <tiledcircles name="discs" type="color3">
+      <input name="uvtiling" type="vector2" value="6, 6"/>
+      <input name="size" type="float" value="0.6"/>
+      <input name="staggered" type="boolean" value="true"/>
+    </tiledcircles>
+    <extract name="mask" type="float">
+      <input name="in" type="color3" nodename="discs"/>
+      <input name="index" type="integer" value="0"/>
+    </extract>
+    <output name="color_out" type="color3" nodename="color"/>
+    <output name="mask_out" type="float" nodename="mask"/>
+  </nodegraph>
+  <standard_surface name="glow_s" type="surfaceshader">
+    <input name="base_color" type="color3" value="0.3, 0.3, 0.3"/>
+    <input name="specular_roughness" type="float" value="0.5"/>
+    <input name="emission" type="float" nodegraph="g" output="mask_out"/>
+    <input name="emission_color" type="color3" nodegraph="g" output="color_out"/>
+  </standard_surface>
+  <surfacematerial name="glow_m" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="glow_s"/>
+  </surfacematerial>
+</materialx>
+"""
 QUADS = {"plate": [(-1, 0, 1), (1, 0, 1), (1, 0, -1), (-1, 0, -1)],
          "bright": [(-1, 0, -1), (0, 0, -1), (0, 1, -1), (-1, 1, -1)],
          "dark": [(0, 0, -1), (1, 0, -1), (1, 1, -1), (0, 1, -1)]}
@@ -113,7 +144,7 @@ def obj():
 
 def write(d, res, case):
     d.mkdir(parents=True, exist_ok=True)
-    text = (res / (EXAMPLES % CASES[case])).read_text() if CASES[case] else WAVE
+    text = (res / (EXAMPLES % CASES[case])).read_text() if CASES[case] else WAVE if case == "wave" else GLOW
     text = text.replace("../../../Images/", "")  # found in d/Images
     material = text.split("<surfacematerial")[-1].split('name="')[1].split('"')[0]
     extra = ""

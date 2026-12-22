@@ -719,10 +719,15 @@ void shade(uint i) {
         }
     }
 
-    if (!exiting && mats(mb + 6u) != 0u && cos_front > 0.0) {
+#ifdef SPT_LB
+    const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph, not a sampled light
+#else
+    const bool varying_ke = false;
+#endif
+    if (!exiting && (mats(mb + 6u) != 0u || varying_ke) && cos_front > 0.0) {
         float w = 1.0;
         float pb = P[i].pdf_bsdf;
-        if (pb > 0.0) {
+        if (pb > 0.0 && !varying_ke) {
             uint li = uint(tri_light(tri));
             float pl = P_LIGHT * light_pmf(li) / sp.area * ht * ht / cos_front;
             w = pb * pb / (pb * pb + pl * pl);
@@ -730,6 +735,12 @@ void shade(uint i) {
         vec4 L;
         for (uint j = 0u; j < NL; j++)
             L[j] = w * T[j] * tex_eval(mats(mb + 3u), mats(mb + 4u), mats(mb + 5u), sp.uv.x, sp.uv.y, lam[j]);
+#ifdef SPT_LB
+        if (varying_ke) {
+            const uint g = i * SPT_GR_N;
+            L *= vec4(vec3(REC[g + SPT_GR_EMIT], REC[g + SPT_GR_EMIT + 1u], REC[g + SPT_GR_EMIT + 2u]) * REC[g + SPT_GR_EMITS], 0.0);
+        }
+#endif
         if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
             for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
         accum(i, lam, L);
