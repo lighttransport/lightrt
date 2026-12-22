@@ -12,8 +12,11 @@
 #include "spt.h"
 #include "vk/spt_shade.spv.h"
 #include "vk/spt_shade_lb.spv.h"
+#include "vk/spt_graph.spv.h"
 
-#define SHADE_BINDINGS 12
+#define SHADE_BINDINGS 13
+#define GRAPH_BINDINGS 7
+#define SU_HEAD 27
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -27,15 +30,15 @@ typedef struct {
     SptRenderer base;
     lrt_vk_engine *e;
     const SptScene *s;
-    vk_pipeline shade;
+    vk_pipeline shade, graph; /* graph.valid: the scene has programs */
     char name[160];
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 26-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * 27-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
  * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
- * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light and
- * clamp. */
+ * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light,
+ * clamp and the offset of the graph programs. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
@@ -46,16 +49,16 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     const float *fsrc[9] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
                             kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm,
                             kh->k.env_cdf ? kh->k.env_cdf : &zero_env};
-    size_t usz[3] = {kh->ntris, kh->nmats * (sizeof(SptMatK) / 4), nl};
-    const uint32_t *usrc[3] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris};
+    size_t usz[4] = {kh->ntris, kh->nmats * (sizeof(SptMatK) / 4), nl, kh->nprog};
+    const uint32_t *usrc[4] = {kh->k.mat, (const uint32_t *)kh->mats, kh->k.light_tris, kh->prog};
     *nf = 0;
     for (int i = 0; i < 9; i++) *nf += fsz[i];
-    *nu = 26;
-    for (int i = 0; i < 3; i++) *nu += usz[i];
+    *nu = SU_HEAD;
+    for (int i = 0; i < 4; i++) *nu += usz[i];
     *pf = (float *)malloc(*nf * sizeof(float));
     *pu = (uint32_t *)malloc(*nu * sizeof(uint32_t));
     if (!*pf || !*pu) return 0;
-    size_t of = 0, ou = 26;
+    size_t of = 0, ou = SU_HEAD;
     for (int i = 0; i < 9; i++) {
         int head = i == 7 ? 20 : (i == 8 ? 21 : i);
         (*pu)[head] = (uint32_t)of;
@@ -74,10 +77,10 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[23], &k->p_env, sizeof(float));
     memcpy(&hd[24], &k->p_light, sizeof(float));
     memcpy(&hd[25], &k->clamp, sizeof(float));
-    for (int i = 0; i < 3; i++) {
-        (*pu)[7 + i] = (uint32_t)ou;
+    for (int i = 0; i < 4; i++) {
+        (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;
-        else memcpy(*pu + ou, usrc[i], usz[i] * sizeof(uint32_t));
+        else if (usz[i]) memcpy(*pu + ou, usrc[i], usz[i] * sizeof(uint32_t));
         ou += usz[i];
     }
     return 1;
@@ -130,10 +133,6 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                      float *bands, int32_t *prim_mat) {
     VkRenderer *v = (VkRenderer *)rr;
     lrt_vk_engine *e = v->e;
-    if (kh->nprog) {
-        fprintf(stderr, "vk: graph materials run on the cpu backend only\n");
-        return 0;
-    }
     const uint32_t N = kh->k.w * kh->k.h;
     int ok = 1;
 
@@ -171,7 +170,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     ok = pack_scene(kh, &sf, &nf, &su, &nu);
 
     enum { B_NODES, B_BLOCKS, B_WV, B_SF, B_SU, B_PATHS, B_RAYS, B_HITS, B_SRAYS,
-           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_COUNT };
+           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_REC, B_TEXELS, B_COUNT };
     vk_buffer b[B_COUNT];
     memset(b, 0, sizeof b);
     size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
@@ -183,7 +182,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * sizeof(SptHit), (VkDeviceSize)N * sizeof(SptRay),
         (VkDeviceSize)N * sizeof(SptShadow), (VkDeviceSize)N * sizeof(SptHit),
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
-        (VkDeviceSize)N * sizeof(int32_t), 4u};
+        (VkDeviceSize)N * sizeof(int32_t), 4u,
+        kh->nprog ? (VkDeviceSize)N * SPT_GR_N * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u};
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
      * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
@@ -191,6 +191,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                                             : (const char *)&zero, /* a one-leaf BVH has no nodes */
                                 (const char *)blob + h->block_offset,
                                 nwv ? wv : (const void *)&zero, sf, su};
+    src[B_TEXELS] = kh->nprog ? (const void *)kh->k.texels : (const void *)&zero;
     for (int i = 0; ok && i < B_COUNT; i++) {
         if (src[i]) ok = vk_buffer_create_device_filled(e, sizes[i], src[i], (size_t)sizes[i], &b[i]);
         else ok = vk_buffer_create_ex(e, sizes[i],
@@ -217,17 +218,20 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         }
     }
 
-    VkDescriptorPool pools[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDescriptorSet set_trace = VK_NULL_HANDLE, set_occ = VK_NULL_HANDLE, set_shade = VK_NULL_HANDLE;
+    VkDescriptorPool pools[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet set_trace = VK_NULL_HANDLE, set_occ = VK_NULL_HANDLE, set_shade = VK_NULL_HANDLE,
+                    set_graph = VK_NULL_HANDLE;
     if (ok) {
         vk_buffer tb[5] = {b[B_NODES], b[B_BLOCKS], b[B_RAYS], b[B_HITS], b[B_WV]};
         vk_buffer ob[5] = {b[B_NODES], b[B_BLOCKS], b[B_SRAYS], b[B_OCC], b[B_WV]};
         vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
                                         b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
-                                        b[B_BANDS], b[B_PM], b[B_ALIVE]};
+                                        b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC]};
+        vk_buffer gb[GRAPH_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS], b[B_TEXELS], b[B_REC]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
              vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
-             vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade);
+             vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade) &&
+             (!kh->nprog || (v->graph.valid && vk_descriptors_bind(e, v->graph.dsl, gb, GRAPH_BINDINGS, &pools[3], &set_graph)));
     }
 
     trace_push tp;
@@ -286,6 +290,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         }
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
+            if (kh->nprog) record(cb, &v->graph, set_graph, &N, sizeof N, G, 1);
             sp.mode = 1;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
@@ -301,7 +306,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
          read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&
          (!prim_mat || read_device(e, &b[B_PM], prim_mat, N * sizeof(int32_t)));
 
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         if (pools[i]) vkDestroyDescriptorPool(e->device, pools[i], NULL);
     for (int i = 0; i < B_COUNT; i++) vk_buffer_destroy(e, &b[i]);
     free(sf);
@@ -310,9 +315,46 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     return ok;
 }
 
+static int vk_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPath *P, const SptRay *rays,
+                    const SptHit *hits, float *rec) {
+    VkRenderer *v = (VkRenderer *)rr;
+    lrt_vk_engine *e = v->e;
+    float *sf = NULL;
+    uint32_t *su = NULL;
+    size_t nf = 0, nu = 0;
+    vk_buffer b[GRAPH_BINDINGS];
+    memset(b, 0, sizeof b);
+    int ok = v->graph.valid && pack_scene(kh, &sf, &nf, &su, &nu);
+    const void *src[GRAPH_BINDINGS] = {sf, su, P, rays, hits, kh->k.texels, rec};
+    const size_t bytes[GRAPH_BINDINGS] = {nf * 4, nu * 4, n * sizeof(SptPath), n * sizeof(SptRay), n * sizeof(SptHit),
+                                          kh->ntexels * 4, (size_t)n * SPT_GR_N * sizeof(float)};
+    for (int i = 0; ok && i < GRAPH_BINDINGS; i++)
+        ok = i == 6 ? vk_buffer_create_ex(e, bytes[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 0, &b[i])
+                    : vk_buffer_create_device_filled(e, bytes[i], src[i], bytes[i], &b[i]);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    ok = ok && vk_descriptors_bind(e, v->graph.dsl, b, GRAPH_BINDINGS, &pool, &set);
+    if (ok) {
+        VkCommandBuffer cb = vk_cmd_begin(e);
+        ok = cb != VK_NULL_HANDLE;
+        if (ok) {
+            record(cb, &v->graph, set, &n, sizeof n, (n + 63u) / 64u, 0);
+            ok = vk_cmd_end_submit(e, cb);
+        }
+    }
+    ok = ok && read_device(e, &b[6], rec, bytes[6]);
+    if (pool) vkDestroyDescriptorPool(e->device, pool, NULL);
+    for (int i = 0; i < GRAPH_BINDINGS; i++) vk_buffer_destroy(e, &b[i]);
+    free(sf);
+    free(su);
+    return ok;
+}
+
 static void vk_rdestroy(SptRenderer *rr) {
     VkRenderer *v = (VkRenderer *)rr;
     vk_pipeline_destroy(v->e, &v->shade);
+    if (v->graph.valid) vk_pipeline_destroy(v->e, &v->graph);
     lrt_vk_engine_destroy(v->e);
     free(v);
 }
@@ -326,19 +368,35 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
     if (!e) return NULL;
     VkRenderer *v = (VkRenderer *)calloc(1, sizeof *v);
-    int lb = 0; /* LightBSDF surfaces need the larger shader */
-    for (size_t i = 0; i < s->nmats; i++) lb |= s->mats[i].has_lb;
+    int lb = 0, graph = 0; /* LightBSDF surfaces need the larger shader */
+    for (size_t i = 0; i < s->nmats; i++) { lb |= s->mats[i].has_lb; graph |= s->mats[i].code != NULL; }
+    /* a constant, so that the shader of a scene without programs is the one without the graph code */
+    const uint32_t with_graph = (uint32_t)graph;
+    const VkSpecializationMapEntry entry = {0, 0, sizeof with_graph};
+    const VkSpecializationInfo spec = {1, &entry, sizeof with_graph, &with_graph};
     if (!v || !vk_pipeline_build(e, lb ? spt_shade_lb_spv : spt_shade_spv,
                                  lb ? sizeof spt_shade_lb_spv : sizeof spt_shade_spv, SHADE_BINDINGS, NULL,
-                                 (uint32_t)sizeof(ShadePush), NULL, &v->shade)) {
+                                 (uint32_t)sizeof(ShadePush), lb ? &spec : NULL, &v->shade)) {
         if (v) fprintf(stderr, "vk: shade pipeline: %s\n", lrt_vk_engine_last_error(e));
         free(v);
         lrt_vk_engine_destroy(e);
         return NULL;
     }
     v->shade.valid = 1;
+    if (graph) {
+        v->graph.valid = vk_pipeline_build(e, spt_graph_spv, sizeof spt_graph_spv, GRAPH_BINDINGS, NULL,
+                                           (uint32_t)sizeof(uint32_t), NULL, &v->graph);
+        if (!v->graph.valid) {
+            fprintf(stderr, "vk: graph pipeline: %s\n", lrt_vk_engine_last_error(e));
+            vk_pipeline_destroy(e, &v->shade);
+            free(v);
+            lrt_vk_engine_destroy(e);
+            return NULL;
+        }
+    }
     v->base.render = vk_render;
     v->base.destroy = vk_rdestroy;
+    v->base.graph = vk_graph;
     snprintf(v->name, sizeof v->name, "%s, Vulkan shading", lrt_vk_engine_device_name(e));
     v->base.name = v->name;
     v->e = e;

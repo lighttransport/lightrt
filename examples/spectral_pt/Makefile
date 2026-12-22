@@ -61,7 +61,7 @@ $(BUILD)/lightrt_c_cuda.o: $(LIGHTRT)/lightrt_c_cuda.cu | $(BUILD)/tp
 $(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt_graph.h spt_graph_ops.h spt.h | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -DSPT_HAVE_CUDA $(INC) -c $< -o $@
 
-$(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h vk/spt_shade_lb.spv.h | $(BUILD)/tp
+$(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h vk/spt_shade_lb.spv.h vk/spt_graph.spv.h | $(BUILD)/tp
 	$(CC) $(CFLAGS) -w -c $< -o $@
 
 $(BUILD)/tp:
@@ -69,7 +69,7 @@ $(BUILD)/tp:
 
 # Prague Sky Model baker (run sky/fetch_prague.sh first)
 CXX ?= c++
-SKY_TP_O = $(filter-out $(BUILD)/tp/lightrt_%.o $(BUILD)/tp/tiny_obj_c.o $(BUILD)/tp/tobj_%.o,$(TP_O))
+SKY_TP_O = $(patsubst %.c,$(BUILD)/tp/%.o,$(notdir $(wildcard $(TINYEXR)/src/*.c)))
 .PHONY: sky
 sky: $(BUILD)/bake_sky
 $(BUILD)/bake_sky: sky/bake_sky.cc sky/deps/PragueSkyModel.cpp $(SKY_TP_O)

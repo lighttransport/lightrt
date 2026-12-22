@@ -273,4 +273,29 @@ for be in cuda vk; do
             --backend "$be" "${SKY[@]}"
     fi
 done
+# 19. material graphs, one node at a time: the Lean node vectors of
+#    materialx-conformance on every backend (spectral_pt --check-nodes)
+# 20. whole graphs: every parameter of the MaterialX example materials at
+#    random surface points against mtlxrender's evaluator, within 1e-5 on the
+#    CPU and 1e-3 on the GPUs (MATERIALX_RESOURCES=<MaterialX>/resources)
+# 21. images of graph materials against mtlxrender --spectral, on 16x16 blocks
+MR="${MATERIALX_RESOURCES:-}"
+for be in cpu cuda vk; do
+    if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        "$BIN" --check-nodes "$be" 2>/dev/null
+        if [ -d "$MR" ]; then
+            for m in brass_tiled wood_tiled brick_procedural marble_solid greysphere_calibration; do
+                "$BIN" --check-graph "$MR/Geometry/shaderball.glb" \
+                    "$MR/Materials/Examples/StandardSurface/standard_surface_$m.mtlx" "$be" 2>/dev/null
+            done
+            if [ -x "${MTLXRENDER:-}" ]; then
+                python3 "$HERE/scripts/check_mtlx_graph.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
+                    --resources "$MR" --out "$OUT/graph" --backend "$be" --jobs 5
+            fi
+        else
+            echo "skip: 20, 21 (set MATERIALX_RESOURCES)"
+        fi
+    fi
+done
 echo "all checks passed"

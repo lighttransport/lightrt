@@ -34,6 +34,7 @@ typedef struct { int id, n; MtlxType type; } V; /* n lanes of value id mean some
 typedef struct { char *key; uint32_t off, wh; } Img;
 
 struct SptGraph {
+    int no_fold; /* keep operations on constants, so that --check-nodes runs them on the backend */
     SptScene *s;
     TextureCache *tc;
     const MtlxDoc *doc;
@@ -93,6 +94,7 @@ void spt_graph_begin(SptGraph *g, const MtlxDoc *doc) {
     g->err[0] = '\0';
 }
 
+void spt_graph_no_folding(SptGraph *g) { g->no_fold = 1; }
 void spt_graph_free(SptGraph *g) {
     if (!g) return;
     for (int i = 0; i < g->nimg; i++) free(g->img[i].key);
@@ -154,7 +156,7 @@ static int op4(SptGraph *g, uint32_t op, uint32_t ext, uint32_t imm, uint32_t w2
     Val t;
     memset(&t, 0, sizeof t);
     t.op = op; t.ext = ext; t.imm = imm; t.w2 = w2;
-    int fold = op < SPT_G_GEOM;
+    int fold = op < SPT_G_GEOM && !g->no_fold;
     for (int i = 0; i < 4; i++) {
         t.src[i] = s[i].id;
         t.splat[i] = s[i].splat;

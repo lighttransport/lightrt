@@ -31,6 +31,12 @@ template <int LB> __global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays,
     if (i < s.w * s.h) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
 }
 
+/* the graph pass, for n pixels */
+__global__ void k_graph(SptKScene s, uint32_t n, const SptPath *P, const SptRay *rays, const SptHit *hits) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) spt_k_graph(&s, i, P, rays, hits);
+}
+
 /* count: pixels with a path still to trace */
 __global__ void k_resolve(SptKScene s, SptPath *P, SptRay *rays, const SptShadow *S,
                           const uint8_t *occ, float *xyz, float *bands, unsigned int *count) {
@@ -59,16 +65,14 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
 
 int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
                 float *bands, int32_t *prim_mat) {
-    if (kh->nprog) {
-        fprintf(stderr, "cuda: graph materials run on the cpu backend only\n");
-        return 0;
-    }
     CudaRenderer *c = (CudaRenderer *)rr;
     cudaStream_t st = (cudaStream_t)lrt_cuda_engine_stream_(c->e);
     const uint32_t N = kh->k.w * kh->k.h;
     SptKScene d = kh->k; /* device copy: same scalars, device pointers */
     float *nrm = 0, *env_cdf = 0;
     const float zero_cdf = 0.0f;
+    uint32_t *prog = 0, *texels = 0;
+    float *rec = 0;
     float *verts = 0, *uvs = 0, *tex = 0, *cdf = 0, *pmf = 0, *tril = 0, *cmf = 0;
     uint32_t *mat = 0, *ltris = 0;
     SptMatK *mats = 0;
@@ -94,6 +98,9 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               upload(&cmf, kh->cmf, (size_t)SPT_NB * 3) &&
               upload(&env_cdf, kh->k.env_cdf ? kh->k.env_cdf : &zero_cdf,
                      kh->k.env_n ? (size_t)kh->k.env_n + 1 : 1) &&
+              (!kh->nprog ||
+               (upload(&prog, kh->prog, kh->nprog) && upload(&texels, kh->k.texels, kh->ntexels) &&
+                ok_(cudaMalloc((void **)&rec, (size_t)N * SPT_GR_N * sizeof(float)), "graph records"))) &&
               ok_(cudaMalloc((void **)&P, N * sizeof(SptPath)), "paths") &&
               ok_(cudaMalloc((void **)&S, N * sizeof(SptShadow)), "shadows") &&
               ok_(cudaMalloc((void **)&dxyz, (size_t)N * 3 * sizeof(float)), "xyz") &&
@@ -114,6 +121,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     d.light_tris = ltris; d.light_cdf = cdf; d.light_pmf = pmf; d.tri_light = tril;
     d.cmf = cmf;
     d.env_cdf = env_cdf;
+    d.prog = prog; d.texels = texels; d.rec = rec;
     SptRay *rays = ok ? (SptRay *)lrt_cuda_dbuffer_ptr(b_rays) : 0;
     SptRay *srays = ok ? (SptRay *)lrt_cuda_dbuffer_ptr(b_srays) : 0;
     SptHit *hits = ok ? (SptHit *)lrt_cuda_dbuffer_ptr(b_hits) : 0;
@@ -132,6 +140,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         const bool count = it % 32u == 31u;
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
+        if (prog) k_graph<<<G, B, 0, st>>>(d, N, P, rays, hits);
         if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else k_shade<0><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
@@ -158,7 +167,36 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     if (b_hits) lrt_cuda_dbuffer_free(c->e, b_hits);
     if (b_occ) lrt_cuda_dbuffer_free(c->e, b_occ);
     void *ptrs[] = {nrm, env_cdf, verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S,
-                    dxyz, dbands, dpm, dalive};
+                    dxyz, dbands, dpm, dalive, prog, texels, rec};
+    for (void *p : ptrs) if (p) cudaFree(p);
+    return ok ? 1 : 0;
+}
+
+int cuda_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPath *P, const SptRay *rays,
+               const SptHit *hits, float *rec) {
+    (void)rr;
+    SptKScene d = kh->k;
+    float *verts = 0, *uvs = 0, *nrm = 0, *tex = 0, *drec = 0;
+    uint32_t *mat = 0, *prog = 0, *texels = 0;
+    SptMatK *mats = 0;
+    SptPath *dP = 0;
+    SptRay *dr = 0;
+    SptHit *dh = 0;
+    const uint32_t B = 128;
+    bool ok = upload(&verts, kh->k.verts, kh->ntris * 9) && upload(&uvs, kh->k.uvs, kh->ntris * 6) &&
+              upload(&nrm, kh->k.nrm, kh->ntris * 9) && upload(&mat, kh->k.mat, kh->ntris) &&
+              upload(&mats, kh->mats, kh->nmats) && upload(&tex, kh->tex, kh->ntex) &&
+              upload(&prog, kh->prog, kh->nprog) && upload(&texels, kh->k.texels, kh->ntexels) &&
+              upload(&dP, P, n) && upload(&dr, rays, n) && upload(&dh, hits, n) &&
+              upload(&drec, rec, (size_t)n * SPT_GR_N);
+    if (ok) {
+        d.verts = verts; d.uvs = uvs; d.nrm = nrm; d.mat = mat; d.mats = mats; d.tex = tex;
+        d.prog = prog; d.texels = texels; d.rec = drec;
+        k_graph<<<(n + B - 1) / B, B>>>(d, n, dP, dr, dh);
+        ok = ok_(cudaGetLastError(), "graph") &&
+             ok_(cudaMemcpy(rec, drec, (size_t)n * SPT_GR_N * sizeof(float), cudaMemcpyDeviceToHost), "graph");
+    }
+    void *ptrs[] = {verts, uvs, nrm, mat, mats, tex, prog, texels, dP, dr, dh, drec};
     for (void *p : ptrs) if (p) cudaFree(p);
     return ok ? 1 : 0;
 }
@@ -185,6 +223,7 @@ extern "C" SptRenderer *spt_renderer_cuda(const SptScene *s) {
     }
     c->base.render = cuda_render;
     c->base.destroy = cuda_destroy;
+    c->base.graph = cuda_graph;
     snprintf(c->name, sizeof c->name, "%s, CUDA shading", lrt_cuda_engine_device_name(e));
     c->base.name = c->name;
     c->e = e;

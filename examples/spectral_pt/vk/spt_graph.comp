@@ -1,0 +1,451 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../spt_graph_ops.h"
+//
+// spt_graph.comp - the material graph pass of spectral_pt on Vulkan: a GLSL
+// port of spt_graph.h (keep the two in step). Runs between the trace and the
+// shade dispatch and writes the records that spt_shade.comp reads.
+//
+layout(local_size_x = 64) in;
+
+struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
+              uint depth; uint mirror; uint mono; uint pad2; };
+layout(std430, binding = 0) readonly buffer SceneF { float SF[]; };
+layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
+layout(std430, binding = 2) readonly buffer Paths { Path P[]; };
+layout(std430, binding = 3) readonly buffer Rays { float rays[]; }; // 8 words / ray
+layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
+layout(std430, binding = 5) readonly buffer Texels { uint TX[]; };
+layout(std430, binding = 6) writeonly buffer Records { float REC[]; };
+layout(push_constant) uniform PC { uint n; } pc;
+#define verts(i) SF[SU[0] + (i)]
+#define uvs(i)   SF[SU[1] + (i)]
+#define tex(i)   SF[SU[2] + (i)]
+#define mat(i)   SU[SU[7] + (i)]
+#define mats(i)  SU[SU[8] + (i)]
+#define nrm(i)   SF[SU[20] + (i)]
+#define prog(i)  SU[SU[26] + (i)]
+
+struct Hit { vec2 uv; vec3 p, n, t, v; };
+Hit H;
+vec4 R[SPT_G_NREG];
+float rec[SPT_GR_N];
+
+bool finite(float x) { return !isnan(x) && !isinf(x); }
+// v / |v|, the zero vector unchanged
+vec3 unit(vec3 a) { float l = sqrt(dot(a, a)); return l > 0.0 ? a * (1.0 / l) : a; }
+
+// ---- noise ----
+uint rotl(uint x, int k) { return (x << k) | (x >> (32 - k)); }
+uint hfinal(uint a, uint b, uint c) {
+    c ^= b; c -= rotl(b, 14);
+    a ^= c; a -= rotl(c, 11);
+    b ^= a; b -= rotl(a, 25);
+    c ^= b; c -= rotl(b, 16);
+    a ^= c; a -= rotl(c, 4);
+    b ^= a; b -= rotl(a, 14);
+    c ^= b; c -= rotl(b, 24);
+    return c;
+}
+uint hash3(ivec3 p) {
+    const uint s = 0xdeadbeefu + (3u << 2u) + 13u;
+    return hfinal(s + uint(p.x), s + uint(p.y), s + uint(p.z));
+}
+uint hash2(ivec2 p) {
+    const uint s = 0xdeadbeefu + (2u << 2u) + 13u;
+    return hfinal(s + uint(p.x), s + uint(p.y), s);
+}
+float unit_of(uint h) { return float(h) / 4294967295.0; }
+vec3 cell3v(ivec3 p) {
+    uint a = 0xdeadbeefu + (4u << 2u) + 13u, b = a, c = a;
+    a += uint(p.x); b += uint(p.y); c += uint(p.z);
+    a -= c; a ^= rotl(c, 4); c += b;
+    b -= a; b ^= rotl(a, 6); a += c;
+    c -= b; c ^= rotl(b, 8); b += a;
+    a -= c; a ^= rotl(c, 16); c += b;
+    b -= a; b ^= rotl(a, 19); a += c;
+    c -= b; c ^= rotl(b, 4); b += a;
+    return vec3(unit_of(hfinal(a, b, c)), unit_of(hfinal(a + 1u, b, c)), unit_of(hfinal(a + 2u, b, c)));
+}
+float fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+float grad3(uint hash, vec3 p) {
+    uint h = hash & 15u;
+    float u = h < 8u ? p.x : p.y, v = h < 4u ? p.y : (h == 12u || h == 14u) ? p.x : p.z;
+    return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v);
+}
+float grad2(uint hash, vec2 p) {
+    uint h = hash & 7u;
+    float u = h < 4u ? p.x : p.y, v = 2.0 * (h < 4u ? p.y : p.x);
+    return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v);
+}
+// n lanes: the scalar noise, or one hash byte per lane
+vec3 perlin3(vec3 p, int n, bool bytes) {
+    ivec3 X = ivec3(floor(p));
+    vec3 f = p - vec3(X), o = vec3(0.0);
+    float s = fade(f.x), t = fade(f.y), r = fade(f.z), s1 = 1.0 - s, t1 = 1.0 - t, r1 = 1.0 - r;
+    uint h[8];
+    for (int k = 0; k < 8; k++) h[k] = hash3(X + ivec3(k & 1, k >> 1 & 1, k >> 2));
+    for (int c = 0; c < n; c++) {
+        float g[8];
+        for (int k = 0; k < 8; k++) g[k] = grad3(bytes ? h[k] >> (c * 8) : h[k], f - vec3(k & 1, k >> 1 & 1, k >> 2));
+        o[c] = 0.9820 * (r1 * (t1 * (g[0] * s1 + g[1] * s) + t * (g[2] * s1 + g[3] * s)) +
+                         r * (t1 * (g[4] * s1 + g[5] * s) + t * (g[6] * s1 + g[7] * s)));
+    }
+    return o;
+}
+vec3 perlin2(vec2 p, int n, bool bytes) {
+    ivec2 X = ivec2(floor(p));
+    vec2 f = p - vec2(X);
+    float u = fade(f.x), v = fade(f.y);
+    uvec4 h = uvec4(hash2(X), hash2(X + ivec2(1, 0)), hash2(X + ivec2(0, 1)), hash2(X + ivec2(1, 1)));
+    vec3 o = vec3(0.0);
+    for (int i = 0; i < n; i++) {
+        uvec4 q = h >> (bytes ? i * 8 : 0);
+        float a = grad2(q.x, f), b = grad2(q.y, f - vec2(1.0, 0.0));
+        float c = grad2(q.z, f - vec2(0.0, 1.0)), d = grad2(q.w, f - vec2(1.0));
+        o[i] = 0.6616 * ((1.0 - v) * (a + (b - a) * u) + v * (c + (d - c) * u));
+    }
+    return o;
+}
+vec4 noise(bool d3, vec3 p, int width) {
+    int n = width >= 3 ? 3 : 1;
+    vec4 o = vec4(d3 ? perlin3(p, n, n == 3) : perlin2(p.xy, n, n == 3), 0.0);
+    if (width == 2 || width == 4)
+        o[width - 1] = d3 ? perlin3(p + vec3(19.0, 193.0, 17.0), 1, false).x
+                          : perlin2(p.xy + vec2(19.0, 193.0), 1, false).x;
+    return o;
+}
+vec4 fractal(bool d3, vec3 p, float octaves, float lacunarity, float diminish, int width) {
+    vec4 o = vec4(0.0);
+    float w = 1.0;
+    int n = int(octaves);
+    if (!d3) p.z = 0.0;
+    for (int k = 0; k < n && k < 16; k++) {
+        o += w * noise(d3, p, width);
+        w *= diminish;
+        p *= lacunarity;
+    }
+    return o;
+}
+vec3 worley_cell(bool d3, ivec3 c) {
+    if (d3) return cell3v(c);
+    return vec3(unit_of(hash3(ivec3(c.xy, 0))), unit_of(hash3(ivec3(c.xy, 1))), unit_of(hash3(ivec3(c.xy, 2))));
+}
+vec4 worley(bool d3, vec3 p, float jitter, bool cells, int width) {
+    if (!d3) p.z = 0.0;
+    ivec3 X = ivec3(floor(p));
+    vec3 l = p - vec3(X), best = vec3(1e6), f = vec3(0.0);
+    int zr = d3 ? 1 : 0;
+    for (int x = -1; x <= 1; x++)
+        for (int y = -1; y <= 1; y++)
+            for (int z = -zr; z <= zr; z++) {
+                vec3 q = vec3(x, y, z) + (worley_cell(d3, X + ivec3(x, y, z)) - 0.5) * jitter + 0.5;
+                if (!d3) q.z = 0.0;
+                vec3 e = q - l;
+                float d = dot(e, e);
+                if (d < best.x) { best = vec3(d, best.xy); f = q; }
+                else if (d < best.y) best = vec3(best.x, d, best.y);
+                else if (d < best.z) best.z = d;
+            }
+    vec4 o = vec4(0.0);
+    if (width > 3) width = 3;
+    vec3 v;
+    if (cells) {
+        ivec3 h = ivec3(floor(f - l + p));
+        v = width == 1 ? vec3(unit_of(d3 ? hash3(h) : hash2(h.xy))) : worley_cell(d3, h);
+    } else v = sqrt(best);
+    for (int c = 0; c < width; c++) o[c] = v[c];
+    return o;
+}
+
+// ---- colour ----
+vec3 rgb2hsv(vec3 c) {
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn;
+    float h = 0.0, s = mx > 0.0 ? d / mx : 0.0;
+    if (d > 1e-8) {
+        if (mx == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+        else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+        h /= 6.0;
+    }
+    return vec3(h, s, mx);
+}
+int wrap(int x, int n) { x -= (x / n) * n; return x < 0 ? x + n : x; }
+vec3 hsv2rgb(vec3 c) {
+    float h = c.x * 6.0, s = c.y, v = c.z;
+    int i = int(floor(h));
+    float f = h - float(i), p = v * (1.0 - s), q = v * (1.0 - s * f), t = v * (1.0 - s * (1.0 - f));
+    i = wrap(i, 6);
+    return i == 0 ? vec3(v, t, p) : i == 1 ? vec3(q, v, p) : i == 2 ? vec3(p, v, t)
+         : i == 3 ? vec3(p, q, v) : i == 4 ? vec3(t, p, v) : vec3(v, p, q);
+}
+
+// ---- textures ----
+int address(int x, int n, uint mode) {
+    if (mode == 0u) return wrap(x, n);
+    if (mode == 2u) { int p = wrap(x, 2 * n); return p < n ? p : 2 * n - 1 - p; }
+    return clamp(x, 0, n - 1);
+}
+vec4 texel(uint at, bool srgb) {
+    uint w = TX[at];
+    uvec4 b = uvec4(w, w >> 8, w >> 16, w >> 24) & 255u;
+    vec4 v = vec4(b) / 255.0;
+    if (srgb) v.rgb = uintBitsToFloat(uvec3(TX[b.r], TX[b.g], TX[b.b]));
+    return v;
+}
+vec4 sample_tex(uint off, uint wh, uint ext, vec2 uv, vec3 dflt) {
+    int w = int(wh & 0xffffu) + 1, h = int(wh >> 16) + 1;
+    uint mu = ext / SPT_GT_U & 3u, mv = ext / SPT_GT_V & 3u;
+    bool srgb = (ext & SPT_GT_SRGB) != 0u;
+    float u = uv.x, v = uv.y;
+    if (!finite(u) || !finite(v) || (mu == 3u && (u < 0.0 || u > 1.0)) || (mv == 3u && (v < 0.0 || v > 1.0)))
+        return vec4(dflt, 1.0);
+    if ((ext & SPT_GT_CLOSEST) != 0u) {
+        int x = address(int(floor(u * float(w))), w, mu), y = address(int(floor((1.0 - v) * float(h))), h, mv);
+        return texel(off + uint(y) * uint(w) + uint(x), srgb);
+    }
+    precise float fu = u * float(w) - 0.5, fv = (1.0 - v) * float(h) - 0.5;
+    int x0 = int(floor(fu)), y0 = int(floor(fv));
+    float dx = fu - float(x0), dy = fv - float(y0);
+    uint xa = uint(address(x0, w, mu)), xb = uint(address(x0 + 1, w, mu));
+    uint ya = off + uint(address(y0, h, mv)) * uint(w), yb = off + uint(address(y0 + 1, h, mv)) * uint(w);
+    vec4 a = texel(ya + xa, srgb) * (1.0 - dx) + texel(ya + xb, srgb) * dx;
+    vec4 b = texel(yb + xa, srgb) * (1.0 - dx) + texel(yb + xb, srgb) * dx;
+    return a * (1.0 - dy) + b * dy;
+}
+vec4 spec4(uint at) { return uintBitsToFloat(uvec4(TX[at], TX[at + 1u], TX[at + 2u], TX[at + 3u])); }
+void sample_texs(uint off, uint wh, vec2 uv, out vec4 lo, out vec4 hi) {
+    int w = int(wh & 0xffffu) + 1, h = int(wh >> 16) + 1;
+    float x = (uv.x - floor(uv.x)) * float(w) - 0.5;
+    float y = ((1.0 - uv.y) - floor(1.0 - uv.y)) * float(h) - 0.5;
+    int x0 = int(floor(x)), y0 = int(floor(y));
+    float fx = x - float(x0), fy = y - float(y0);
+    uint xa = uint(wrap(x0, w)), xb = uint(wrap(x0 + 1, w));
+    uint ya = uint(wrap(y0, h)) * uint(w), yb = uint(wrap(y0 + 1, h)) * uint(w);
+    uvec4 o = off + 8u * uvec4(ya + xa, ya + xb, yb + xa, yb + xb);
+    vec4 a = spec4(o.x), b = spec4(o.y), c = spec4(o.z), d = spec4(o.w);
+    lo = (a + fx * (b - a)) * (1.0 - fy) + (c + fx * (d - c)) * fy;
+    a = spec4(o.x + 4u); b = spec4(o.y + 4u); c = spec4(o.z + 4u); d = spec4(o.w + 4u);
+    hi = (a + fx * (b - a)) * (1.0 - fy) + (c + fx * (d - c)) * fy;
+}
+
+// ---- geometry ----
+void onb(vec3 n, out vec3 t, out vec3 b) {
+    float s = n.z < 0.0 || (floatBitsToUint(n.z) == 0x80000000u) ? -1.0 : 1.0;
+    float a = -1.0 / (s + n.z), k = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * k, -s * n.x);
+    b = vec3(k, s + n.y * n.y * a, -n.y);
+}
+vec3 normalmap(vec3 m, float scale) {
+    vec3 q = 2.0 * m - 1.0, n = unit(H.n), t = H.t - n * dot(n, H.t), b;
+    q.xy *= scale;
+    float l = sqrt(dot(t, t));
+    if (!finite(l) || l < 1e-6) onb(n, t, b);
+    else { t = unit(t); b = cross(n, t); }
+    vec3 o = unit(t * q.x + b * q.y + n * q.z);
+    return finite(o.x + o.y + o.z) ? o : n;
+}
+
+// ---- interpreter ----
+uint gK; // constants of the program, in tex
+vec4 src(uint s) {
+    vec4 v;
+    if ((s & SPT_GS_CONST) != 0u) {
+        uint k = gK + (s & SPT_GS_INDEX) * 4u;
+        v = vec4(tex(k), tex(k + 1u), tex(k + 2u), tex(k + 3u));
+    } else v = R[s & (SPT_G_NREG - 1u)];
+    return (s & SPT_GS_X) != 0u ? v.xxxx : v;
+}
+// powf: GLSL leaves a < 0 and 0^b, b <= 0, undefined. The compiler only passes a >= 0.
+float pow_(float a, float b) {
+    if (b == 0.0 || a == 1.0) return 1.0;
+    if (a == 0.0) return b > 0.0 ? 0.0 : 1.0 / 0.0;
+    return pow(a, b);
+}
+// The built-in sin and cos are only accurate on [-pi, pi]; a rotation node may
+// pass any angle. Cody-Waite reduction by k pi/2, k below 65536, and Cephes'
+// single-precision polynomials. (sin x, cos x)
+vec2 sincos_(float x) {
+    precise float k = floor(x * 0.636619772 + 0.5), r = ((x - k * 1.5703125) - k * 4.837512969970703125e-4) - k * 7.54978995489188e-8;
+    precise float z = r * r;
+    precise float s = ((-1.9515295891e-4 * z + 8.3321608736e-3) * z - 1.6666654611e-1) * z * r + r;
+    precise float c = ((2.443315711809948e-5 * z - 1.388731625493765e-3) * z + 4.166664568298827e-2) * z * z - 0.5 * z + 1.0;
+    int q = int(k) & 3;
+    vec2 o = (q & 1) != 0 ? vec2(c, s) : vec2(s, c);
+    return vec2((q & 2) != 0 ? -o.x : o.x, q == 1 || q == 2 ? -o.y : o.y);
+}
+float sin_(float x) { return sincos_(x).x; }
+float cos_(float x) { return sincos_(x).y; }
+float tan_(float x) { vec2 v = sincos_(x); return v.x / v.y; }
+#define EACH1(f) vec4(f(a.x), f(a.y), f(a.z), f(a.w))
+float atan2_(float y, float x) { return x == 0.0 && y == 0.0 ? 0.0 : atan(y, x); }
+float round_(float x) { float t = trunc(x); return abs(x - t) >= 0.5 ? t + sign(x) : t; }
+#define EACH(f) vec4(f(a.x, b.x), f(a.y, b.y), f(a.z, b.z), f(a.w, b.w))
+// `precise` here and below: a fused multiply-add in a texture coordinate moves
+// the sample by a visible fraction of a texel
+vec4 lanes(uint op, vec4 a, vec4 b, vec4 c, vec4 d) {
+    precise vec4 r;
+    switch (op) {
+    case SPT_G_ADD: r = a + b; return r;
+    case SPT_G_SUB: r = a - b; return r;
+    case SPT_G_MUL: r = a * b; return r;
+    case SPT_G_DIV: return a / b;
+    case SPT_G_MIN: return mix(b, a, lessThan(a, b));
+    case SPT_G_MAX: return mix(b, a, greaterThan(a, b));
+    case SPT_G_POW: return EACH(pow_);
+    case SPT_G_ATAN2: return EACH(atan2_);
+    case SPT_G_SIN: return EACH1(sin_);
+    case SPT_G_COS: return EACH1(cos_);
+    case SPT_G_TAN: return EACH1(tan_);
+    case SPT_G_ASIN: return asin(a);
+    case SPT_G_ACOS: return acos(a);
+    case SPT_G_ATAN: return atan(a);
+    case SPT_G_SQRT: return sqrt(a);
+    case SPT_G_LOG: return log(a);
+    case SPT_G_EXP: return exp(a);
+    case SPT_G_ABS: return abs(a);
+    case SPT_G_FLOOR: return floor(a);
+    case SPT_G_CEIL: return ceil(a);
+    case SPT_G_ROUND: return EACH1(round_);
+    case SPT_G_SELGT: return mix(d, c, greaterThan(a, b));
+    case SPT_G_SELGE: return mix(d, c, greaterThanEqual(a, b));
+    case SPT_G_SELEQ: return mix(d, c, equal(a, b));
+    case SPT_G_CLAMP: return mix(mix(a, c, greaterThan(a, c)), b, lessThan(a, b));
+    case SPT_G_MIX: r = b * (1.0 - c) + a * c; return r;
+    case SPT_G_LERP: r = b + c * (a - b); return r;
+    }
+    return vec4(0.0);
+}
+float s8(vec4 lo, vec4 hi, float nm) {
+    if (!(nm >= 380.0 && nm <= 780.0)) return 0.0;
+    float x = cos(3.14159265358979323846 * (nm - 380.0) * 0.0025), a = 1.0, b = x, s = lo.x + lo.y * x;
+    for (int k = 2; k < 8; k++) {
+        float t = 2.0 * x * b - a;
+        s += (k < 4 ? lo[k] : hi[k - 4]) * t;
+        a = b; b = t;
+    }
+    return clamp(s, 0.0, 1.0);
+}
+void out_s8(uint slot, vec4 lo, vec4 hi, vec3 lam) {
+    for (uint i = 0u; i < 3u; i++) rec[slot + i] = s8(lo, hi, lam[i]);
+}
+
+void run(uint pc0, uint n, vec3 lam) {
+    for (uint at = pc0; at < pc0 + n * 4u; at += 4u) {
+        uint w0 = prog(at), w1 = prog(at + 1u), w2 = prog(at + 2u), imm = prog(at + 3u);
+        uint op = w0 & 255u, dst = w0 >> 8 & (SPT_G_NREG - 1u), ext = w0 >> 16;
+        vec4 a = vec4(0.0), b = vec4(0.0), o = vec4(0.0);
+        if (op != SPT_G_GEOM && op != SPT_G_OUTTAB) { a = src(w1 & 0xffffu); b = src(w1 >> 16); }
+        if (op < 32u) {
+            vec4 c = vec4(0.0), d = vec4(0.0);
+            if (op >= SPT_G_SELGT) { c = src(w2 & 0xffffu); d = src(w2 >> 16); }
+            o = lanes(op, a, b, c, d);
+        } else switch (op) {
+        case SPT_G_DOT: {
+            float s = 0.0;
+            for (uint i = 0u; i < ext; i++) s += a[i] * b[i];
+            o = vec4(s);
+            break;
+        }
+        case SPT_G_CROSS: o = vec4(cross(a.xyz, b.xyz), 0.0); break;
+        case SPT_G_SWIZ:
+            for (int i = 0; i < 4; i++) {
+                uint k = imm >> (4 * i) & 15u;
+                o[i] = k < 4u ? a[k] : k == 5u ? 1.0 : 0.0;
+            }
+            break;
+        case SPT_G_PACK: o = vec4(a.x, b.x, src(w2 & 0xffffu).x, src(w2 >> 16).x); break;
+        case SPT_G_RGB2HSV: o = vec4(rgb2hsv(a.xyz), a.w); break;
+        case SPT_G_HSV2RGB: o = vec4(hsv2rgb(a.xyz), a.w); break;
+        case SPT_G_NOISE2: case SPT_G_NOISE3: o = noise(op == SPT_G_NOISE3, a.xyz, int(ext)); break;
+        case SPT_G_FRACT2: case SPT_G_FRACT3:
+            o = fractal(op == SPT_G_FRACT3, a.xyz, b.x, src(w2 & 0xffffu).x, src(w2 >> 16).x, int(ext));
+            break;
+        case SPT_G_CELL2: o.x = unit_of(hash2(ivec2(floor(a.xy)))); break;
+        case SPT_G_CELL3: o.x = unit_of(hash3(ivec3(floor(a.xyz)))); break;
+        case SPT_G_WORLEY: o = worley((ext >> 5 & 1u) != 0u, a.xyz, b.x, (ext >> 4 & 1u) != 0u, int(ext & 15u)); break;
+        case SPT_G_GEOM:
+            if (ext == SPT_GG_UV) o.xy = H.uv;
+            else if (ext == SPT_GG_P) o.xyz = H.p;
+            else o.xyz = unit(ext == SPT_GG_N ? H.n : ext == SPT_GG_V ? H.v : ext == SPT_GG_B ? cross(H.n, H.t) : H.t);
+            break;
+        case SPT_G_TEX: o = sample_tex(w2, imm, ext, a.xy, b.xyz); break;
+        case SPT_G_TEXS: {
+            vec4 hi;
+            sample_texs(w2, imm, a.xy, o, hi);
+            R[(dst + 1u) & (SPT_G_NREG - 1u)] = hi;
+            break;
+        }
+        case SPT_G_NORMALMAP: o = vec4(normalmap(a.xyz, b.x), 0.0); break;
+        case SPT_G_OUT: for (uint i = 0u; i < ext; i++) rec[imm + i] = a[i]; continue;
+        case SPT_G_OUTRGB: {
+            vec3 q = clamp(a.xyz, 0.0, 1.0);
+            vec4 c[2];
+            for (uint k = 0u; k < 8u; k++) {
+                uint r = gK + (imm + k) * 4u;
+                c[k >> 2][k & 3u] = tex(r) * q.x + tex(r + 1u) * q.y + tex(r + 2u) * q.z;
+            }
+            out_s8(ext, c[0], c[1], lam);
+            continue;
+        }
+        case SPT_G_OUTS8: out_s8(ext, a, b, lam); continue;
+        case SPT_G_OUTTAB:
+            for (uint i = 0u; i < 3u; i++) {
+                float f = (lam[i] - 380.0) / 5.0, x = 0.0;
+                if (f >= 0.0 && f <= 80.0) {
+                    uint k = min(uint(f), 79u);
+                    float t = f - float(k);
+                    x = tex(imm + k) * (1.0 - t) + tex(imm + k + 1u) * t;
+                }
+                rec[ext + i] = clamp(x, 0.0, 1.0);
+            }
+            continue;
+        }
+        R[dst] = o;
+    }
+}
+
+vec3 v3(uint o) { return vec3(verts(o), verts(o + 1u), verts(o + 2u)); }
+vec3 n3(uint o) { return vec3(nrm(o), nrm(o + 1u), nrm(o + 2u)); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    // struct layouts as in spt_shade.comp: hit = t, u, v, prim
+    uint tri = hits[i * 4u + 3u];
+    if (P[i].alive == 0u || P[i].medium != 0u || tri == 0xFFFFFFFFu) return;
+    uint mb = mat(tri) * 24u;
+    uint n = mats(mb + 21u);
+    if (n == 0u) return;
+    float b1 = uintBitsToFloat(hits[i * 4u + 1u]), b2 = uintBitsToFloat(hits[i * 4u + 2u]);
+    precise float b0 = 1.0 - b1 - b2;
+    vec3 dir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
+    uint o = tri * 9u, q = tri * 6u;
+    vec3 v0 = v3(o), v1 = v3(o + 3u), v2 = v3(o + 6u), e1 = v1 - v0, e2 = v2 - v0, ng = cross(e1, e2);
+    vec2 t0 = vec2(uvs(q), uvs(q + 1u)), t1 = vec2(uvs(q + 2u), uvs(q + 3u)), t2 = vec2(uvs(q + 4u), uvs(q + 5u));
+    precise vec3 hp = b0 * v0 + b1 * v1 + b2 * v2;
+    precise vec2 huv = b0 * t0 + b1 * t1 + b2 * t2;
+    H.p = hp;
+    H.uv = huv;
+    H.n = b0 * n3(o) + b1 * n3(o + 3u) + b2 * n3(o + 6u);
+    if (!(dot(H.n, H.n) > 1e-24)) H.n = ng;
+    H.n = unit(H.n);
+    H.v = -dir;
+    vec2 d1 = t1 - t0, d2 = t2 - t0;
+    float det = d1.x * d2.y - d1.y * d2.x;
+    if (abs(det) > 1e-12) H.t = (e1 * d2.y - e2 * d1.y) * (1.0 / det);
+    else { vec3 b; onb(H.n, H.t, b); }
+
+    uint lb = mats(mb + 19u);
+    for (uint k = 0u; k < SPT_GR_N; k++) rec[k] = tex(lb + k);
+    gK = mats(mb + 22u);
+    run(mats(mb + 20u), n, P[i].lam.xyz);
+    if ((mats(mb + 23u) & SPT_GF_NORMAL) != 0u) {
+        vec3 m = vec3(rec[SPT_GR_NORMAL], rec[SPT_GR_NORMAL + 1u], rec[SPT_GR_NORMAL + 2u]);
+        float l = sqrt(dot(m, m));
+        m = !finite(l) || !(l > 0.1) ? H.n : unit(m);
+        if ((dot(ng, dir) > 0.0) == (dot(ng, H.n) > 0.0)) m = -m;
+        for (uint c = 0u; c < 3u; c++) rec[SPT_GR_NORMAL + c] = m[c];
+    }
+    for (uint k = 0u; k < SPT_GR_N; k++) REC[i * SPT_GR_N + k] = rec[k];
+}

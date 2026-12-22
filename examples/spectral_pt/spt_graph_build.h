@@ -14,6 +14,9 @@ typedef struct SptGraph SptGraph;
 SptGraph *spt_graph_new(SptScene *s, TextureCache *tc);
 void spt_graph_free(SptGraph *g);
 
+/* Keeps operations on constants in the programs (for tests of the interpreters). */
+void spt_graph_no_folding(SptGraph *g);
+
 /* Starts a material's program; doc may be NULL. */
 void spt_graph_begin(SptGraph *g, const MtlxDoc *doc);
 /* The surface node of doc as a LightBSDF material: parameters, emission and

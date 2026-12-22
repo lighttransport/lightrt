@@ -1,8 +1,8 @@
 # spectral_pt — spectral path tracing of OBJ/MTL/EXR scenes
 
 A small spectral path tracer for scenes made of `.obj` + `.mtl` + spectral
-`.exr` files only (no USD, no MaterialX graph evaluation). Materials use the
-spectral MTL extension of tinyobjloader
+`.exr` files, or of an OBJ/glTF mesh and a MaterialX document (see
+[MaterialX graphs](#materialx-graphs)). MTL materials use the spectral extension of tinyobjloader
 ([`doc/spectral-mtl.md`](https://github.com/tinyobjloader/tinyobjloader)):
 
 ```
@@ -220,7 +220,8 @@ ends is the map's own background showing through.
 A material with any `lb_*` key is an opaque spectral LightBSDF
 (`../mtlxrender/lightbsdf_spectral.h`, with the diffraction lobes of
 `lightbsdf_wave.h`) on every backend. Its base colour is the material's `Kd`
-spectrum or map; the other parameters are constants:
+spectrum or map; the other parameters are constants or
+[maps](#materialx-graphs):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -245,9 +246,47 @@ In a scene with such a material every path carries three wavelengths instead of
 four, and one after it meets a dispersive surface. The mirror part of a
 diffracting surface is a delta lobe that only bounce rays find, including the
 sun's disc. Glass, fluorescence and LightBSDF's skin diffusion are not
-supported; `sss_*` keys cannot be combined with `lb_*`. A 512×512 image with 64
+supported (in MTL or MaterialX); `sss_*` keys cannot be combined with `lb_*`. A 512×512 image with 64
 samples of an all-orders metal takes 1.5 s on Vulkan (RTX 3070) and 13.8 s on
 a 32-thread CPU.
+
+## MaterialX graphs
+
+```bash
+spectral_pt mesh.glb --mtlx materials.mtlx --backend vk --out image     # or mesh.obj
+```
+
+Materials bind by name, as in `mtlxrender`. A LightBSDF surface is used as it
+is; `standard_surface`, `open_pbr_surface`, `gltf_pbr`, `disney_principled` and
+`UsdPreviewSurface` are converted to it, which drops sheen, thin film, specular
+colour and opacity (a warning names what was ignored).
+
+Each graph is compiled once (`spt_graph.c`) to a register program of four-word
+instructions on 32 vec4 registers. A pass between trace and shade runs it at
+every hit and writes the surface's parameters to a 40-float record that the
+shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
+`vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
+Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
+RGBA, spectral ones as 8 floats per texel, in one buffer without mipmaps.
+
+In an `.mtl` file, `map_lb_<parameter> image.png` varies any single-valued
+`lb_*` parameter: the image's first channel, times the `lb_*` value if that key
+is present (so `lb_wave_height 150` sets the height of white in nm).
+`map_lb_normal` is a tangent-space normal map.
+
+Supported nodes: images (`image`, `tiledimage`, `gltf_image`, spectral
+textures), `normalmap`, geometry, math, conditionals, mixing and compositing,
+colour and channel nodes, ramps and splits, and all noises. Anything else stops
+with an error that names the node: glass and thin walls, matrices, textured
+emission, `hextiledimage`, layered BSDF graphs, hair, UDIMs and the shape
+patterns (`grid`, `circle`, `hexagon`, ...).
+
+The pass adds 7 % to a 1024×1024 render of a textured metal on Vulkan and 22 %
+on CUDA limited to a quarter of the GPU.
+
+A normal map can reflect light below the geometric surface. `spectral_pt` drops
+such a ray, `mtlxrender` follows it into the object; the bumpy brick example is
+0.6 % darker here for that reason.
 
 ## Shading normals
 
@@ -503,6 +542,23 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     and the means within 0.03 % (tolerance 1 % RMS).
 18. The same materials under an area light, a sky map and a sun in a mirror
     direction, CUDA and Vulkan against the CPU (rel RMSE < 1e-2).
+19. Graph nodes: `spectral_pt --check-nodes <backend>` compiles 1266 of the 1485
+    Lean node vectors of materialx-conformance without constant folding (6637
+    instructions) and runs them on the backend, within each vector's tolerance
+    (worst 0.26 of it). The others have no value or an unsupported node. It
+    caught Vulkan's built-in `sin`, which is inaccurate for large angles.
+20. Whole graphs: `spectral_pt --check-graph <mesh> <mtlx> <backend>` compares
+    every parameter at 131072 random surface points with `mtlxrender`'s
+    evaluator: at most 2e-7 on the CPU, 3e-7 on CUDA and 7e-6 on Vulkan
+    (limits 1e-5 and 1e-3). Set `MATERIALX_RESOURCES` to MaterialX's `resources`.
+21. Graph images: `scripts/check_mtlx_graph.py` renders brass, wood, marble and a
+    textured diffracting metal here and with `mtlxrender --spectral`: 0.50 to
+    0.64 % RMS on 16×16 blocks at 256 samples (limit 1 %), brick 1.28 % (limit
+    2 %, see above).
+
+materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
+proved in Lean on the compiler's output: the register program writes what the
+value graph says, whatever the operations compute.
 
 ## Vulkan validation
 

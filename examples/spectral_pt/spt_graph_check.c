@@ -65,6 +65,7 @@ int spt_check_nodes(const char *backend, const char *dump) {
     memset(&s, 0, sizeof s);
     TextureCache *tc = texcache_create(".");
     SptGraph *g = spt_graph_new(&s, tc);
+    spt_graph_no_folding(g);
     int *idx = (int *)malloc(NVEC * sizeof(int)), n = 0, skipped = 0, novalue = 0;
     char (*why)[64] = calloc(NVEC, sizeof *why); /* unsupported categories, with counts */
     int *cnt = (int *)calloc(NVEC, sizeof(int)), nwhy = 0;
