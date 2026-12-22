@@ -154,6 +154,14 @@ target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse
 target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
 add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 
+# Normals of rotated and scaled glTF nodes.
+add_executable(gltf_normals tests/gltf_normals.c gltf_load.c mesh_build.c deps/tiny_gltf_v3.c
+    ${LIGHTRT_ROOT}/lightrt_c_tri.c ${LIGHTRT_ROOT}/lightrt_c.c)
+target_include_directories(gltf_normals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS})
+target_compile_definitions(gltf_normals PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS)
+target_link_libraries(gltf_normals PRIVATE Threads::Threads m)
+add_test(NAME gltf_normals COMMAND gltf_normals ${CMAKE_CURRENT_BINARY_DIR})
+
 # Adaptive spectra: knot curves vs the cosine series on peaky and measured spectra.
 add_executable(spectrum_var_test tests/spectrum_var_test.c spectrum_fit.c spectrum_parse.c ${TINYEXR_SRC})
 target_include_directories(spectrum_var_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TINYEXR}/include ${TINYEXR}/src)

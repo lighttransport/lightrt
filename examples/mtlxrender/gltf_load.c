@@ -85,9 +85,10 @@ static void normal_matrix(const double m[16], double nm[9]) {
 
 static void xform_normal(const double nm[9], const float n[3], float out[3]) {
     double x = n[0], y = n[1], z = n[2];
-    out[0] = (float)(nm[0] * x + nm[3] * y + nm[6] * z);
-    out[1] = (float)(nm[1] * x + nm[4] * y + nm[7] * z);
-    out[2] = (float)(nm[2] * x + nm[5] * y + nm[8] * z);
+    /* nm is stored by rows */
+    out[0] = (float)(nm[0] * x + nm[1] * y + nm[2] * z);
+    out[1] = (float)(nm[3] * x + nm[4] * y + nm[5] * z);
+    out[2] = (float)(nm[6] * x + nm[7] * y + nm[8] * z);
 }
 
 /* ---- accessor decoding ------------------------------------------------- */
