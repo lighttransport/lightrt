@@ -7,7 +7,7 @@
 
 static LbsWave spec_wave(const SpecSurface *s) {
     LbsWave w = {s->wave[0], s->wave[1], s->wave[2],
-                 s->wave[3], s->wave[4], s->wave[5]};
+                 s->wave[3], s->wave[4], s->wave[5], s->wave[6]};
     return w;
 }
 
@@ -46,13 +46,7 @@ static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, floa
             return 1;
         }
         o->delta = 0;
-        float l = s->lp.base_metalness == 0 ? w.coat_correlation_length_nm : w.correlation_length_nm;
-        float r = nm[lbs_dispersive(&s->lp) ? 0 : (int)(3*z)]/l*sqrtf(x/(1-x));
-        o->wi.x += r*cosf(2*LB_PI*y);
-        o->wi.y += r*sinf(2*LB_PI*y);
-        float zz = 1-o->wi.x*o->wi.x-o->wi.y*o->wi.y;
-        if (!(zz>0)) return 0;
-        o->wi.z = sqrtf(zz);
+        if (!lbs_wave_draw(&s->lp,w,wo,x,y,z,nm,&o->wi)) return 0;
     }
     o->pdf = spec_wave_eval(s, wo, o->wi, nm, o->weight);
     if (!(o->pdf>0)) return 0;

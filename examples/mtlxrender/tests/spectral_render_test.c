@@ -653,6 +653,18 @@ int main(int argc, char **argv) {
         printf("wave renderer legacy %.5f disabled %.5f smooth %.5f\n", luminance(a), luminance(b), luminance(c));
         CHECK(rel(a,b) < 1e-6, "zero wave weight differs from spectral node");
         CHECK(v3_is_finite(c) && luminance(c)>0.1f && rel(a,c)>0.02, "wave node was not exercised");
+        /* rough surface: the all-order switch must reach the kernel and darken it */
+        char o1[1200], o2[1300];
+        snprintf(o1, sizeof o1, "%s<input name=\"wave_weight\" type=\"float\" value=\"1\"/><input name=\"height_rms_nm\" type=\"float\" value=\"280\"/>", base);
+        snprintf(o2, sizeof o2, "%s<input name=\"wave_all_orders\" type=\"float\" value=\"1\"/>", o1);
+        World first, all;
+        if (world_open_doc(&first, dir, NULL, o1) || world_open_doc(&all, dir, NULL, o2)) return 1;
+        v3 f1 = render_mean(&first, 1, 2, SC_E, 0, 128, 53, NULL, NULL, NULL);
+        v3 f2 = render_mean(&all, 1, 2, SC_E, 0, 128, 53, NULL, NULL, NULL);
+        printf("wave orders first %.5f all %.5f\n", luminance(f1), luminance(f2));
+        CHECK(v3_is_finite(f2) && luminance(f2) > 0 && luminance(f2) < 0.8f*luminance(f1),
+              "all-order wave scattering was not exercised");
+        world_close(&first); world_close(&all);
         world_close(&legacy); world_close(&disabled); world_close(&enabled);
     }
     {

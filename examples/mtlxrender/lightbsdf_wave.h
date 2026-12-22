@@ -2,10 +2,12 @@
  * Unsupported materials retain EXT-004. Call both functions with the same controls. */
 #pragma once
 #include "lightbsdf_spectral.h"
+#include "wave_lobes.h"
 
 typedef struct {
     float wave_weight, height_rms_nm, correlation_length_nm;
     float coat_wave_weight, coat_height_rms_nm, coat_correlation_length_nm;
+    float all_orders;   /* 0: first-order lobe (default); else the mix of wave_lobes.h */
 } LbsWave;
 
 static inline float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
@@ -56,6 +58,22 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
         float di = fminf(bi,cw*lb_schlick(f,wi.z)*expf(-z*z));
         z = k*a.z;
         float raw = cw*lb_schlick(f,vh)*(-expm1f(-z*z));
+        if (w.all_orders) {
+            float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], share[LBS_WL_N], sum = 0, pl = 0;
+            float q2 = a.x*a.x+a.y*a.y;
+            lbs_wl_budget(wi.z,k,r,bn,disc);
+            lbs_wl_budget(s.v.z,k,r,bo,disc);
+            lbs_wl_shares(z*z,share);
+            for (int j=0;j<LBS_WL_N;j++) {
+                if (!(bo[j] > 0)) continue;
+                float pj = lbs_wl_density(j,r,q2)*wi.z;
+                pl += bo[j]*pj;
+                sum += pj*fminf(raw*share[j],fminf((b-d)*bo[j],(bi-di)*bn[j]));
+            }
+            pdf += t*pl/6;
+            out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
+            continue;
+        }
         float den = 1+r*r*(a.x*a.x+a.y*a.y);
         float density = r*r*wi.z/(LB_PI*den*den);
         pdf += t*density/6;
@@ -77,6 +95,35 @@ static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
 static inline float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
                                   const float *nm,float *out) {
     return lbs_wave_terms(p,w,v,wi,nm,out,NULL);
+}
+
+/* Incoming direction of the continuous proposal: a spectral lane, then its lobe.
+ * Returns 0 below the horizon. v is normalized. */
+static inline int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, float z,
+                                const float *nm, LbV *wi) {
+    int c = p->base_metalness == 0, lane = (int)(3*z);
+    if (lane > 2) lane = 2;
+    float n = nm[lbs_dispersive(p) ? 0 : lane];
+    float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm, r;
+    if (w.all_orders) {
+        float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
+        float beta[LBS_WL_N], disc[LBS_WL_N], e = 3*z-lane;
+        lbs_wl_budget(v.z,2*LB_PI*h/n,l/n,beta,disc);
+        int j = 0, last = -1;
+        for (;j<LBS_WL_N;j++) {
+            if (!(beta[j] > 0)) continue;
+            last = j;
+            if (e < beta[j]*disc[j]) break;
+            e -= beta[j]*disc[j];
+        }
+        if (last < 0) return 0;          /* smooth: no continuous part */
+        r = lbs_wl_radius(last,l/n,disc[last],x);
+    } else r = n/l*sqrtf(x/(1-x));
+    float wx = -v.x+r*cosf(2*LB_PI*y), wy = -v.y+r*sinf(2*LB_PI*y);
+    float zz = 1-wx*wx-wy*wy;
+    if (!(zz>0)) return 0;
+    *wi = lb_v(wx,wy,sqrtf(zz));
+    return 1;
 }
 
 static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,float x,float y,
@@ -101,13 +148,7 @@ static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,flo
             return 1;
         }
         o->delta = 0;
-        float l = p->base_metalness == 0 ? w.coat_correlation_length_nm : w.correlation_length_nm;
-        float r = nm[lbs_dispersive(p)?0:(int)(3*z)]/l*sqrtf(x/(1-x));
-        o->wi.x += r*cosf(2*LB_PI*y);
-        o->wi.y += r*sinf(2*LB_PI*y);
-        float zz = 1-o->wi.x*o->wi.x-o->wi.y*o->wi.y;
-        if (!(zz>0)) return 0;
-        o->wi.z = sqrtf(zz);
+        if (!lbs_wave_draw(p,w,v,x,y,z,nm,&o->wi)) return 0;
     }
     o->pdf = lbs_wave_eval(p,w,v,o->wi,nm,o->weight);
     if (!(o->pdf>0)) return 0;

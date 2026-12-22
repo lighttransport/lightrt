@@ -207,6 +207,7 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             s->wave[3] = in_float(n, "coat_wave_weight", 0.0f);
             s->wave[4] = in_float(n, "coat_height_rms_nm", 20.0f);
             s->wave[5] = in_float(n, "coat_correlation_length_nm", 1000.0f);
+            s->wave[6] = in_float(n, "wave_all_orders", 0.0f);
         }
         LbsParams *l = &s->lp;
         l->base_weight = in_float(n, "base_weight", 1.0f);
