@@ -31,7 +31,7 @@ const float PI = 3.14159265358979;
 const uint NO_HIT = 0xFFFFFFFFu;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint mirror; uint mono; uint pad2; };
+              uint depth; uint mirror; uint mono; uint pad2; vec4 sigma; };
 struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
@@ -77,7 +77,8 @@ layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
 layout(std430, binding = 11) buffer Count { uint count_alive; };
 
 #ifdef SPT_LB
-layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program
+layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program, 2: and one is glass
+#define GLASS (GRAPH == 2u)
 layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
 #endif
 
@@ -264,6 +265,7 @@ void start_path(uint i) {
     P[i].lam.w = P[i].lam.x;
     P[i].mirror = 0u;
     P[i].mono = 0u;
+    P[i].sigma = vec4(0.0);
 #endif
     float sx = (float(px) + rnd(i, pass_, 0u, 1u)) / float(pc.w);
     float sy = (float(py) + rnd(i, pass_, 0u, 2u)) / float(pc.h);
@@ -453,6 +455,28 @@ float lb_eval_wi(Lb b, vec3 wi, out vec3 f) { // local wi
     return lbs_wave_terms_prepared(b.p, b.w, b.q, b.v, wi, b.nm, f, pdf);
 }
 
+// spt_lb_glass: transmission parameters of the record; the walk for thick glass
+void lb_glass(inout Lb b, bool one_wl, bool thin) {
+    vec3 tc = rec3(SPT_GR_TRANSC);
+    b.q.transmission_weight = REC[g_rec + SPT_GR_TRANS];
+    b.q.transmission_depth = REC[g_rec + SPT_GR_TDEPTH];
+    b.q.transmission_color = one_wl ? tc.xxx : tc;
+    b.q.thin_walled = thin;
+    b.q.compensate = true;
+}
+
+float lb_glass_eval(Lb b, bool inside, vec3 wi, out vec3 f) { // wi in the viewer's frame
+    LbState st;
+    f = vec3(0.0);
+    if (wi.z == 0.0 || !lb_prepare(b.q, inside ? vec3(b.v.xy, -b.v.z) : b.v, st)) return 0.0;
+    return lb_eval_terms_mode(st, wi, f, true, true);
+}
+
+vec3 glass_sigma(vec3 colour, float dist, float scatter) { // spt_glass_sigma
+    if (!(dist > 0.0)) return vec3(0.0);
+    return max(-log(clamp(colour, 1e-3, 1.0)) / dist - scatter / dist, vec3(0.0));
+}
+
 // spt_lb_draw: 0 absorbed, 1 local direction still to be evaluated, 2 mirror (weight complete)
 uint lb_draw(Lb b, float u, float x, float y, float z, out vec3 l, out vec3 weight) {
     LbState st;
@@ -505,6 +529,9 @@ void shade(uint i) {
     vec4 T = P[i].T, lam = P[i].lam;
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
+#ifdef SPT_LB
+    if (GLASS && P[i].medium == 0u && prim != NO_HIT) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
+#endif
 
     bool exiting = false, ggx = false;
     uint mx = 0u; // exiting: the medium's material offset
@@ -723,6 +750,9 @@ void shade(uint i) {
     if (kmax <= 0.0 && !is_lb) { kill(i, T); return; }
     Lb lbs;
     float nee_pdf = 0.0; // is_lb: the light's density, 0 = no MIS
+    const uint gf = mats(mb + 23u);
+    const bool glass = GLASS && is_lb && (gf & SPT_GF_GLASS) != 0u;
+    const bool thin = glass && (gf & SPT_GF_THIN) != 0u, inside = glass && !thin && cos_front < 0.0;
     if (is_lb) {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
             g_rec = i * SPT_GR_N;
@@ -736,11 +766,12 @@ void shade(uint i) {
         }
         bool mono = P[i].mono != 0u;
         lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir);
+        if (glass) lb_glass(lbs, mono, thin);
         // the light branches fill in a white Lambertian without MIS; the BSDF and the MIS weight follow
         kd = vec4(1.0);
     }
 #else
-    const bool is_lb = false;
+    const bool is_lb = false, thin = false;
     float nee_pdf;
     if (kmax <= 0.0) { kill(i, T); return; }
 #endif
@@ -756,9 +787,10 @@ void shade(uint i) {
         frame(sdir, sx, sy);
         vec3 wi = st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir;
         float cos_s = dot(ns, wi), pg = 0.0;
+        if (thin) cos_s = abs(cos_s);
         float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
         float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
-        if (cos_s > 0.0 && dot(n, wi) > 0.0) {
+        if (cos_s > 0.0 && (thin || dot(n, wi) > 0.0)) {
             float omega = 2.0 * PI * SUN_OMC;
             vec4 L;
             for (uint j = 0u; j < NL; j++)
@@ -775,9 +807,10 @@ void shade(uint i) {
         float e_pdf = 0.0;
         if (env_sample(u0, u1, u2, wi, e_pdf)) {
             float cos_s = dot(ns, wi), pg = 0.0;
+            if (thin) cos_s = abs(cos_s);
             float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
             float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
-            if (cos_s > 0.0 && dot(n, wi) > 0.0) {
+            if (cos_s > 0.0 && (thin || dot(n, wi) > 0.0)) {
                 float pl = P_ENV * e_pdf;
                 if (pl > 0.0) {
                     float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
@@ -808,9 +841,10 @@ void shade(uint i) {
         vec3 wi = d / dist;
         vec3 lng = safe_normalize(lp.ng);
         float cos_s = dot(ns, wi), cos_l = -dot(lng, wi), pg = 0.0;
+        if (thin) cos_s = abs(cos_s);
         float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
         float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
-        if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
+        if (cos_s > 0.0 && cos_l > 0.0 && (thin || dot(n, wi) > 0.0)) {
             uint lb = mat(lt) * 24u;
             float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
             float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
@@ -828,6 +862,21 @@ void shade(uint i) {
         }
     }
 
+#ifdef SPT_LB
+    if (thin && S[i].valid != 0u) {
+        vec3 wl = vec3(sr[4], sr[5], sr[6]);
+        float sg = dot(n, wl);
+        if (!(sg * dot(ns, wl) > 0.0)) S[i].valid = 0u; // the normals disagree on the side
+        else if (sg < 0.0) { // leave from the far side
+            for (int c = 0; c < 3; c++) sr[c] -= 2.0 * pc.eps * n[c];
+            sr[7] += 2.0 * pc.eps * sg;
+            store_sray(i, sr);
+        }
+    }
+    if (GLASS && S[i].valid != 0u)
+        for (int j = 0; j < 3; j++) if (P[i].sigma[j] > 0.0) S[i].L[j] *= exp(-P[i].sigma[j] * sr[7]);
+#endif
+
     if (ggx) { // the reflected ray is already stored
         T *= bt;
         uint galive = P[i].pdf_bsdf > 0.0 ? 1u : 0u;
@@ -839,6 +888,42 @@ void shade(uint i) {
     }
 
 #ifdef SPT_LB
+    if (glass) {
+        if (S[i].valid != 0u) {
+            vec3 f, wl = vec3(sr[4], sr[5], sr[6]);
+            float cos_s = dot(ns, wl);
+            float pb = lb_glass_eval(lbs, inside, vec3(dot(wl, lbs.tx), dot(wl, lbs.ty), cos_s), f);
+            float w = nee_pdf > 0.0 ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0;
+            S[i].L.xyz *= w * PI * f / abs(cos_s);
+            if (!(f.x + f.y + f.z > 0.0)) S[i].valid = 0u;
+        }
+        vec4 u = vec4(rnd(i, pass_, d1, 13u), rnd(i, pass_, d1, 3u), rnd(i, pass_, d1, 4u), rnd(i, pass_, d1, 14u));
+        vec3 l, weight;
+        float lpdf;
+        bool crossed, delta;
+        bool ok = lb_sample_mode(lbs.q, true, inside ? vec3(lbs.v.xy, -lbs.v.z) : lbs.v, u,
+                                 uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, lpdf, crossed, delta);
+        if (inside) l.z = -l.z;
+        vec3 wi = safe_normalize(l.x * lbs.tx + l.y * lbs.ty + l.z * ns);
+        if (!ok || !(dot(wi, n) * l.z > 0.0)) { kill(i, T); return; }
+        if (l.z < 0.0) {
+            org -= 2.0 * pc.eps * n;
+            if (!thin) P[i].sigma.xyz = inside ? vec3(0.0)
+                : glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+        }
+        float lr[8];
+        set_ray(lr, org, wi, 0.0, 1e30);
+        store_ray(i, lr);
+        P[i].pdf_bsdf = delta ? 0.0 : lpdf;
+        P[i].mirror = delta ? 1u : 0u;
+        T.xyz *= weight;
+        uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
+        if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
+        P[i].T = T;
+        P[i].alive = la;
+        if (la == 0u) inert_ray(i);
+        return;
+    }
     if (is_lb) {
         vec3 l, weight, wl = vec3(sr[4], sr[5], sr[6]);
         float x0 = rnd(i, pass_, d1, 13u), x1 = rnd(i, pass_, d1, 3u);

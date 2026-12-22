@@ -17,6 +17,7 @@ void spt_mtlx_close(SptMtlx *x);
 
 /* spt_graph_check.c; 0 on success, as exit codes. backend: cpu, cuda or vk. */
 int spt_check_nodes(const char *backend, const char *dump);
+int spt_check_glass(const char *backend, const char *part); /* spt_glass_check.c */
 int spt_check_graph(const char *geom, const char *mtlx, const char *backend, const char *dump);
 
 #endif

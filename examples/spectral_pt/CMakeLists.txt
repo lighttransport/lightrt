@@ -59,7 +59,7 @@ foreach(f mtlx_doc mtlx_xml mtlx_eval texture color gltf_load mesh_build obj_loa
 endforeach()
 set_source_files_properties(${SPT_TP_SRC} PROPERTIES COMPILE_OPTIONS -w)
 
-set(SPT_APP_SRC main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c)
+set(SPT_APP_SRC main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c spt_glass_check.c)
 if(SPT_VK)
     list(APPEND SPT_APP_SRC spt_vk.c ${SPT_LIGHTRT}/lightrt_c_subd.c) # spt_vk.c includes lightrt_c_vk.c
     set_source_files_properties(spt_vk.c PROPERTIES COMPILE_OPTIONS -w)

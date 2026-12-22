@@ -1011,30 +1011,37 @@ void spt_graph_dump(const SptGraph *g, const char *name, FILE *f) {
 }
 
 /* ---- surfaces ---------------------------------------------------------------------------- */
+#include "../mtlxrender/dispersion.h"
 #include "../mtlxrender/spectral_color.h"
 
 /* Inputs of the RGB surface models as LightBSDF parameters, as mtlx_eval_surface
  * and spec_surface_from_rgb read them. alt: a second name for the input. */
-enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5 }; /* slot: must be 0, emission, ignored, must be 1 */
+enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5, THIN = -6, ABBE = -7, DISP = -8 };
+/* slot: must be 0, emission, ignored, must be 1, 1 - roughness, thin walls, Abbe number and its scale */
 typedef struct { const char *cat, *name, *alt; int slot; float def; } SurfIn;
 static const SurfIn surf_in[] = {
 #define BOTH(cat) \
     {cat, "base_weight", 0, SPT_GR_BASEW, 1}, {cat, "base_color", 0, SPT_GR_BASE, 0.8f}, \
     {cat, "base_metalness", 0, SPT_LB_METAL, 0}, {cat, "specular_weight", 0, SPT_LB_SPEC, 1}, \
-    {cat, "specular_ior", 0, SPT_LB_IOR, 1.5f}, {cat, "transmission_weight", 0, ZERO, 0}, \
+    {cat, "specular_ior", 0, SPT_LB_IOR, 1.5f}, {cat, "transmission_weight", 0, SPT_GR_TRANS, 0}, \
+    {cat, "transmission_color", 0, SPT_GR_TRANSC, 1}, {cat, "transmission_depth", 0, SPT_GR_TDEPTH, 0}, \
     {cat, "subsurface_weight", 0, SPT_GR_SSW, 0}, {cat, "subsurface_color", 0, SPT_GR_SSC, 0.8f}, \
     {cat, "coat_weight", 0, SPT_LB_COAT, 0}, {cat, "coat_color", 0, SPT_GR_COATC, 1}, \
     {cat, "coat_roughness", 0, SPT_LB_COAT_ROUGH, 0}, {cat, "coat_ior", 0, SPT_LB_COAT_IOR, 1.6f}, \
     {cat, "emission_luminance", 0, EMIT, 0}, {cat, "geometry_opacity", 0, OPAQUE, 1}, \
-    {cat, "geometry_thin_walled", 0, ZERO, 0}, {cat, "geometry_normal", 0, SPT_GR_NORMAL, 0}
+    {cat, "geometry_thin_walled", 0, THIN, 0}, {cat, "geometry_normal", 0, SPT_GR_NORMAL, 0}
     BOTH("open_pbr_surface"), {"open_pbr_surface", "specular_roughness", "base_roughness", SPT_LB_ROUGH, 0.3f},
+    {"open_pbr_surface", "transmission_scatter", 0, SPT_GR_TSCAT, 0},
+    {"open_pbr_surface", "transmission_dispersion_abbe_number", 0, ABBE, 20},
+    {"open_pbr_surface", "transmission_dispersion_scale", 0, DISP, 0},
     {"open_pbr_surface", "base_diffuse_roughness", 0, DROP, 0}, {"open_pbr_surface", "specular_color", 0, DROP, 1},
     {"open_pbr_surface", "fuzz_weight", 0, DROP, 0}, {"open_pbr_surface", "thin_film_weight", 0, DROP, 0},
     BOTH("lightbsdf_surface"), {"lightbsdf_surface", "specular_roughness", 0, SPT_LB_ROUGH, 0.3f},
 #undef BOTH
 #define C "gltf_pbr"
     {C, "base_color", 0, SPT_GR_BASE, 0.8f}, {C, "metallic", 0, SPT_LB_METAL, 1}, {C, "roughness", 0, SPT_LB_ROUGH, 0.5f},
-    {C, "specular", 0, SPT_LB_SPEC, 1}, {C, "ior", 0, SPT_LB_IOR, 1.5f}, {C, "transmission", 0, ZERO, 0},
+    {C, "specular", 0, SPT_LB_SPEC, 1}, {C, "ior", 0, SPT_LB_IOR, 1.5f}, {C, "transmission", 0, SPT_GR_TRANS, 0},
+    {C, "attenuation_distance", 0, DROP, 0}, {C, "dispersion", 0, DROP, 0},
     {C, "clearcoat", 0, SPT_LB_COAT, 0}, {C, "clearcoat_roughness", 0, SPT_LB_COAT_ROUGH, 0}, {C, "normal", 0, SPT_GR_NORMAL, 0},
     {C, "sheen_color", 0, DROP, 0}, {C, "specular_color", 0, DROP, 1}, {C, "alpha", 0, OPAQUE, 1},
 #undef C
@@ -1045,23 +1052,29 @@ static const SurfIn surf_in[] = {
 #undef C
 #define C "disney_principled"
     {C, "baseColor", 0, SPT_GR_BASE, 0.8f}, {C, "metallic", 0, SPT_LB_METAL, 0}, {C, "roughness", 0, SPT_LB_ROUGH, 0.5f},
-    {C, "ior", 0, SPT_LB_IOR, 1.5f}, {C, "specTrans", 0, ZERO, 0}, {C, "clearcoat", 0, SPT_LB_COAT, 0},
+    {C, "ior", 0, SPT_LB_IOR, 1.5f}, {C, "specTrans", 0, SPT_GR_TRANS, 0}, {C, "clearcoat", 0, SPT_LB_COAT, 0},
     {C, "clearcoatGloss", 0, GLOSS, 0.9f}, {C, "sheen", 0, DROP, 0}, {C, "subsurface", 0, SPT_GR_SSW, 0},
     {C, "normal", 0, SPT_GR_NORMAL, 0},
 #undef C
 #define C "standard_surface"
     {C, "base", 0, SPT_GR_BASEW, 1}, {C, "base_color", 0, SPT_GR_BASE, 0.8f}, {C, "metalness", 0, SPT_LB_METAL, 0},
     {C, "specular", 0, SPT_LB_SPEC, 1}, {C, "specular_roughness", "roughness", SPT_LB_ROUGH, 0.2f},
-    {C, "specular_IOR", "specular_ior", SPT_LB_IOR, 1.5f}, {C, "transmission", 0, ZERO, 0},
+    {C, "specular_IOR", "specular_ior", SPT_LB_IOR, 1.5f}, {C, "transmission", 0, SPT_GR_TRANS, 0},
+    {C, "transmission_color", 0, SPT_GR_TRANSC, 1}, {C, "transmission_depth", 0, SPT_GR_TDEPTH, 0},
+    {C, "transmission_scatter", 0, SPT_GR_TSCAT, 0}, {C, "transmission_dispersion", 0, ABBE, 0},
+    {C, "transmission_extra_roughness", 0, DROP, 0},
     {C, "subsurface", 0, SPT_GR_SSW, 0}, {C, "subsurface_color", 0, SPT_GR_SSC, 0.8f}, {C, "coat", 0, SPT_LB_COAT, 0},
     {C, "coat_color", 0, SPT_GR_COATC, 1}, {C, "coat_roughness", 0, SPT_LB_COAT_ROUGH, 0.1f},
     {C, "coat_IOR", "coat_ior", SPT_LB_COAT_IOR, 1.5f}, {C, "emission", 0, EMIT, 0}, {C, "opacity", 0, OPAQUE, 1},
     {C, "normal", 0, SPT_GR_NORMAL, 0}, {C, "diffuse_roughness", 0, DROP, 0}, {C, "specular_color", 0, DROP, 1},
     {C, "specular_anisotropy", 0, DROP, 0}, {C, "coat_anisotropy", 0, DROP, 0}, {C, "sheen", 0, DROP, 0},
-    {C, "thin_film_thickness", 0, DROP, 0}, {C, "thin_walled", 0, ZERO, 0}};
+    {C, "thin_film_thickness", 0, DROP, 0}, {C, "thin_walled", 0, THIN, 0}};
 #undef C
 
-static int is_col(int slot) { return slot == SPT_GR_BASE || slot == SPT_GR_COATC || slot == SPT_GR_SSC; }
+static int is_col(int slot) {
+    return slot == SPT_GR_BASE || slot == SPT_GR_COATC || slot == SPT_GR_SSC || slot == SPT_GR_TRANSC;
+}
+static int present(const SptGraph *g, V v) { return !is_const(g, v.id) || cval(g, v)[0] != 0.0f; }
 static void put_normal(SptGraph *g, float *rec, const MtlxInput *in) {
     if (!in || in->src_node < 0) return;
     V v = to_v3(g, node(g, in->src_node), MV_VEC3);
@@ -1082,10 +1095,13 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     const char *cat = n->category;
     const int gltf = !strcmp(cat, "gltf_pbr"), usd = !strcmp(cat, "UsdPreviewSurface");
     int known = 0;
-    V colour[2], weight[2]; /* subsurface, coat */
+    static const int cslot[3] = {SPT_GR_SSC, SPT_GR_COATC, SPT_GR_TRANSC};
+    V colour[3], weight[3], ior = flt(g, 1.5f), tdepth = flt(g, 0.0f), tscat = tdepth; /* subsurface, coat, transmission */
     colour[0] = flt(g, 0.8f);
-    colour[1] = flt(g, 1.0f);
-    weight[0] = weight[1] = flt(g, 0.0f);
+    colour[1] = colour[2] = flt(g, 1.0f);
+    weight[0] = weight[1] = weight[2] = flt(g, 0.0f);
+    float abbe = 0.0f, disp = 1.0f;
+    int thin = 0;
     char dropped[256] = "";
     float emit = gltf || usd ? 1.0f : 0.0f;
     rec[SPT_GR_BASEW] = 1.0f;
@@ -1102,10 +1118,18 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (is_col(e->slot)) {
             V v = in ? input(g, in) : flt(g, e->def);
             if (e->slot == SPT_GR_BASE) put_rgb(g, SPT_GR_BASE, v);
-            else colour[e->slot == SPT_GR_COATC] = v;
+            else for (int k = 0; k < 3; k++) if (e->slot == cslot[k]) colour[k] = v;
+            continue;
+        }
+        if (e->slot == SPT_GR_TSCAT) {
+            if (!in) continue;
+            V v = to_v3(g, input(g, in), MV_COLOR3);
+            tscat = mul(g, add(g, add(g, lane(g, v, 0), lane(g, v, 1)), lane(g, v, 2)), flt(g, 1.0f / 3.0f));
             continue;
         }
         V v = in ? to_float(g, input(g, in)) : flt(g, e->def);
+        if (e->slot == SPT_GR_TDEPTH) { tdepth = v; continue; }
+        if (e->slot == SPT_LB_IOR) ior = v;
         if (e->slot >= 0 || e->slot == GLOSS) {
             int slot = e->slot;
             if (slot == GLOSS) { v = sub(g, flt(g, 1), v); slot = SPT_LB_COAT_ROUGH; }
@@ -1113,6 +1137,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
             if (slot == SPT_LB_METAL) v = clamp(g, v, 0.0f, 1.0f);
             if (slot == SPT_GR_SSW) weight[0] = v;
             if (slot == SPT_LB_COAT) weight[1] = v;
+            if (slot == SPT_GR_TRANS) weight[2] = v;
             put(g, rec, slot, v, 1);
             continue;
         }
@@ -1121,16 +1146,30 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (e->slot == EMIT) {
             if (!fixed) fail(g, "input '%s': emission must be constant", e->name);
             emit = x;
-        } else if (e->slot == ZERO && (!fixed || x != 0.0f))
-            fail(g, "input '%s': transmission and thin walls are not supported", e->name);
-        else if ((e->slot == DROP || e->slot == OPAQUE) && (!fixed || x != e->def)) {
+        } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP) {
+            if (!fixed) fail(g, "input '%s' must be constant", e->name);
+            if (e->slot == THIN) thin = x != 0.0f;
+            else if (e->slot == ABBE) abbe = x;
+            else disp = x;
+        } else if ((e->slot == DROP || e->slot == OPAQUE) && (!fixed || x != e->def)) {
             size_t k = strlen(dropped);
             snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
         }
     }
-    for (int k = 0; k < 2; k++) /* a layer that is absent everywhere needs no colour */
-        if (!is_const(g, weight[k].id) || cval(g, weight[k])[0] != 0.0f)
-            put_rgb(g, k ? SPT_GR_COATC : SPT_GR_SSC, colour[k]);
+    for (int k = 0; k < 3; k++) /* a layer that is absent everywhere needs no colour */
+        if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
+    if (present(g, weight[2])) {
+        g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
+        put(g, rec, SPT_GR_TDEPTH, tdepth, 1);
+        put(g, rec, SPT_GR_TSCAT, tscat, 1);
+        if (!thin && present(g, tdepth) && present(g, tscat))
+            fprintf(stderr, "warning: material %s: scattering inside glass is approximated by less absorption\n", m->name);
+        if (abbe > 0.0f && disp > 0.0f) {
+            if (!is_const(g, ior.id)) fail(g, "a dispersive surface needs a constant index");
+            else if (lb_sellmeier_from_abbe(lb_ior(cval(g, ior)[0]), abbe / disp, rec + SPT_LB_B, rec + SPT_LB_C) == 2)
+                fprintf(stderr, "warning: material %s: the Abbe number is too low, dispersion is limited\n", m->name);
+        }
+    }
     if (!known) { fail(g, "this surface model is not supported"); return; }
     if (dropped[0]) fprintf(stderr, "warning: material %s: LightBSDF has no counterpart, ignored:%s\n", m->name, dropped);
     const MtlxInput *ec = find(n, gltf ? "emissive" : usd ? "emissiveColor" : "emission_color");
@@ -1201,22 +1240,31 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         {"subsurface_weight", SPT_GR_SSW, 1, 0}, {"coat_weight", SPT_LB_COAT, 1, 0},
         {"coat_roughness", SPT_LB_COAT_ROUGH, 1, 0}, {"coat_ior", SPT_LB_COAT_IOR, 1, 1.6f},
         {"coat_ior_sellmeier_b", SPT_LB_COAT_B, 3, 0}, {"coat_ior_sellmeier_c", SPT_LB_COAT_C, 3, 0},
-        {"transmission_weight", ZERO, 1, 0}, {"skin_weight", ZERO, 1, 0}, {"fluorescence_yield", ZERO, 1, 0},
-        {"geometry_thin_walled", ZERO, 1, 0},
+        {"transmission_weight", SPT_GR_TRANS, 1, 0}, {"transmission_depth", SPT_GR_TDEPTH, 1, 0}, {"skin_weight", ZERO, 1, 0}, {"fluorescence_yield", ZERO, 1, 0},
+        {"geometry_thin_walled", THIN, 1, 0},
         {"wave_weight", SPT_LB_WAVE, 1, 0}, {"height_rms_nm", SPT_LB_WAVE + 1, 1, 27},
         {"correlation_length_nm", SPT_LB_WAVE + 2, 1, 1000}, {"coat_wave_weight", SPT_LB_WAVE + 3, 1, 0},
         {"coat_height_rms_nm", SPT_LB_WAVE + 4, 1, 20}, {"coat_correlation_length_nm", SPT_LB_WAVE + 5, 1, 1000},
         {"wave_all_orders", SPT_LB_WAVE + 6, 1, 0}};
     const int wave = !strcmp(n->category, "lightbsdf_wave_surface");
+    int glass = 0, thin = 0, diffracts = 0;
     for (size_t i = 0; i < sizeof P / sizeof P[0]; i++) {
         if (P[i].slot >= SPT_LB_WAVE && P[i].slot < SPT_LB_N && !wave) continue;
         V v = in_or(g, n, P[i].name, P[i].n == 3 ? zero(g, MV_VEC3) : flt(g, P[i].def));
+        if (P[i].slot == SPT_GR_TRANS) glass = present(g, v);
+        if (P[i].slot == SPT_LB_WAVE || P[i].slot == SPT_LB_WAVE + 3) diffracts |= present(g, v);
         if (P[i].slot >= 0) put(g, m->rec0, P[i].slot, v, P[i].n);
+        else if (P[i].slot == THIN && is_const(g, v.id)) thin = cval(g, v)[0] != 0.0f;
         else if (!is_const(g, v.id) || cval(g, v)[0] != 0.0f) fail(g, "input '%s' is not supported", P[i].name);
     }
     spectral_colour(g, n, "base_color", SPT_GR_BASE, 0.8f, dir);
     spectral_colour(g, n, "subsurface_color", SPT_GR_SSC, 0.8f, dir);
     spectral_colour(g, n, "coat_color", SPT_GR_COATC, 1.0f, dir);
+    if (glass) {
+        g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
+        spectral_colour(g, n, "transmission_color", SPT_GR_TRANSC, 1.0f, dir);
+        if (diffracts) fail(g, "diffraction cannot be combined with transmission");
+    }
     put_normal(g, m->rec0, find(n, "geometry_normal"));
     float lum = in_static(g, n, "emission_luminance", 0.0f), t[SPT_NB];
     SpVar e;
@@ -1231,6 +1279,21 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
             t[b] = y > 0.0 ? lum * (float)(SP_YBAR_INTEGRAL / y) * spv_eval(&e, bin_nm(b), 0.0f, 1e30f) : 0.0f;
         emission(m, t);
     }
+}
+
+int spt_graph_glass(SptGraph *g, const char *colour, int thin, char *err, size_t errlen) {
+    float c[3];
+    int used = 0;
+    SpVar v;
+    SpvReport rep;
+    g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
+    if (sscanf(colour, "%f %f %f %n", &c[0], &c[1], &c[2], &used) == 3 && used && !colour[used]) {
+        put_rgb(g, SPT_GR_TRANSC, cvec(g, MV_COLOR3, c[0], c[1], c[2], 0.0f));
+        return 1;
+    }
+    if (spv_parse(colour, 1, spv_default_budget(), &v, &rep, err, errlen)) return 0;
+    put_table(g, SPT_GR_TRANSC, &v);
+    return 1;
 }
 
 int spt_graph_surface(SptGraph *g, int id, const char *dir, SptMaterial *m, char *err, size_t errlen) {

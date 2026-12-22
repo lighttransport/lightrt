@@ -27,7 +27,7 @@ LDLIBS = -lm $(if $(VK),-ldl,)
 # with CUDA, nvcc links so that its own cudart is used
 LINK   = $(if $(CUDA),$(NVCC) -Xcompiler -fopenmp,$(CC) -fopenmp)
 
-APP = main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c $(if $(VK),spt_vk.c,)
+APP = main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c spt_glass_check.c $(if $(VK),spt_vk.c,)
 TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(TINYOBJ)/src/tiny_obj_c.c $(TINYOBJ)/src/tobj_tess.c $(TINYOBJ)/src/tobj_spectral.c \
       $(wildcard $(TINYEXR)/src/*.c) \

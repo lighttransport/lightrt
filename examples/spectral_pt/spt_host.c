@@ -108,6 +108,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                 d->g_off = (uint32_t)pc;
                 d->g_n = (uint32_t)m->ncode;
                 d->g_flags = m->g_flags;
+                if (m->g_flags & SPT_GF_GLASS) o->k.glass = 1u;
                 pc += 4 * m->ncode;
             } else {
                 memcpy(o->tex + off, m->lb, sizeof m->lb);

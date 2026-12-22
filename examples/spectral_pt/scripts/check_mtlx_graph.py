@@ -151,6 +151,7 @@ def run(a, case, threads):
                             "--threads", str(threads), "--bounces", "16", "--cam-eye", "0.5,0.9,2.4", "--cam-target", "0,0.35,0", "--cam-fov",
                             "38"] + size, capture_output=True, text=True, env=env)
         if r.returncode or "failed to load" in r.stderr:
+            ref.unlink(missing_ok=True)  # do not reuse it in the next run
             return False, "mtlxrender: " + r.stderr[-400:]
     r = subprocess.run([str(a.bin), str(d / "s.obj"), "--mtlx", str(d / "s.mtlx"), "--backend", a.backend, "--depth",
                         "16", "--out", str(d / a.backend), "--check-rgb", str(ref)] + size, capture_output=True,

@@ -141,7 +141,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
         if (prog) k_graph<<<G, B, 0, st>>>(d, N, P, rays, hits);
-        if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        else if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else k_shade<0><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
              (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));

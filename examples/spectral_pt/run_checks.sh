@@ -289,6 +289,12 @@ for be in cpu cuda vk; do
                 "$BIN" --check-graph "$MR/Geometry/shaderball.glb" \
                     "$MR/Materials/Examples/StandardSurface/standard_surface_$m.mtlx" "$be" 2>/dev/null
             done
+            for m in StandardSurface/standard_surface_glass StandardSurface/standard_surface_glass_tinted \
+                OpenPbr/open_pbr_glass OpenPbr/open_pbr_honey OpenPbr/open_pbr_soapbubble; do
+                "$BIN" --check-graph "$MR/Geometry/shaderball.glb" "$MR/Materials/Examples/$m.mtlx" "$be" 2>/dev/null
+            done
+            "$BIN" --check-graph "$MR/Geometry/chess_set.glb" \
+                "$MR/Materials/Examples/StandardSurface/standard_surface_chess_set.mtlx" "$be" 2>/dev/null
             if [ -x "${MTLXRENDER:-}" ]; then
                 python3 "$HERE/scripts/check_mtlx_graph.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
                     --resources "$MR" --out "$OUT/graph" --backend "$be" --jobs 5
@@ -296,6 +302,26 @@ for be in cpu cuda vk; do
         else
             echo "skip: 20, 21 (set MATERIALX_RESOURCES)"
         fi
+    fi
+done
+# 22. glass at its simplest (spectral_pt --check-glass): a constant sky through
+#    lossless glass, an absorbing plate, a dispersive prism, and both sides of
+#    one vertex against direct integration
+# 23. glass images against mtlxrender --spectral --energy-mode conservative, with
+#    MaterialX's chess set, on 16x16 blocks; under a lamp and a sun cuda and vk
+#    against the CPU (rel RMSE < 1e-2)
+rm -f "$OUT"/glass_lights/*/cpu.exr
+for be in cpu cuda vk; do
+    if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        "$BIN" --check-glass "$be"
+        if [ -x "${MTLXRENDER:-}" ]; then
+            RES=(); [ -d "$MR" ] && RES=(--resources "$MR")
+            python3 "$HERE/scripts/check_glass_mtlx.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
+                "${RES[@]}" --out "$OUT/glass" --backend "$be" --jobs 4
+        fi
+        [ "$be" = cpu ] || python3 "$HERE/scripts/check_glass_mtlx.py" --bin "$BIN" --lights --spp 64 \
+            --out "$OUT/glass_lights" --backend "$be" --jobs 2
     fi
 done
 echo "all checks passed"

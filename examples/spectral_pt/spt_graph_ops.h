@@ -88,10 +88,16 @@
 #define SPT_GR_COATC 31u
 #define SPT_GR_SSC 34u
 #define SPT_GR_NORMAL 37u /* unit shading normal, on the viewer's side */
-#define SPT_GR_N 40u
+#define SPT_GR_TRANS 40u  /* glass: transmission_weight, transmission_depth, */
+#define SPT_GR_TDEPTH 41u
+#define SPT_GR_TSCAT 42u  /* the mean of transmission_scatter, */
+#define SPT_GR_TRANSC 43u /* and transmission_color at the first three wavelengths */
+#define SPT_GR_N 48u
 
 /* SptMatK.g_flags */
 #define SPT_GF_KD 1u     /* the base colour is the material's Kd texture */
 #define SPT_GF_NORMAL 2u /* the program writes SPT_GR_NORMAL */
+#define SPT_GF_GLASS 4u  /* transmission_weight may be positive */
+#define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif

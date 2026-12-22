@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../mtlxrender/dispersion.h"
 #include "../mtlxrender/mtlx_eval.h"
 #include "spt_graph_build.h"
 #include "spt_mtlx.h"
@@ -157,6 +158,9 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
         [SPT_GR_BASE] = "base_color", [SPT_GR_BASE + 1] = "base_color", [SPT_GR_BASE + 2] = "base_color",
         [SPT_GR_COATC] = "coat_color", [SPT_GR_COATC + 1] = "coat_color", [SPT_GR_COATC + 2] = "coat_color",
         [SPT_GR_SSC] = "subsurface_color", [SPT_GR_SSC + 1] = "subsurface_color", [SPT_GR_SSC + 2] = "subsurface_color",
+        [SPT_LB_B] = "sellmeier", [SPT_LB_C] = "sellmeier", [SPT_GR_TRANS] = "transmission", [SPT_GR_TDEPTH] = "transmission_depth",
+        [SPT_GR_TSCAT] = "transmission_scatter", [SPT_GR_TRANSC] = "transmission_color",
+        [SPT_GR_TRANSC + 1] = "transmission_color", [SPT_GR_TRANSC + 2] = "transmission_color",
         [SPT_GR_NORMAL] = "normal", [SPT_GR_NORMAL + 1] = "normal", [SPT_GR_NORMAL + 2] = "normal"};
     enum { N = 1 << 17 };
     const double tol = !strcmp(backend, "cpu") ? 1e-5 : 1e-3;
@@ -232,13 +236,20 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
             want[SPT_LB_COAT] = p->coat_weight; want[SPT_LB_COAT_ROUGH] = p->coat_roughness;
             want[SPT_LB_COAT_IOR] = p->coat_ior;
             want[SPT_GR_BASEW] = p->base_weight; want[SPT_GR_SSW] = p->subsurface;
-            const v3 col[3] = {p->base_color, p->coat_color, p->subsurface_color};
-            for (int q = 0; q < 3; q++) {
+            want[SPT_GR_TRANS] = p->transmission;
+            if (p->transmission != 0.0f) {
+                want[SPT_GR_TDEPTH] = p->transmission_depth;
+                want[SPT_GR_TSCAT] = (p->transmission_scatter.x + p->transmission_scatter.y + p->transmission_scatter.z) / 3.0f;
+                if (p->abbe > 0.0f) lb_sellmeier_from_abbe(lb_ior(p->specular_ior), p->abbe, want + SPT_LB_B, want + SPT_LB_C);
+            }
+            const v3 col[4] = {p->base_color, p->coat_color, p->subsurface_color, p->transmission_color};
+            const uint32_t cat[4] = {SPT_GR_BASE, SPT_GR_COATC, SPT_GR_SSC, SPT_GR_TRANSC};
+            for (int q = 0; q < 4; q++) {
                 float c[3] = {col[q].x, col[q].y, col[q].z}, s8[8];
                 for (int k = 0; k < 3; k++) c[k] = c[k] < 0.0f ? 0.0f : c[k] > 1.0f ? 1.0f : c[k];
                 sp_s8_from_rgb(c, s8);
                 for (int k = 0; k < 3; k++)
-                    want[SPT_GR_BASE + 3u * (uint32_t)q + (uint32_t)k] = sp_s8_eval(s8, P[i].lam[k], 0.0f, 1.0f);
+                    want[cat[q] + (uint32_t)k] = sp_s8_eval(s8, P[i].lam[k], 0.0f, 1.0f);
             }
             const float *got = rec + i * SPT_GR_N;
             const int nrm = s.mats[s.mat[t]].g_flags & SPT_GF_NORMAL;
@@ -248,6 +259,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
             for (int c = 0; nrm && c < 3; c++) want[SPT_GR_NORMAL + c] = side * a[c];
             for (int c = 0; c < 3; c++) { /* the colour of an absent layer is not used */
                 if (got[SPT_GR_SSW] == 0.0f && p->subsurface == 0.0f) want[SPT_GR_SSC + c] = got[SPT_GR_SSC + c];
+                if (got[SPT_GR_TRANS] == 0.0f && p->transmission == 0.0f) want[SPT_GR_TRANSC + c] = got[SPT_GR_TRANSC + c];
                 if (got[SPT_LB_COAT] == 0.0f && p->coat_weight == 0.0f) want[SPT_GR_COATC + c] = got[SPT_GR_COATC + c];
             }
             int hit = 0;

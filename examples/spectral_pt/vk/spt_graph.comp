@@ -9,7 +9,7 @@
 layout(local_size_x = 64) in;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint mirror; uint mono; uint pad2; };
+              uint depth; uint mirror; uint mono; uint pad2; vec4 sigma; };
 layout(std430, binding = 0) readonly buffer SceneF { float SF[]; };
 layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 layout(std430, binding = 2) readonly buffer Paths { Path P[]; };

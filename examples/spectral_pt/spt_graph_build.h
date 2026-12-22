@@ -29,6 +29,8 @@ int spt_graph_node(SptGraph *g, int node, SptMaterial *m, char *err, size_t errl
  * clamped to [lo, hi], to record[slot]. */
 int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo, float hi, char *err,
                   size_t errlen);
+/* Glass for the lb_* keys: colour is an RGB triple or a spectrum as MaterialX text. */
+int spt_graph_glass(SptGraph *g, const char *colour, int thin, char *err, size_t errlen);
 /* The same for a tangent-space normal map. */
 int spt_graph_map_normal(SptGraph *g, const char *file, char *err, size_t errlen);
 /* Allocates registers and stores code, constants and rec0 (from m->lb) in m. */

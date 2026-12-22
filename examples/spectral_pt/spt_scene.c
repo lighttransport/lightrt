@@ -106,8 +106,33 @@ static float tex_mean(const SptTexture *t) {
     return (float)(acc / (double)n);
 }
 
+/* Thick glass needs closed meshes wound outwards. */
+static void check_glass(const SptScene *s) {
+    for (size_t k = 0; k < s->nmats; k++) {
+        const SptMaterial *m = &s->mats[k];
+        if ((m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) != SPT_GF_GLASS) continue;
+        double vol = 0.0, sum[3] = {0, 0, 0}, area = 0.0;
+        const float *o = NULL;
+        for (size_t t = 0; t < s->ntris; t++) {
+            if (s->mat[t] != k) continue;
+            const float *p = s->verts + 9 * t;
+            if (!o) o = p;
+            double a[3], b[3], q[3], n[3];
+            for (int c = 0; c < 3; c++) { a[c] = p[3 + c] - p[c]; b[c] = p[6 + c] - p[c]; q[c] = p[c] - o[c]; }
+            for (int c = 0; c < 3; c++) n[c] = a[(c + 1) % 3] * b[(c + 2) % 3] - a[(c + 2) % 3] * b[(c + 1) % 3];
+            for (int c = 0; c < 3; c++) { sum[c] += n[c]; vol += n[c] * q[c]; }
+            area += sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        }
+        if (sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) > 1e-3 * area)
+            fprintf(stderr, "warning: material %s: thick glass on an open mesh; close it or use thin walls\n", m->name);
+        else if (vol < 0.0)
+            fprintf(stderr, "warning: material %s: glass mesh is wound inside out\n", m->name);
+    }
+}
+
 int spt_scene_finish(SptScene *out, char *err, size_t errlen) {
     const size_t ntris = out->ntris;
+    check_glass(out);
     /* emitters, sampled by area * mean radiance */
     out->tri_light_index = (float *)malloc(ntris * sizeof(float));
     size_t nl = 0;
@@ -171,9 +196,12 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         {"lb_wave_length", SPT_LB_WAVE + 2, 1, 1e-3f, 1e6f},
         {"lb_coat_wave", SPT_LB_WAVE + 3, 1, 0, 1}, {"lb_coat_wave_height", SPT_LB_WAVE + 4, 1, 0, 1e6f},
         {"lb_coat_wave_length", SPT_LB_WAVE + 5, 1, 1e-3f, 1e6f},
-        {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1}};
+        {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1},
+        {"lb_transmission", SPT_GR_TRANS, 1, 0, 1}, {"lb_transmission_depth", SPT_GR_TDEPTH, 1, 0, 1e30f}};
     enum { NK = sizeof K / sizeof K[0] };
-    float *v = d->lb;
+    float v[SPT_GR_N] = {0};
+    const char *tcol = "1";
+    int thin = 0;
     unsigned given = 0u;
     int maps = 0;
     v[SPT_LB_ROUGH] = 0.3f; v[SPT_LB_SPEC] = 1.0f; v[SPT_LB_IOR] = 1.5f; v[SPT_LB_COAT_IOR] = 1.6f;
@@ -183,6 +211,8 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
         if (key && !strncmp(key, "map_lb_", 7)) { maps = 1; continue; }
         if (!key || strncmp(key, "lb_", 3) != 0) continue;
+        if (!strcmp(key, "lb_transmission_color") && p) { tcol = p; d->has_lb = 1; continue; }
+        if (!strcmp(key, "lb_thin_walled") && p) { thin = atoi(p) != 0; d->has_lb = 1; continue; }
         int k = 0;
         while (k < NK && strcmp(key, K[k].key) != 0) k++;
         int ok = k < NK && p;
@@ -205,10 +235,11 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         (v[SPT_LB_WAVE + 3] > 0.0f && (v[SPT_LB_METAL] != 0.0f || !(v[SPT_LB_COAT] > 0.0f))))
         fprintf(stderr, "warning: material %s: lb_wave needs lb_metalness 1 and no coat, lb_coat_wave "
                 "lb_metalness 0 and a coat; ignored\n", d->name);
-    if (!maps) return 1;
+    memcpy(d->lb, v, sizeof d->lb);
+    int glass = v[SPT_GR_TRANS] > 0.0f;
+    if (!maps && !glass) return 1;
     spt_graph_begin(g, NULL);
-    memset(d->rec0, 0, sizeof d->rec0);
-    memcpy(d->rec0, v, sizeof d->lb);
+    memcpy(d->rec0, v, sizeof d->rec0);
     d->rec0[SPT_GR_BASEW] = 1.0f;
     for (int c = 0; c < 3; c++) d->rec0[SPT_GR_COATC + c] = 1.0f;
     for (size_t i = 0; i < m->num_unknown_params; i++) {
@@ -223,6 +254,18 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         else if (k < NK)
             ok = spt_graph_map(g, file, K[k].at, given >> k & 1u ? v[K[k].at] : 1.0f, K[k].lo, K[k].hi, why, sizeof why);
         if (!ok) { snprintf(err, errlen, "material %s: %s: %.300s", d->name, key, why); return 0; }
+        glass |= k < NK && K[k].at == SPT_GR_TRANS;
+    }
+    if (glass) {
+        char why[400] = "";
+        if (v[SPT_LB_WAVE] > 0.0f || v[SPT_LB_WAVE + 3] > 0.0f) {
+            snprintf(err, errlen, "material %s: diffraction cannot be combined with transmission", d->name);
+            return 0;
+        }
+        if (!spt_graph_glass(g, tcol, thin, why, sizeof why)) {
+            snprintf(err, errlen, "material %s: lb_transmission_color: %.300s", d->name, why);
+            return 0;
+        }
     }
     if (!spt_graph_finish(g, d, err, errlen)) return 0;
     d->g_flags |= SPT_GF_KD;

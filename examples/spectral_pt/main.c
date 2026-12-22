@@ -939,6 +939,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-lb") == 0) return check_lb();
     if (argc >= 2 && strcmp(argv[1], "--check-nodes") == 0)
         return spt_check_nodes(argc > 2 ? argv[2] : "cpu", argc > 3 ? argv[3] : NULL);
+    if (argc >= 2 && strcmp(argv[1], "--check-glass") == 0)
+        return spt_check_glass(argc > 2 ? argv[2] : "cpu", argc > 3 ? argv[3] : NULL);
     if (argc >= 4 && strcmp(argv[1], "--check-graph") == 0)
         return spt_check_graph(argv[2], argv[3], argc > 4 ? argv[4] : "cpu", argc > 5 ? argv[5] : NULL);
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
@@ -991,6 +993,7 @@ int main(int argc, char **argv) {
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
                 "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n"
+                "       spectral_pt --check-glass [backend [furnace|plate|prism|vertex]]\n"
                 "       spectral_pt --check-nodes [backend [dump]]\n"
                 "       spectral_pt --check-graph geometry materials.mtlx [backend [dump]]\n");
         return 2;

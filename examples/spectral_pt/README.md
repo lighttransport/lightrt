@@ -217,7 +217,7 @@ ends is the map's own background showing through.
 
 ## LightBSDF surfaces
 
-A material with any `lb_*` key is an opaque spectral LightBSDF
+A material with any `lb_*` key is a spectral LightBSDF
 (`../mtlxrender/lightbsdf_spectral.h`, with the diffraction lobes of
 `lightbsdf_wave.h`) on every backend. Its base colour is the material's `Kd`
 spectrum or map; the other parameters are constants or
@@ -231,6 +231,9 @@ spectrum or map; the other parameters are constants or
 | `lb_wave`, `lb_wave_height`, `lb_wave_length` | 0, 27, 1000 | diffraction of an uncoated pure metal: weight, RMS height and correlation length (nm) |
 | `lb_coat_wave`, `lb_coat_wave_height`, `lb_coat_wave_length` | 0, 20, 1000 | the same for a coat on a non-metal |
 | `lb_wave_all_orders` | 0 | 1: all scattering orders |
+| `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
+| `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
+| `lb_thin_walled` | 0 | 1: a sheet without an inside |
 
 ```
 newmtl etched
@@ -245,10 +248,50 @@ lb_wave_all_orders 1
 In a scene with such a material every path carries three wavelengths instead of
 four, and one after it meets a dispersive surface. The mirror part of a
 diffracting surface is a delta lobe that only bounce rays find, including the
-sun's disc. Glass, fluorescence and LightBSDF's skin diffusion are not
+sun's disc. Fluorescence and LightBSDF's skin diffusion are not
 supported (in MTL or MaterialX); `sss_*` keys cannot be combined with `lb_*`. A 512×512 image with 64
 samples of an all-orders metal takes 1.5 s on Vulkan (RTX 3070) and 13.8 s on
 a 32-thread CPU.
+
+### Glass
+
+```
+newmtl bottle
+Kd 0.8 0.8 0.8
+lb_transmission 1
+lb_roughness 0.1
+lb_transmission_color 0.3 0.8 0.5
+lb_transmission_depth 0.5
+```
+
+- **Thick glass** needs a closed mesh wound outwards; the loader warns
+  otherwise. Whether a ray is inside is decided at each hit from the winding.
+  Rough surfaces use LightBSDF's random walk between microfacets, so they lose
+  no energy. `mtlxrender` does that with `--energy-mode conservative`.
+- **Thin walls** (`lb_thin_walled 1`, or the thin-walled input in MaterialX)
+  are sheets: light passes straight through, spread by the roughness.
+- **Dispersion** comes from `lb_ior_sellmeier`, or in MaterialX from the Abbe
+  number of `open_pbr_surface` and `standard_surface`, fitted by a one-term
+  Sellmeier curve (`../mtlxrender/dispersion.h`).
+- **Use `--depth 32` or more.** The default of 8 cuts off long paths inside
+  glass and darkens it.
+
+Limits:
+
+- Light that a small lamp or the sun sends through *thick* glass is found only
+  by chance, so caustics are noisy. `--clamp` calms them but loses light. Skies
+  and large lights converge normally, and thin walls are sampled directly.
+- Nested or overlapping glass, such as a liquid in a bottle, is not handled.
+- Scattering inside glass (OpenPBR honey) only reduces the absorption, and thin
+  films (the soap bubble) lose their colours. Both print a warning.
+- `gltf_pbr`'s attenuation distance and dispersion are ignored with a warning.
+- Glass cannot be combined with diffraction (`lb_wave`, `lb_coat_wave`).
+- Radiance is not scaled by the squared index inside glass, so a camera or lamp
+  placed inside is off by that factor.
+
+A 512×512 image of a rough glass ball and block with 64 samples and
+`--depth 32` takes 3.1 s on Vulkan (RTX 3070), against 1.9 s with an opaque
+material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
 
 ## MaterialX graphs
 
@@ -263,7 +306,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 40-float record that the
+every hit and writes the surface's parameters to a 48-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
@@ -277,7 +320,7 @@ is present (so `lb_wave_height 150` sets the height of white in nm).
 Supported nodes: images (`image`, `tiledimage`, `gltf_image`, spectral
 textures), `normalmap`, geometry, math, conditionals, mixing and compositing,
 colour and channel nodes, ramps and splits, and all noises. Anything else stops
-with an error that names the node: glass and thin walls, matrices, textured
+with an error that names the node: matrices, textured
 emission, `hextiledimage`, layered BSDF graphs, hair, UDIMs and the shape
 patterns (`grid`, `circle`, `hexagon`, ...).
 
@@ -555,6 +598,17 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     textured diffracting metal here and with `mtlxrender --spectral`: 0.50 to
     0.64 % RMS on 16×16 blocks at 256 samples (limit 1 %), brick 1.28 % (limit
     2 %, see above).
+
+22. Glass: `spectral_pt --check-glass <backend>`. A constant sky seen through
+    lossless glass spheres and cubes comes back within 0.5 %; an absorbing plate
+    matches the closed form with internal reflections within 0.47 %; a prism
+    bends each wavelength within 0.03° of Snell's law; at one vertex, light
+    sampling plus bounces match bounces alone in 24 cases.
+23. Glass images: `scripts/check_glass_mtlx.py` against `mtlxrender --spectral
+    --energy-mode conservative`: 0.52 to 0.58 % RMS on 16×16 blocks for clear,
+    tinted, rough, mixed and thin glass, 0.93 % for dispersive glass, 0.57 % for
+    MaterialX's unmodified chess set (limit 1 %). With a lamp and a sun, CUDA and
+    Vulkan match the CPU (rel RMSE < 1e-2).
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the
