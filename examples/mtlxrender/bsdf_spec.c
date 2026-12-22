@@ -5,6 +5,15 @@
 #include "bsdf.h"
 #include "lightbsdf_wave.h"
 
+/* One vertex evaluates the same directions many times (light samples, the skin
+ * split, the bounce). Entries are pure functions of their key, so nothing has
+ * to be cleared between surfaces. */
+#ifdef _MSC_VER
+static __declspec(thread) LbsWaveCache wave_cache;
+#else
+static _Thread_local LbsWaveCache wave_cache;
+#endif
+
 static LbsWave spec_wave(const SpecSurface *s) {
     LbsWave w = {s->wave[0], s->wave[1], s->wave[2],
                  s->wave[3], s->wave[4], s->wave[5], s->wave[6]};
@@ -17,7 +26,7 @@ static float spec_wave_eval(const SpecSurface *s, LbV wo, LbV wi,
     if (!lbs_wave_mix(&s->lp, spec_wave(s), wo)) return pdf;
     LbParams q;
     spec_lane_params(s, nm, &q);
-    return lbs_wave_terms_prepared(&s->lp, spec_wave(s), wo, wi, nm, out, NULL, pdf, &q);
+    return lbs_wave_terms_prepared(&s->lp, spec_wave(s), wo, wi, nm, out, NULL, pdf, &q, &wave_cache);
 }
 
 static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, float y,
@@ -41,12 +50,12 @@ static int spec_wave_sample(const SpecSurface *s, LbV wo, float u, float x, floa
             spec_lane_params(s, nm, &q);
             o->delta = 1;
             o->pdf = t*.5f;
-            lbs_wave_terms_prepared(&s->lp, w, wo, o->wi, nm, NULL, o->weight, 0, &q);
+            lbs_wave_terms_prepared(&s->lp, w, wo, o->wi, nm, NULL, o->weight, 0, &q, &wave_cache);
             for (int i=0; i<3; i++) o->weight[i] /= o->pdf;
             return 1;
         }
         o->delta = 0;
-        if (!lbs_wave_draw(&s->lp,w,wo,x,y,z,nm,&o->wi)) return 0;
+        if (!lbs_wave_draw(&s->lp,w,wo,x,y,z,nm,&o->wi,&wave_cache)) return 0;
     }
     o->pdf = spec_wave_eval(s, wo, o->wi, nm, o->weight);
     if (!(o->pdf>0)) return 0;

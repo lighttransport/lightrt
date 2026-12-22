@@ -37,6 +37,9 @@ static inline float lbs_wl_disc(int j, float s, float mu) {
     return -expm1f(-lbs_wl_n[j]*log1pf(r*r));
 }
 
+/* 1 - exp(-g); exactly 1 in binary32 from g = 18 on. */
+static inline float lbs_wl_mass(float g) { return g > 18 ? 1 : -expm1f(-g); }
+
 /* beta_j for the direction with cosine mu; k = 2 pi sigma / lambda. The shares
  * are the largest that lobe j needs for partners up to half its width from the
  * mirror. disc gets D_j; the return value of beta D sums to 1. */
@@ -45,19 +48,45 @@ static inline void lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N
     float st = sqrtf(fmaxf(0,1-mu*mu)), sum = 0, w[LBS_WL_N];
     float g = 2*k*mu;
     lbs_wl_shares(g*g,w);
-    float m = -expm1f(-g*g);
+    float m = lbs_wl_mass(g*g);
     for (int j=0;j<LBS_WL_N;j++) beta[j] = m*w[j];
-    for (int j=0;j<LBS_WL_N;j++) for (int e=-1;e<=1;e+=2) {
-        float t = fminf(1,fabsf(st+e*.5f*lbs_wl_c[j]/s));
-        g = k*(mu+sqrtf(fmaxf(0,1-t*t)));
-        float f, share;
-        int i = lbs_wl_row(g*g,&f);
-        if ((share = lbs_wl_share(i,f,j)) > 0)
-            beta[j] = fmaxf(beta[j],-expm1f(-g*g)*share);
+    for (int e=-1;e<=1;e+=2) {
+        float last = -1, f = 0;       /* wide lobes all end at grazing, t = 1 */
+        int i = 0;
+        for (int j=0;j<LBS_WL_N;j++) {
+            float t = fminf(1,fabsf(st+e*.5f*lbs_wl_c[j]/s)), share;
+            if (t != last) {
+                g = k*(mu+sqrtf(fmaxf(0,1-t*t)));
+                i = lbs_wl_row(g*g,&f);
+                m = lbs_wl_mass(g*g);
+                last = t;
+            }
+            if ((share = lbs_wl_share(i,f,j)) > 0) beta[j] = fmaxf(beta[j],m*share);
+        }
     }
     for (int j=0;j<LBS_WL_N;j++)
         sum += beta[j]*(disc[j] = beta[j] > 0 ? lbs_wl_disc(j,s,mu) : 0);
     for (int j=0;j<LBS_WL_N;j++) beta[j] = sum > 0 ? beta[j]/sum : 0;
+}
+
+/* Budgets of recent directions. They depend only on (mu, k, s), not on the
+ * material, so the lanes of a collapsed hero set and repeated evaluations at a
+ * path vertex share them. An entry with s = 0 is empty: zero-initialize. */
+typedef struct {
+    float mu, k, s, beta[LBS_WL_N], disc[LBS_WL_N];
+} LbsWlBudget;
+enum { LBS_WL_WAYS = 6 };   /* three lanes under two shading normals */
+typedef struct { LbsWlBudget e[LBS_WL_WAYS]; unsigned next; } LbsWlSet;
+typedef struct { LbsWlSet out, in; } LbsWaveCache;   /* apart, so light samples keep out */
+
+static inline const LbsWlBudget *lbs_wl_cached(LbsWlSet *c, float mu, float k, float s) {
+    for (int i=0;i<LBS_WL_WAYS;i++)
+        if (c->e[i].mu == mu && c->e[i].k == k && c->e[i].s == s) return &c->e[i];
+    LbsWlBudget *b = &c->e[c->next];
+    c->next = (c->next+1)%LBS_WL_WAYS;
+    b->mu = mu; b->k = k; b->s = s;
+    lbs_wl_budget(mu,k,s,b->beta,b->disc);
+    return b;
 }
 
 static inline float lbs_wl_density(int j, float s, float q2) {

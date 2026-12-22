@@ -3,6 +3,7 @@
 #pragma once
 #include "lightbsdf_spectral.h"
 #include "wave_lobes.h"
+#include <string.h>
 
 typedef struct {
     float wave_weight, height_rms_nm, correlation_length_nm;
@@ -26,10 +27,11 @@ static inline float lbs_wave_budget(const LbState *s, float mu, int i) {
     return lb_clamp01(fminf(u,1-lbs_coat_skin_through(s,mu,i)));
 }
 
-/* delta != NULL requests discrete mass only (pass the mirror as wi). */
+/* cache: per thread, zero-initialized; the all-order budgets of this vertex.
+ * delta != NULL requests discrete mass only (pass the mirror as wi). */
 static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi,
                                    const float *nm, float *out, float *delta, float pdf,
-                                   const LbParams *q_in) {
+                                   const LbParams *q_in, LbsWaveCache *cache) {
     float t = lbs_wave_mix(p,w,v);
     if (!t || wi.z <= 0) return pdf;
     LbParams q = *q_in;
@@ -59,10 +61,10 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
         z = k*a.z;
         float raw = cw*lb_schlick(f,vh)*(-expm1f(-z*z));
         if (w.all_orders) {
-            float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], share[LBS_WL_N], sum = 0, pl = 0;
+            float share[LBS_WL_N], sum = 0, pl = 0;
             float q2 = a.x*a.x+a.y*a.y;
-            lbs_wl_budget(wi.z,k,r,bn,disc);
-            lbs_wl_budget(s.v.z,k,r,bo,disc);
+            const float *bo = lbs_wl_cached(&cache->out,s.v.z,k,r)->beta;
+            const float *bn = lbs_wl_cached(&cache->in,wi.z,k,r)->beta;
             lbs_wl_shares(z*z,share);
             for (int j=0;j<LBS_WL_N;j++) {
                 if (!(bo[j] > 0)) continue;
@@ -84,31 +86,34 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
 }
 
 static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
-                                   const float *nm, float *out, float *delta) {
+                                   const float *nm, float *out, float *delta, LbsWaveCache *cache) {
     float pdf = delta ? 0 : lbs_eval(p,v,wi,nm,out);
     if (!lbs_wave_mix(p,w,v)) return pdf;
     LbParams q;
     lbs_lane_params(p,nm,&q);
-    return lbs_wave_terms_prepared(p,w,v,wi,nm,out,delta,pdf,&q);
+    return lbs_wave_terms_prepared(p,w,v,wi,nm,out,delta,pdf,&q,cache);
 }
 
 static inline float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
                                   const float *nm,float *out) {
-    return lbs_wave_terms(p,w,v,wi,nm,out,NULL);
+    LbsWaveCache cache;
+    memset(&cache,0,sizeof cache);
+    return lbs_wave_terms(p,w,v,wi,nm,out,NULL,&cache);
 }
 
 /* Incoming direction of the continuous proposal: a spectral lane, then its lobe.
  * Returns 0 below the horizon. v is normalized. */
 static inline int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, float z,
-                                const float *nm, LbV *wi) {
+                                const float *nm, LbV *wi, LbsWaveCache *cache) {
     int c = p->base_metalness == 0, lane = (int)(3*z);
     if (lane > 2) lane = 2;
     float n = nm[lbs_dispersive(p) ? 0 : lane];
     float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm, r;
     if (w.all_orders) {
         float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
-        float beta[LBS_WL_N], disc[LBS_WL_N], e = 3*z-lane;
-        lbs_wl_budget(v.z,2*LB_PI*h/n,l/n,beta,disc);
+        const LbsWlBudget *b = lbs_wl_cached(&cache->out,v.z,2*LB_PI*h/n,l/n);
+        const float *beta = b->beta, *disc = b->disc;
+        float e = 3*z-lane;
         int j = 0, last = -1;
         for (;j<LBS_WL_N;j++) {
             if (!(beta[j] > 0)) continue;
@@ -130,9 +135,11 @@ static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,flo
                                   float z,uint32_t seed,const float *nm,LbSample *o) {
     float t = lbs_wave_mix(p,w,v);
     if (!t) return lbs_sample(p,v,u,x,y,z,seed,nm,o);
+    LbsWaveCache cache;
+    memset(&cache,0,sizeof cache);
     if (u < 1-t) {
         if (!lbs_sample(p,v,u/(1-t),x,y,z,seed,nm,o)) return 0;
-        o->pdf = lbs_wave_eval(p,w,v,o->wi,nm,o->weight);
+        o->pdf = lbs_wave_terms(p,w,v,o->wi,nm,o->weight,NULL,&cache);
         if (!(o->pdf > 0)) return 0;
         for (int i=0;i<3;i++) o->weight[i] /= o->pdf;
     } else {
@@ -143,14 +150,14 @@ static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,flo
         if (u < .5f) {
             o->delta = 1;
             o->pdf = t*.5f;
-            lbs_wave_terms(p,w,v,o->wi,nm,NULL,o->weight);
+            lbs_wave_terms(p,w,v,o->wi,nm,NULL,o->weight,&cache);
             for (int i=0;i<3;i++) o->weight[i] /= o->pdf;
             return 1;
         }
         o->delta = 0;
-        if (!lbs_wave_draw(p,w,v,x,y,z,nm,&o->wi)) return 0;
+        if (!lbs_wave_draw(p,w,v,x,y,z,nm,&o->wi,&cache)) return 0;
     }
-    o->pdf = lbs_wave_eval(p,w,v,o->wi,nm,o->weight);
+    o->pdf = lbs_wave_terms(p,w,v,o->wi,nm,o->weight,NULL,&cache);
     if (!(o->pdf>0)) return 0;
     for (int i=0;i<3;i++) o->weight[i] /= o->pdf;
     return 1;
