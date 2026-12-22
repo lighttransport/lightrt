@@ -58,7 +58,8 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         const SptMaterial *m = &s->mats[i];
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
-        if (m->has_lb) ntex += SPT_LB_N;
+        if (m->has_lb) ntex += m->code ? SPT_GR_N + 4 * m->nconst + m->ntab : SPT_LB_N;
+        o->nprog += 4 * m->ncode;
         if (m->sss) {
             if (m->rough > 0.0f) ntex += 2 * SPT_GGX_NE;
             ntex += (2 + (size_t)m->boundary_t.w * (size_t)m->boundary_t.h +
@@ -70,7 +71,9 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     o->ntex = ntex ? ntex : 1;
     o->mats = (SptMatK *)calloc(s->nmats, sizeof(SptMatK));
     o->tex = (float *)calloc(o->ntex, sizeof(float));
-    if (!o->mats || !o->tex) { spt_khost_free(o); return 0; }
+    if (o->nprog) o->prog = (uint32_t *)malloc(o->nprog * sizeof(uint32_t));
+    if (!o->mats || !o->tex || (o->nprog && !o->prog)) { spt_khost_free(o); return 0; }
+    size_t pc = 0;
     size_t off = 0;
     for (size_t i = 0; i < s->nmats; i++) {
         const SptMaterial *m = &s->mats[i];
@@ -89,10 +92,27 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         }
         d->emissive = (uint32_t)m->emissive;
         if (m->has_lb) { /* off > 0: every material has a kd */
-            memcpy(o->tex + off, m->lb, sizeof m->lb);
             d->lb = (uint32_t)off;
             o->k.lb = 1u;
-            off += SPT_LB_N;
+            if (m->code) {
+                memcpy(o->tex + off, m->rec0, sizeof m->rec0);
+                off += SPT_GR_N;
+                memcpy(o->tex + off, m->consts, 4 * m->nconst * sizeof(float));
+                d->g_const = (uint32_t)off;
+                off += 4 * m->nconst;
+                memcpy(o->tex + off, m->tabs, m->ntab * sizeof(float));
+                memcpy(o->prog + pc, m->code, 16 * m->ncode);
+                for (size_t q = pc; q < pc + 4 * m->ncode; q += 4) /* spectra are tab-relative */
+                    if ((o->prog[q] & 255u) == SPT_G_OUTTAB) o->prog[q + 3] += (uint32_t)off;
+                off += m->ntab;
+                d->g_off = (uint32_t)pc;
+                d->g_n = (uint32_t)m->ncode;
+                d->g_flags = m->g_flags;
+                pc += 4 * m->ncode;
+            } else {
+                memcpy(o->tex + off, m->lb, sizeof m->lb);
+                off += SPT_LB_N;
+            }
         }
         if (m->sss) {
             const SptTexture *t3[4] = {&m->sigma_a, &m->sigma_s, &m->boundary_t,
@@ -175,6 +195,9 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     k->mat = s->mat;
     k->mats = o->mats;
     k->tex = o->tex;
+    k->prog = o->prog;
+    k->texels = s->texels;
+    o->ntexels = s->ntexels;
     k->light_tris = s->light_tris;
     k->light_cdf = s->light_cdf;
     k->light_pmf = s->light_pmf;
@@ -212,6 +235,7 @@ void spt_khost_free(SptKHost *k) {
     free(k->mats);
     free(k->tex);
     free(k->env_cdf);
+    free(k->prog);
     memset(k, 0, sizeof *k);
 }
 
@@ -223,7 +247,7 @@ typedef struct {
 
 _Static_assert(sizeof(SptRay) == sizeof(lrt_ray), "SptRay must match lrt_ray");
 _Static_assert(sizeof(SptHit) == sizeof(lrt_hit), "SptHit must match lrt_hit");
-_Static_assert(sizeof(SptMatK) == 80, "SptMatK is 20 words: vk/spt_shade.comp mats(i) stride");
+_Static_assert(sizeof(SptMatK) == 96, "SptMatK is 24 words: vk/spt_shade.comp mats(i) stride");
 
 static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
                        float *xyz, float *bands, int32_t *prim_mat) {
@@ -240,6 +264,8 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     SptKScene kk = *k;
     kk.spp = (uint32_t)spp;
     kk.max_depth = (uint32_t)depth;
+    kk.rec = kk.prog ? (float *)malloc((size_t)N * SPT_GR_N * sizeof(float)) : NULL;
+    ok = ok && (!kk.prog || kk.rec);
     if (ok) {
 #pragma omp parallel for
         for (long i = 0; i < (long)N; i++) spt_k_raygen(&kk, (uint32_t)i, P, rays);
@@ -247,6 +273,10 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     /* iterate until every pixel has traced all its samples (path regeneration) */
     for (long alive = 1; ok && alive;) {
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
+        if (kk.prog) {
+#pragma omp parallel for schedule(dynamic, 1024)
+            for (long i = 0; i < (long)N; i++) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
+        }
 #pragma omp parallel for
         for (long i = 0; i < (long)N; i++)
             spt_k_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands, prim_mat);
@@ -256,8 +286,18 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         for (long i = 0; i < (long)N; i++)
             alive += spt_k_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
     }
-    free(P); free(S); free(rays); free(srays); free(hits); free(occ);
+    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec);
     return ok;
+}
+
+static int host_graph(SptRenderer *r, const SptKHost *kh, uint32_t n, const SptPath *P, const SptRay *rays,
+                      const SptHit *hits, float *rec) {
+    SptKScene k = kh->k;
+    (void)r;
+    k.rec = rec;
+#pragma omp parallel for schedule(dynamic, 1024)
+    for (long i = 0; i < (long)n; i++) spt_k_graph(&k, (uint32_t)i, P, rays, hits);
+    return 1;
 }
 
 static void host_destroy(SptRenderer *r) {
@@ -272,6 +312,7 @@ SptRenderer *spt_renderer_host(SptTracer *tr) {
     if (!h) { tr->destroy(tr); return NULL; }
     h->base.render = host_render;
     h->base.destroy = host_destroy;
+    h->base.graph = host_graph;
     h->base.name = tr->name;
     h->tr = tr;
     return &h->base;

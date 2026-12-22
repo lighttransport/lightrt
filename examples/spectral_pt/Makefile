@@ -18,8 +18,8 @@ TINYOBJ  ?= ../../../tinyobjloader
 TINYEXR  ?= ../mtlxrender/deps/tinyexr
 
 BUILD = build$(if $(CUDA),-cuda,)$(if $(VK),-vk,)
-DEFS  = -DTOBJ_ENABLE_FILE_IO -DEXR_NO_ZSTD $(if $(CUDA),-DSPT_HAVE_CUDA,) $(if $(VK),-DSPT_HAVE_VK,)
-INC   = -I. -I$(LIGHTRT) -I$(TINYOBJ)/src -I$(TINYEXR)/include
+DEFS  = -D_POSIX_C_SOURCE=200809L -DTINYGLTF3_ENABLE_FS -DTOBJ_ENABLE_FILE_IO -DEXR_NO_ZSTD $(if $(CUDA),-DSPT_HAVE_CUDA,) $(if $(VK),-DSPT_HAVE_VK,)
+INC   = -I. -I$(LIGHTRT) -I../mtlxrender -I../mtlxrender/deps -I$(TINYOBJ)/src -I$(TINYEXR)/include
 OPT  ?= -O2
 CFLAGS = -std=c11 $(OPT) -fopenmp $(DEFS) $(INC)
 WARN   = -Wall -Wextra
@@ -27,14 +27,19 @@ LDLIBS = -lm $(if $(VK),-ldl,)
 # with CUDA, nvcc links so that its own cudart is used
 LINK   = $(if $(CUDA),$(NVCC) -Xcompiler -fopenmp,$(CC) -fopenmp)
 
-APP = main.c spt_scene.c spt_tracer.c spt_host.c $(if $(VK),spt_vk.c,)
+APP = main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c $(if $(VK),spt_vk.c,)
 TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(TINYOBJ)/src/tiny_obj_c.c $(TINYOBJ)/src/tobj_tess.c $(TINYOBJ)/src/tobj_spectral.c \
       $(wildcard $(TINYEXR)/src/*.c) \
       $(if $(VK),$(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_subd.c,)
+# MaterialX documents, geometry and images are read by mtlxrender's sources
+MTLX = $(addprefix ../mtlxrender/,mtlx_doc.c mtlx_xml.c mtlx_eval.c texture.c color.c gltf_load.c mesh_build.c \
+         obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c third_party_impl.c \
+         deps/tiny_gltf_v3.c)
 # with VK, spt_vk.c includes lightrt_c_vk.c (for its internal helpers), which
 # calls into lightrt_c_subd.c
 
+TP += $(MTLX)
 APP_O = $(patsubst %.c,$(BUILD)/%.o,$(APP))
 TP_O  = $(patsubst %.c,$(BUILD)/tp/%.o,$(notdir $(TP)))
 CU_O  = $(if $(CUDA),$(BUILD)/lightrt_c_cuda.o $(BUILD)/spt_cuda.o,)
@@ -44,7 +49,7 @@ vpath %.c $(sort $(dir $(TP)))
 $(BUILD)/spectral_pt: $(APP_O) $(TP_O) $(CU_O)
 	$(LINK) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/%.o: %.c spt.h spt_kernel.h | $(BUILD)/tp
+$(BUILD)/%.o: %.c spt.h spt_kernel.h spt_graph.h spt_graph_ops.h spt_graph_build.h | $(BUILD)/tp
 	$(CC) $(CFLAGS) $(WARN) -c $< -o $@
 
 $(BUILD)/tp/%.o: %.c | $(BUILD)/tp
@@ -53,7 +58,7 @@ $(BUILD)/tp/%.o: %.c | $(BUILD)/tp
 $(BUILD)/lightrt_c_cuda.o: $(LIGHTRT)/lightrt_c_cuda.cu | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -I$(LIGHTRT) -c $< -o $@
 
-$(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt.h | $(BUILD)/tp
+$(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt_graph.h spt_graph_ops.h spt.h | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -DSPT_HAVE_CUDA $(INC) -c $< -o $@
 
 $(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h vk/spt_shade_lb.spv.h | $(BUILD)/tp

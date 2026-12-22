@@ -130,6 +130,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                      float *bands, int32_t *prim_mat) {
     VkRenderer *v = (VkRenderer *)rr;
     lrt_vk_engine *e = v->e;
+    if (kh->nprog) {
+        fprintf(stderr, "vk: graph materials run on the cpu backend only\n");
+        return 0;
+    }
     const uint32_t N = kh->k.w * kh->k.h;
     int ok = 1;
 

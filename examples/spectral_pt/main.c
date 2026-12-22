@@ -24,6 +24,7 @@
 
 #include "exr.h"
 #include "spt.h"
+#include "spt_mtlx.h"
 
 #define SP_YBAR_INTEGRAL 106.856639f /* integral of ybar over 380-780 nm */
 #define NBANDS SPT_NBANDS
@@ -761,7 +762,7 @@ static int check_lb(void) {
             float l3[3] = {lam[0], disp ? lam[0] : lam[1], disp ? lam[0] : lam[2]}, k3[3] = {c->kd, c->kd, c->kd};
             const float ns[3] = {0, 1, 0};
             SptLb lb0;
-            spt_lb_init(c->p, k3, l3, ns, dir, &lb0);
+            spt_lb_init(c->p, NULL, disp, k3, l3, ns, dir, &lb0);
             /* quadrature in the tangent plane, polar around the mirror direction */
             double q[2][3] = {{0}}, alb[3] = {0};
             const double x0 = -lb0.v.x, y0 = -lb0.v.y;
@@ -936,6 +937,10 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
     if (argc == 2 && strcmp(argv[1], "--check-swap") == 0) return check_swap();
     if (argc == 2 && strcmp(argv[1], "--check-lb") == 0) return check_lb();
+    if (argc >= 2 && strcmp(argv[1], "--check-nodes") == 0)
+        return spt_check_nodes(argc > 2 ? argv[2] : "cpu", argc > 3 ? argv[3] : NULL);
+    if (argc >= 4 && strcmp(argv[1], "--check-graph") == 0)
+        return spt_check_graph(argv[2], argv[3], argc > 4 ? argv[4] : "cpu", argc > 5 ? argv[5] : NULL);
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
         double tol = 1e-2;
         if (argc == 5) {
@@ -950,12 +955,13 @@ int main(int argc, char **argv) {
     }
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0;
-    const char *envfile = NULL, *rgbref = NULL;
+    const char *mtlx = NULL, *envfile = NULL, *rgbref = NULL;
     Opts o = {640, 400, 16, 8, 1u, 1.0f, 0.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         int more = i + 1 < argc;
         if (!strcmp(a, "--cam") && more) camfile = argv[++i];
+        else if (!strcmp(a, "--mtlx") && more) mtlx = argv[++i];
         else if (!strcmp(a, "--backend") && more) backend = argv[++i];
         else if (!strcmp(a, "--spp") && more) o.spp = atoi(argv[++i]);
         else if (!strcmp(a, "--w") && more) o.w = atoi(argv[++i]);
@@ -978,12 +984,15 @@ int main(int argc, char **argv) {
     if (!obj || o.w <= 0 || o.h <= 0 || o.spp <= 0 || o.depth <= 0) {
         fprintf(stderr,
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
+                "       spectral_pt scene.glb|.gltf|.obj --mtlx materials.mtlx ...\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
                 "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
-                "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n");
+                "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n"
+                "       spectral_pt --check-nodes [backend [dump]]\n"
+                "       spectral_pt --check-graph geometry materials.mtlx [backend [dump]]\n");
         return 2;
     }
     char cambuf[4096];
@@ -1001,7 +1010,8 @@ int main(int argc, char **argv) {
 
     SptScene scene;
     char err[512] = "";
-    if (!spt_scene_load(obj, &scene, err, sizeof err)) {
+    if (!(mtlx ? spt_scene_load_mtlx(obj, mtlx, &scene, err, sizeof err)
+               : spt_scene_load(obj, &scene, err, sizeof err))) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
     }

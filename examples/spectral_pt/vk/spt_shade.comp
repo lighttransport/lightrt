@@ -46,7 +46,7 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define tri_light(i)  SF[SU[5] + (i)]
 #define cmf(i)        SF[SU[6] + (i)]
 #define mat(i)        SU[SU[7] + (i)]
-#define mats(i)       SU[SU[8] + (i)]   // 20 words / material (SptMatK)
+#define mats(i)       SU[SU[8] + (i)]   // 24 words / material (SptMatK)
 #define matf(i)       uintBitsToFloat(mats(i))
 #define light_tris(i) SU[SU[9] + (i)]
 #define ENV_OFF  SU[10]
@@ -498,7 +498,7 @@ void shade(uint i) {
     vec3 n_ex = vec3(0.0), ns_ex = vec3(0.0);
     vec4 bt = vec4(0.0);
     if (P[i].medium != 0u) {
-        uint mm = (P[i].medium - 1u) * 20u;
+        uint mm = (P[i].medium - 1u) * 24u;
         bool scatter = prim == NO_HIT;
         float dist = scatter ? rtmax : ht;
         vec4 st, ss, tr;
@@ -585,7 +585,7 @@ void shade(uint i) {
         return;
     }
     uint tri = prim;
-    uint mi = mat(tri), mb = mi * 20u;
+    uint mi = mat(tri), mb = mi * 24u;
     if (depth == 0u && pass_ == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
     Surf sp = surf(tri, hu, hv);
     vec3 ng = safe_normalize(sp.ng);
@@ -791,7 +791,7 @@ void shade(uint i) {
         float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
         float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
         if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
-            uint lb = mat(lt) * 20u;
+            uint lb = mat(lt) * 24u;
             float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
             float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
             nee_pdf = pl;

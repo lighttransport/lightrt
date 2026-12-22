@@ -24,6 +24,10 @@ void texcache_free(TextureCache *tc);
  * `srgb` selects sRGB->linear decode for this logical use of the file. */
 int texcache_get(TextureCache *tc, const char *rel_path, int srgb);
 
+/* The decoded 8-bit pixels of a loaded texture (row 0 on top, comp channels),
+ * owned by the cache; NULL for id < 0. */
+const unsigned char *texcache_pixels(const TextureCache *tc, int id, int *w, int *h, int *comp);
+
 /* Build a round-up box-filtered mip pyramid in linear RGBA. Call before the
  * cache is frozen/rendered. Returns 1 on success (including an existing chain). */
 int texcache_build_mips(TextureCache *tc, int id);

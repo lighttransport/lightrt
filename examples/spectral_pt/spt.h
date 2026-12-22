@@ -35,6 +35,14 @@ typedef struct SptMaterial {
     float rough; /* Pr of a medium: GGX alpha = Pr^2 for its outer reflection */
     int has_lb;             /* LightBSDF surface (lb_* keys); base colour kd */
     float lb[SPT_LB_N];
+    /* graph program (spt_graph_build.h), code NULL if none; then rec0, not lb,
+     * holds the parameters that do not vary */
+    uint32_t *code;         /* ncode instructions of 4 words */
+    float *consts;          /* nconst vec4 */
+    float *tabs;            /* ntab floats: spectra of SPT_NB bins */
+    size_t ncode, nconst, ntab;
+    uint32_t g_flags;
+    float rec0[SPT_GR_N];
 } SptMaterial;
 
 typedef struct SptScene {
@@ -52,6 +60,8 @@ typedef struct SptScene {
     float *light_pmf;   /* probability of choosing light i */
     size_t nlights;
     float *tri_light_index; /* ntris: index into light arrays, -1 if none */
+    uint32_t *texels;       /* images of graph programs, after 256 words of sRGB decoding */
+    size_t ntexels;
     /* environment (sky) and sun, from an .env file (spt_env_load) */
     SptTexture env;         /* lat-long, data NULL if none */
     SptTexture sun;         /* 1x1 spectral radiance, data NULL if none */
@@ -64,6 +74,11 @@ typedef struct SptCamera {
 } SptCamera;
 
 int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen);
+/* A .glb, .gltf or .obj whose materials come from a MaterialX document, bound
+ * to geometry names as mtlxrender does (spt_mtlx.c). */
+int spt_scene_load_mtlx(const char *geom_path, const char *mtlx_path, SptScene *out, char *err, size_t errlen);
+/* Emitter table and BVH, once verts, mat and mats are set. */
+int spt_scene_finish(SptScene *out, char *err, size_t errlen);
 void spt_scene_free(SptScene *s);
 int spt_camera_load(const char *path, SptCamera *cam);
 /* Reads an .env file (envmap <exr>, sun <exr>, sun_constant <spectrum>, sun_dir x y z,
@@ -92,7 +107,9 @@ typedef struct SptKHost {
     SptMatK *mats;
     float *tex;
     float *env_cdf;   /* env.w * env.h + 1 cumulative weights, or NULL */
+    uint32_t *prog;   /* instructions of all graph programs */
     float cmf[SPT_NB * 3];
+    size_t nprog, ntexels; /* words */
     size_t ntris, nmats, ntex, nlights, env_n;
 } SptKHost;
 
@@ -108,6 +125,10 @@ struct SptRenderer {
     int (*render)(SptRenderer *, const SptKHost *, int spp, int depth, float *xyz,
                   float *bands, int32_t *prim_mat);
     void (*destroy)(SptRenderer *);
+    /* Only the graph pass, on n given paths, rays and hits (n <= w * h of the
+     * SptKHost): rec gets SPT_GR_N floats each. For the checks. */
+    int (*graph)(SptRenderer *, const SptKHost *, uint32_t n, const SptPath *, const SptRay *, const SptHit *,
+                 float *rec);
     const char *name;
 };
 /* Host shading over any tracer (cpu, cuda-trace, vk-trace); takes ownership. */

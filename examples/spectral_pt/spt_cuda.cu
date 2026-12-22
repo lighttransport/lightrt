@@ -59,6 +59,10 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
 
 int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
                 float *bands, int32_t *prim_mat) {
+    if (kh->nprog) {
+        fprintf(stderr, "cuda: graph materials run on the cpu backend only\n");
+        return 0;
+    }
     CudaRenderer *c = (CudaRenderer *)rr;
     cudaStream_t st = (cudaStream_t)lrt_cuda_engine_stream_(c->e);
     const uint32_t N = kh->k.w * kh->k.h;

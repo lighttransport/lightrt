@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "exr.h"
+#include "spt_graph_build.h"
 #include "tiny_obj_c.h"
 #include "tobj_spectral.h"
 
@@ -105,9 +106,61 @@ static float tex_mean(const SptTexture *t) {
     return (float)(acc / (double)n);
 }
 
+int spt_scene_finish(SptScene *out, char *err, size_t errlen) {
+    const size_t ntris = out->ntris;
+    /* emitters, sampled by area * mean radiance */
+    out->tri_light_index = (float *)malloc(ntris * sizeof(float));
+    size_t nl = 0;
+    for (size_t i = 0; i < ntris; i++) nl += out->mats[out->mat[i]].emissive;
+    out->nlights = nl;
+    out->light_tris = (uint32_t *)malloc((nl ? nl : 1) * sizeof(uint32_t));
+    out->light_cdf = (float *)malloc((nl ? nl : 1) * sizeof(float));
+    out->light_pmf = (float *)malloc((nl ? nl : 1) * sizeof(float));
+    double total = 0.0;
+    size_t l = 0;
+    for (size_t i = 0; i < ntris; i++) {
+        out->tri_light_index[i] = -1.0f;
+        const SptMaterial *m = &out->mats[out->mat[i]];
+        if (!m->emissive) continue;
+        const float *p = out->verts + i * 9;
+        float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]};
+        float e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
+        float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2],
+              cz = e1[0] * e2[1] - e1[1] * e2[0];
+        double w = 0.5 * sqrt((double)(cx * cx + cy * cy + cz * cz)) * tex_mean(&m->ke);
+        out->light_tris[l] = (uint32_t)i;
+        out->light_pmf[l] = (float)w;
+        out->tri_light_index[i] = (float)l;
+        total += w;
+        l++;
+    }
+    double acc = 0.0;
+    for (size_t i = 0; i < nl; i++) {
+        out->light_pmf[i] = (float)(out->light_pmf[i] / total);
+        acc += out->light_pmf[i];
+        out->light_cdf[i] = (float)acc;
+    }
+    if (nl) out->light_cdf[nl - 1] = 1.0f;
+
+    lrt_tri_build_options opt;
+    memset(&opt, 0, sizeof opt);
+    opt.quality = LRT_TRI_BUILD_DEFAULT;
+    opt.layout = LRT_TRI_LAYOUT_BVH4; /* serializable: CUDA / Vulkan upload */
+    lrt_result r = LRT_RESULT_OK;
+    out->bvh = lrt_tri_scene_build(out->verts, ntris, &opt, &r);
+    if (!out->bvh) {
+        snprintf(err, errlen, "BVH build failed (%d)", (int)r);
+        spt_scene_free(out);
+        return 0;
+    }
+    return 1;
+}
+
 /* lb_* keys: an opaque spectral LightBSDF whose base colour is the material's
- * Kd spectrum. Lengths in nm. Returns 0 with a message on a bad key or value. */
-static int lb_parse(const tobj_material *m, SptMaterial *d, char *err, size_t errlen) {
+ * Kd spectrum. Lengths in nm. map_lb_* names an image whose first channel is
+ * multiplied by the lb_* value if that is given; map_lb_normal is a normal map.
+ * Returns 0 with a message on a bad key or value. */
+static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *err, size_t errlen) {
     static const struct { const char *key; int at, n; float lo, hi; } K[] = {
         {"lb_metalness", SPT_LB_METAL, 1, 0, 1}, {"lb_roughness", SPT_LB_ROUGH, 1, 0, 1},
         {"lb_specular", SPT_LB_SPEC, 1, 0, 1}, {"lb_ior", SPT_LB_IOR, 1, 1, 3},
@@ -121,11 +174,14 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, char *err, size_t er
         {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1}};
     enum { NK = sizeof K / sizeof K[0] };
     float *v = d->lb;
+    unsigned given = 0u;
+    int maps = 0;
     v[SPT_LB_ROUGH] = 0.3f; v[SPT_LB_SPEC] = 1.0f; v[SPT_LB_IOR] = 1.5f; v[SPT_LB_COAT_IOR] = 1.6f;
     v[SPT_LB_WAVE + 1] = 27.0f; v[SPT_LB_WAVE + 2] = 1000.0f; /* lightbsdf_wave_surface's defaults */
     v[SPT_LB_WAVE + 4] = 20.0f; v[SPT_LB_WAVE + 5] = 1000.0f;
     for (size_t i = 0; i < m->num_unknown_params; i++) {
         const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
+        if (key && !strncmp(key, "map_lb_", 7)) { maps = 1; continue; }
         if (!key || strncmp(key, "lb_", 3) != 0) continue;
         int k = 0;
         while (k < NK && strcmp(key, K[k].key) != 0) k++;
@@ -137,6 +193,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, char *err, size_t er
             v[K[k].at + j] = x;
             p = end;
         }
+        if (k < NK) given |= 1u << k;
         if (ok) ok = p[strspn(p, " \t\r")] == '\0';
         if (!ok) {
             snprintf(err, errlen, "material %s: %s %s", d->name, k < NK ? "bad value for" : "unknown key", key);
@@ -148,6 +205,27 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, char *err, size_t er
         (v[SPT_LB_WAVE + 3] > 0.0f && (v[SPT_LB_METAL] != 0.0f || !(v[SPT_LB_COAT] > 0.0f))))
         fprintf(stderr, "warning: material %s: lb_wave needs lb_metalness 1 and no coat, lb_coat_wave "
                 "lb_metalness 0 and a coat; ignored\n", d->name);
+    if (!maps) return 1;
+    spt_graph_begin(g, NULL);
+    memset(d->rec0, 0, sizeof d->rec0);
+    memcpy(d->rec0, v, sizeof d->lb);
+    d->rec0[SPT_GR_BASEW] = 1.0f;
+    for (int c = 0; c < 3; c++) d->rec0[SPT_GR_COATC + c] = 1.0f;
+    for (size_t i = 0; i < m->num_unknown_params; i++) {
+        const char *key = m->unknown_params[i].key;
+        char file[1024], why[400] = "unknown key";
+        if (!key || strncmp(key, "map_lb_", 7)) continue;
+        snprintf(file, sizeof file, "%s", m->unknown_params[i].value ? m->unknown_params[i].value : "");
+        for (size_t n = strlen(file); n && strchr(" \t\r", file[n - 1]); n--) file[n - 1] = '\0';
+        int k = 0, ok = 0;
+        while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1)) k++;
+        if (!strcmp(key, "map_lb_normal")) ok = spt_graph_map_normal(g, file, why, sizeof why);
+        else if (k < NK)
+            ok = spt_graph_map(g, file, K[k].at, given >> k & 1u ? v[K[k].at] : 1.0f, K[k].lo, K[k].hi, why, sizeof why);
+        if (!ok) { snprintf(err, errlen, "material %s: %s: %.300s", d->name, key, why); return 0; }
+    }
+    if (!spt_graph_finish(g, d, err, errlen)) return 0;
+    d->g_flags |= SPT_GF_KD;
     return 1;
 }
 
@@ -176,6 +254,8 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
     out->nmats = sc.num_materials + 1;
     out->mats = (SptMaterial *)calloc(out->nmats, sizeof(SptMaterial));
     int ok = out->mats != NULL;
+    TextureCache *images = texcache_create(dir[0] ? dir : ".");
+    SptGraph *graph = NULL;
     for (size_t i = 0; ok && i < sc.num_materials; i++) {
         const tobj_material *m = &sc.materials[i];
         SptMaterial *d = &out->mats[i];
@@ -225,13 +305,16 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
                 ok = 0;
             }
         }
-        if (ok) ok = lb_parse(m, d, err, errlen);
+        if (ok && !graph) graph = spt_graph_new(out, images);
+        if (ok) ok = lb_parse(m, d, graph, err, errlen);
         if (ok && d->has_lb && d->sss) {
             snprintf(err, errlen, "material %s: lb_* and sss_* keys cannot be combined", d->name);
             ok = 0;
         }
         tobj_spectral_material_free(&sm);
     }
+    spt_graph_free(graph);
+    texcache_free(images);
     if (ok) {
         SptMaterial *d = &out->mats[out->nmats - 1];
         float grey[3] = {0.5f, 0.5f, 0.5f};
@@ -299,52 +382,7 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
         return 0;
     }
 
-    /* emitters, sampled by area * mean radiance */
-    out->tri_light_index = (float *)malloc(ntris * sizeof(float));
-    size_t nl = 0;
-    for (size_t i = 0; i < ntris; i++) nl += out->mats[out->mat[i]].emissive;
-    out->nlights = nl;
-    out->light_tris = (uint32_t *)malloc((nl ? nl : 1) * sizeof(uint32_t));
-    out->light_cdf = (float *)malloc((nl ? nl : 1) * sizeof(float));
-    out->light_pmf = (float *)malloc((nl ? nl : 1) * sizeof(float));
-    double total = 0.0;
-    size_t l = 0;
-    for (size_t i = 0; i < ntris; i++) {
-        out->tri_light_index[i] = -1.0f;
-        const SptMaterial *m = &out->mats[out->mat[i]];
-        if (!m->emissive) continue;
-        const float *p = out->verts + i * 9;
-        float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]};
-        float e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
-        float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2],
-              cz = e1[0] * e2[1] - e1[1] * e2[0];
-        double w = 0.5 * sqrt((double)(cx * cx + cy * cy + cz * cz)) * tex_mean(&m->ke);
-        out->light_tris[l] = (uint32_t)i;
-        out->light_pmf[l] = (float)w;
-        out->tri_light_index[i] = (float)l;
-        total += w;
-        l++;
-    }
-    double acc = 0.0;
-    for (size_t i = 0; i < nl; i++) {
-        out->light_pmf[i] = (float)(out->light_pmf[i] / total);
-        acc += out->light_pmf[i];
-        out->light_cdf[i] = (float)acc;
-    }
-    if (nl) out->light_cdf[nl - 1] = 1.0f;
-
-    lrt_tri_build_options opt;
-    memset(&opt, 0, sizeof opt);
-    opt.quality = LRT_TRI_BUILD_DEFAULT;
-    opt.layout = LRT_TRI_LAYOUT_BVH4; /* serializable: CUDA / Vulkan upload */
-    lrt_result r = LRT_RESULT_OK;
-    out->bvh = lrt_tri_scene_build(out->verts, ntris, &opt, &r);
-    if (!out->bvh) {
-        snprintf(err, errlen, "BVH build failed (%d)", (int)r);
-        spt_scene_free(out);
-        return 0;
-    }
-    return 1;
+    return spt_scene_finish(out, err, errlen);
 }
 
 int spt_env_load(const char *path, SptScene *s, char *err, size_t errlen) {
@@ -425,6 +463,9 @@ void spt_scene_free(SptScene *s) {
         free(s->mats[i].sigma_s.data);
         free(s->mats[i].boundary_t.data);
         free(s->mats[i].boundary_r.data);
+        free(s->mats[i].code);
+        free(s->mats[i].consts);
+        free(s->mats[i].tabs);
     }
     free(s->mats);
     free(s->verts);
@@ -435,6 +476,7 @@ void spt_scene_free(SptScene *s) {
     free(s->light_cdf);
     free(s->light_pmf);
     free(s->tri_light_index);
+    free(s->texels);
     memset(s, 0, sizeof *s);
 }
 

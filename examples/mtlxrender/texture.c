@@ -109,6 +109,13 @@ int texcache_get(TextureCache *tc, const char *rel_path, int srgb) {
     return texcache_add(tc, rel_path, srgb, px, w, h, comp);
 }
 
+const unsigned char *texcache_pixels(const TextureCache *tc, int id, int *w, int *h, int *comp) {
+    if (id < 0 || id >= tc->ntex) return NULL;
+    const Texture *t = &tc->tex[id];
+    *w = t->w; *h = t->h; *comp = t->comp;
+    return t->pixels;
+}
+
 static int udim_path(const char *pattern, float u, float v, char *path,
                      size_t path_size) {
     const char *token = strstr(pattern, "<UDIM>");
