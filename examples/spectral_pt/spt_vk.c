@@ -11,6 +11,7 @@
 
 #include "spt.h"
 #include "vk/spt_shade.spv.h"
+#include "vk/spt_shade_lb.spv.h"
 
 #define SHADE_BINDINGS 12
 
@@ -172,7 +173,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
     size_t blocks_bytes = (size_t)h->block_count * h->block_stride;
     VkDeviceSize sizes[B_COUNT] = {
-        nodes_bytes, blocks_bytes, nwv ? (VkDeviceSize)nwv * 36u : 4u,
+        nodes_bytes ? nodes_bytes : 4u, blocks_bytes, nwv ? (VkDeviceSize)nwv * 36u : 4u,
         nf * sizeof(float), nu * sizeof(uint32_t),
         (VkDeviceSize)N * sizeof(SptPath), (VkDeviceSize)N * sizeof(SptRay),
         (VkDeviceSize)N * sizeof(SptHit), (VkDeviceSize)N * sizeof(SptRay),
@@ -182,7 +183,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
      * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
-    const void *src[B_COUNT] = {(const char *)blob + h->node_offset,
+    const void *src[B_COUNT] = {nodes_bytes ? (const char *)blob + h->node_offset
+                                            : (const char *)&zero, /* a one-leaf BVH has no nodes */
                                 (const char *)blob + h->block_offset,
                                 nwv ? wv : (const void *)&zero, sf, su};
     for (int i = 0; ok && i < B_COUNT; i++) {
@@ -253,8 +255,12 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
      * every dispatch behind a compute-to-compute barrier); the last resolve
      * of a chunk counts the pixels still tracing, read back after the submit.
      * The first submit also does raygen. Push constants are captured at record
-     * time. A chunk is short, so the driver's watchdog is not a concern. */
+     * time. The driver's watchdog bounds the length of a submit; the LightBSDF
+     * shader takes about 30 ns per pixel and iteration on an RTX 3070, so its
+     * chunks shrink with the image to stay near half a second. */
     enum { CHUNK = 64 };
+    int chunk_n = CHUNK;
+    if (kh->k.lb && (uint64_t)N * CHUNK > 1u << 24) chunk_n = N < 1u << 24 ? (int)((1u << 24) / N) : 1;
     sp.spp = (uint32_t)spp;
     sp.max_depth = (uint32_t)depth;
     sp.write_pm = prim_mat != NULL;
@@ -274,12 +280,12 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
             sp.mode = 0;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 0);
         }
-        for (int it = 0; it < CHUNK; it++) {
+        for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             sp.mode = 1;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
-            sp.mode = it == CHUNK - 1 ? 3 : 2;
+            sp.mode = it == chunk_n - 1 ? 3 : 2;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
         }
         uint32_t alive = 0;
@@ -316,7 +322,10 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
     if (!e) return NULL;
     VkRenderer *v = (VkRenderer *)calloc(1, sizeof *v);
-    if (!v || !vk_pipeline_build(e, spt_shade_spv, sizeof spt_shade_spv, SHADE_BINDINGS, NULL,
+    int lb = 0; /* LightBSDF surfaces need the larger shader */
+    for (size_t i = 0; i < s->nmats; i++) lb |= s->mats[i].has_lb;
+    if (!v || !vk_pipeline_build(e, lb ? spt_shade_lb_spv : spt_shade_spv,
+                                 lb ? sizeof spt_shade_lb_spv : sizeof spt_shade_spv, SHADE_BINDINGS, NULL,
                                  (uint32_t)sizeof(ShadePush), NULL, &v->shade)) {
         if (v) fprintf(stderr, "vk: shade pipeline: %s\n", lrt_vk_engine_last_error(e));
         free(v);

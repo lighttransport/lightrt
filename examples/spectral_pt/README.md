@@ -44,12 +44,12 @@ With `cuda` and `vk` the path state, rays, hits and accumulators stay in
 device memory for the whole render (device-local on Vulkan); only the final
 accumulators are read back. `spt_vk.c` includes `lightrt_c_vk.c`, as LightRT's
 own Vulkan tests do, to use its buffer and pipeline helpers and its
-`trace_bvh` pipeline. The whole render (per pass, raygen plus four dispatches
-per bounce, separated by compute barriers) is one command buffer and one
-submit. On a GPU that also drives a display, a long render can exceed the
-driver's watchdog; render fewer samples per run there.
-The SPIR-V is committed (`vk/spt_shade.spv.h`); after editing the shader run
-`vk/compile.sh` (needs `glslc`).
+`trace_bvh` pipeline. Each submit holds at most 64 iterations (four dispatches
+each, separated by compute barriers), and fewer for large images with LightBSDF
+surfaces, to stay clear of the driver's watchdog.
+The SPIR-V is committed (`vk/spt_shade.spv.h`, and `vk/spt_shade_lb.spv.h` for
+scenes with LightBSDF surfaces); after editing the shader run `vk/compile.sh`
+(needs `glslc`).
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`
@@ -214,6 +214,40 @@ split into per-texel materials (`uv_inline/`).
 The scan splits its UVs at seams, so the generator keeps one UV per triangle
 corner and subdivides them linearly. A dark line where the neck's UV island
 ends is the map's own background showing through.
+
+## LightBSDF surfaces
+
+A material with any `lb_*` key is an opaque spectral LightBSDF
+(`../mtlxrender/lightbsdf_spectral.h`, with the diffraction lobes of
+`lightbsdf_wave.h`) on every backend. Its base colour is the material's `Kd`
+spectrum or map; the other parameters are constants:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `lb_metalness`, `lb_roughness`, `lb_specular`, `lb_ior` | 0, 0.3, 1, 1.5 | base and its dielectric highlight |
+| `lb_coat`, `lb_coat_roughness`, `lb_coat_ior` | 0, 0, 1.6 | clear coat |
+| `lb_ior_sellmeier`, `lb_coat_ior_sellmeier` | off | dispersion: B1 B2 B3 C1 C2 C3 (µm²) |
+| `lb_wave`, `lb_wave_height`, `lb_wave_length` | 0, 27, 1000 | diffraction of an uncoated pure metal: weight, RMS height and correlation length (nm) |
+| `lb_coat_wave`, `lb_coat_wave_height`, `lb_coat_wave_length` | 0, 20, 1000 | the same for a coat on a non-metal |
+| `lb_wave_all_orders` | 0 | 1: all scattering orders |
+
+```
+newmtl etched
+Kd_spectral 380 400 0.55 0.95
+lb_metalness 1
+lb_wave 1
+lb_wave_height 120
+lb_wave_length 3000
+lb_wave_all_orders 1
+```
+
+In a scene with such a material every path carries three wavelengths instead of
+four, and one after it meets a dispersive surface. The mirror part of a
+diffracting surface is a delta lobe that only bounce rays find, including the
+sun's disc. Glass, fluorescence and LightBSDF's skin diffusion are not
+supported; `sss_*` keys cannot be combined with `lb_*`. A 512×512 image with 64
+samples of an all-orders metal takes 1.5 s on Vulkan (RTX 3070) and 13.8 s on
+a 32-thread CPU.
 
 ## Shading normals
 
@@ -457,6 +491,18 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     only scatters back with a tiny sun and swaps view and light, for α 0, 0.1
     and 0.3 and six pairs of angles. The results agree to 0.01 %. The Lambertian
     exit used before differed by up to 93 % (cos 0.98 against 0.12).
+16. LightBSDF vertex: `spectral_pt --check-lb` runs `spt_k_shade` on one vertex
+    under a varying sky for ten materials and three angles. The light-sampled
+    part and the bounce part must each match direct integration, the albedo
+    must not exceed 1, and the sun must appear in a mirror. Worst error 0.13 %.
+    Reusing a random number, giving the mirror a MIS weight, or missing the sun
+    each makes it fail.
+17. LightBSDF images: `scripts/check_lb_mtlx.py` renders eight materials between
+    a bright and a dark wall here and with `mtlxrender --spectral` (set
+    `MTLXRENDER`). 16×16-pixel blocks agree within 0.75 % RMS at 256 samples
+    and the means within 0.03 % (tolerance 1 % RMS).
+18. The same materials under an area light, a sky map and a sun in a mirror
+    direction, CUDA and Vulkan against the CPU (rel RMSE < 1e-2).
 
 ## Vulkan validation
 

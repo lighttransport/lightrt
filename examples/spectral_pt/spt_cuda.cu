@@ -24,11 +24,11 @@ __global__ void k_raygen(SptKScene s, SptPath *P, SptRay *rays) {
     if (i < s.w * s.h) spt_k_raygen(&s, i, P, rays);
 }
 
-__global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays, const SptHit *hits,
+template <int LB> __global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays, const SptHit *hits,
                         SptRay *srays, SptShadow *S, float *xyz, float *bands,
                         int32_t *prim_mat) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h) spt_k_shade(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat);
+    if (i < s.w * s.h) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
 }
 
 /* count: pixels with a path still to trace */
@@ -128,7 +128,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         const bool count = it % 32u == 31u;
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
-        k_shade<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        else k_shade<0><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
              (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));
         if (!ok) break;

@@ -27,6 +27,7 @@
 
 #define SP_YBAR_INTEGRAL 106.856639f /* integral of ybar over 380-780 nm */
 #define NBANDS SPT_NBANDS
+#define PI_D 3.14159265358979323846
 
 typedef struct {
     int w, h, spp, depth;
@@ -699,6 +700,197 @@ static int check_exit(void) {
     return ok ? 0 : 1;
 }
 
+/* LightBSDF surfaces: one vertex under a varying sky, through spt_k_shade. The
+ * light-sampled part (with its MIS weight) and the bounce part (continuous and
+ * mirror) must each match direct integration of the BSDF, and the albedo must
+ * not exceed 1. The sun seen in a mirror is checked against its radiance. */
+typedef struct { const char *name; float p[SPT_LB_N], kd; } LbCase;
+static const LbCase lb_cases[] = {
+    /* metal rough spec ior  B            C            coat rough ior  B            C            wave: metal, coat, orders */
+    {"rough metal", {1, .5f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 0,20,1000, 0}, .8f},
+    {"polished metal", {1, .1f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 0,20,1000, 0}, .8f},
+    {"plastic", {0, .4f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 0,20,1000, 0}, .6f},
+    {"coated diffuse", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 0,20,1000, 0}, .6f},
+    {"dispersive coat", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .3f, 1.6f,
+        1.03961212f,.231792344f,1.01046945f, .00600069867f,.0200179144f,103.560653f, 0,27,1000, 0,20,1000, 0}, .6f},
+    {"wave metal", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 1,27,2000, 0,20,1000, 0}, .9f},
+    {"wave metal, all orders", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 1,100,2000, 0,20,1000, 1}, .9f},
+    {"half wave metal", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, .5f,60,1500, 0,20,1000, 1}, .9f},
+    {"wave coat", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,30,2000, 0}, .6f},
+    {"wave coat, all orders", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,100,2000, 1}, .6f}};
+
+static int check_lb(void) {
+    enum { N = 1 << 20, EW = 8, EH = 4, OFF_ENV = 2 * SPT_NB, NR = 900, NA = 360, NQ = NR * NA };
+    static float verts[9] = {-1, 0, -1, -1, 0, 3, 3, 0, -1}, uvs[6], nrm[9], cmf[SPT_NB * 3]; /* normal +y */
+    static float tex[(2 + EW * EH) * SPT_NB + SPT_LB_N], cdf[EW * EH + 1];
+    static uint32_t mat[1];
+    static float tri_light[1] = {-1.0f};
+    const int lb_off = (2 + EW * EH) * SPT_NB;
+    double tot = 0.0, pre[EW * EH + 1] = {0.0};
+    for (int i = 0; i < EW * EH; i++) {
+        float v = 0.5f + (float)((i * 7) % 11) * 0.1f;
+        for (int b = 0; b < SPT_NB; b++) tex[OFF_ENV + i * SPT_NB + b] = v;
+        int y = i / EW;
+        tot += v * (cos(PI_D * y / EH) - cos(PI_D * (y + 1) / EH));
+        pre[i + 1] = tot;
+    }
+    for (int i = 0; i <= EW * EH; i++) cdf[i] = (float)(pre[i] / tot);
+    for (int b = 0; b < SPT_NB; b++) tex[SPT_NB + b] = 1000.0f; /* sun */
+    const double cvs[3] = {0.95, 0.5, 0.15};
+    const float lam[4] = {452.0f, 551.0f, 648.0f, 452.0f};
+    int ok = 1;
+    for (size_t ic = 0; ic < sizeof lb_cases / sizeof lb_cases[0]; ic++)
+        for (int iv = 0; iv < 3; iv++) {
+            const LbCase *c = &lb_cases[ic];
+            for (int b = 0; b < SPT_NB; b++) tex[b] = c->kd;
+            memcpy(tex + lb_off, c->p, sizeof c->p);
+            SptMatK m;
+            memset(&m, 0, sizeof m);
+            m.kd_w = m.kd_h = 1u;
+            m.lb = (uint32_t)lb_off;
+            SptKScene s;
+            memset(&s, 0, sizeof s);
+            s.verts = verts; s.uvs = uvs; s.nrm = nrm; s.mat = mat; s.mats = &m; s.tex = tex;
+            s.tri_light = tri_light; s.eps = 1e-4f; s.spp = 1u; s.max_depth = 8u; s.lb = 1u; s.cmf = cmf;
+            s.env_off = OFF_ENV; s.env_w = EW; s.env_h = EH; s.env_n = EW * EH; s.env_cdf = cdf;
+            s.p_env = 1.0f;
+            const int disp = c->p[SPT_LB_COAT_B] != 0.0f, nl = disp ? 1 : 3;
+            const float scale = disp ? 3.0f : 1.0f;
+            const double cv = cvs[iv], sv = sqrt(1.0 - cv * cv);
+            const float dir[3] = {(float)(sv * 0.8), (float)-cv, (float)(sv * 0.6)};
+            float l3[3] = {lam[0], disp ? lam[0] : lam[1], disp ? lam[0] : lam[2]}, k3[3] = {c->kd, c->kd, c->kd};
+            const float ns[3] = {0, 1, 0};
+            SptLb lb0;
+            spt_lb_init(c->p, k3, l3, ns, dir, &lb0);
+            /* quadrature in the tangent plane, polar around the mirror direction */
+            double q[2][3] = {{0}}, alb[3] = {0};
+            const double x0 = -lb0.v.x, y0 = -lb0.v.y;
+            #pragma omp parallel for schedule(static, 4000) reduction(+ : q[:2][:3], alb[:3])
+            for (int k = 0; k < NQ; k++) {
+                double a = (k % NA + 0.5) / NA * 2.0 * PI_D, b = x0 * cos(a) + y0 * sin(a);
+                double rmax = -b + sqrt(fmax(0.0, b * b + 1.0 - x0 * x0 - y0 * y0)); /* to the horizon */
+                double t = (k / NA + 0.5) / NR, u = t * t * (3 - 2 * t);
+                double r = rmax * u * u, dr = rmax * 2 * u * 6 * t * (1 - t) / NR; /* dense at both ends */
+                double x = x0 + r * cos(a), y = y0 + r * sin(a), z2 = 1.0 - x * x - y * y;
+                if (!(z2 > 1e-10)) continue;
+                double z = sqrt(z2), dw = r * dr * 2.0 * PI_D / NA / z;
+                float wi[3], f[3];
+                for (int j = 0; j < 3; j++) wi[j] = (float)(x * lb0.tx[j] + y * lb0.ty[j] + z * ns[j]);
+                SptLb lb = lb0;
+                double pb = spt_lb_eval_local(&lb, lb_v((float)x, (float)y, (float)z), f);
+                double pl = spt_env_pdf(&s, wi), w = pl * pl / (pl * pl + pb * pb), Le = spt_env(&s, wi, 551.0f);
+                for (int j = 0; j < 3; j++) {
+                    q[0][j] += w * Le * f[j] * dw;
+                    q[1][j] += (1.0 - w) * Le * f[j] * dw;
+                    alb[j] += f[j] * dw;
+                }
+            }
+            float mw[3] = {0}, mwi[3] = {dir[0], -dir[1], dir[2]};
+            if (lbs_wave_mix(&lb0.p, lb0.w, lb0.v) > 0.0f)
+                lbs_wave_terms_prepared(&lb0.p, lb0.w, lb0.v, lb_v(-lb0.v.x, -lb0.v.y, lb0.v.z), lb0.nm, 0, mw, 0,
+                                        &lb0.q, &lb0.cache);
+            for (int j = 0; j < 3; j++) { alb[j] += mw[j]; q[1][j] += mw[j] * spt_env(&s, mwi, 551.0f); }
+            double e[2][3] = {{0}}, e2[2][3] = {{0}};
+            #pragma omp parallel for reduction(+ : e[:2][:3], e2[:2][:3])
+            for (int i = 0; i < N; i++) {
+                SptPath p;
+                memset(&p, 0, sizeof p);
+                for (int j = 0; j < 4; j++) { p.T[j] = j < 3 ? 1.0f : 0.0f; p.lam[j] = lam[j]; }
+                p.alive = 1u;
+                p.sample = (uint32_t)i;
+                SptRay r = {{0, 1, 0}, 0, {dir[0], dir[1], dir[2]}, 1e30f}, sr;
+                SptHit h = {1.0f, 0.25f, 0.25f, 0u}, miss = {0, 0, 0, SPT_NO_HIT};
+                SptShadow sh, sh2;
+                float xyz[3] = {0}, bands[SPT_NBANDS] = {0};
+                spt_k_shade(&s, 0u, &p, &r, &h, &sr, &sh, xyz, bands, NULL);
+                if (p.alive) spt_k_shade(&s, 0u, &p, &r, &miss, &sr, &sh2, xyz, bands, NULL);
+                for (int j = 0; j < 3; j++) {
+                    double a = sh.valid ? sh.L[j] : 0.0;
+                    double b = bands[(int)((lam[j] - SPT_LAMBDA0) / 5.0f)] * 5.0 / (400.0 / SPT_NLAMBDA);
+                    e[0][j] += a; e2[0][j] += a * a;
+                    e[1][j] += b; e2[1][j] += b * b;
+                }
+            }
+            double worst = 0.0, amax = 0.0, rel = 0.0;
+            for (int j = 0; j < nl; j++) {
+                amax = fmax(amax, alb[j]);
+                for (int k = 0; k < 2; k++) {
+                    double mean = e[k][j] / N, se = sqrt(fmax(0.0, e2[k][j] / N - mean * mean) / N);
+                    double want = scale * q[k][j], d = fabs(mean - want);
+                    worst = fmax(worst, d / (5.0 * se + 2e-3 * scale * (q[0][j] + q[1][j])));
+                    rel = fmax(rel, d / (scale * (q[0][j] + q[1][j])));
+                }
+            }
+            int pass = worst < 1.0 && amax < 1.001;
+            /* the sun at the mirror direction: seen by the delta bounce alone */
+            if (mw[0] > 0.0f) {
+                s.has_sun = 1u; s.sun_off = SPT_NB; s.sun_omc = 1e-5f; s.env_w = s.env_n = 0u; s.p_env = 0.0f;
+                memcpy(s.sun_dir, mwi, sizeof mwi);
+                double acc = 0.0;
+                #pragma omp parallel for reduction(+ : acc)
+                for (int i = 0; i < N; i++) {
+                    SptPath p;
+                    memset(&p, 0, sizeof p);
+                    for (int j = 0; j < 4; j++) { p.T[j] = j < 3 ? 1.0f : 0.0f; p.lam[j] = lam[j]; }
+                    p.alive = 1u; p.sample = (uint32_t)i;
+                    SptRay r = {{0, 1, 0}, 0, {dir[0], dir[1], dir[2]}, 1e30f}, sr;
+                    SptHit h = {1.0f, 0.25f, 0.25f, 0u}, miss = {0, 0, 0, SPT_NO_HIT};
+                    SptShadow sh;
+                    float xyz[3] = {0}, bands[SPT_NBANDS] = {0};
+                    spt_k_shade(&s, 0u, &p, &r, &h, &sr, &sh, xyz, bands, NULL);
+                    if (p.alive && p.mirror) spt_k_shade(&s, 0u, &p, &r, &miss, &sr, &sh, xyz, bands, NULL);
+                    acc += bands[(int)((lam[0] - SPT_LAMBDA0) / 5.0f)] * 5.0 / (400.0 / SPT_NLAMBDA);
+                }
+                double got = acc / N / (1000.0 * mw[0]);
+                if (fabs(got - 1.0) > 0.02) { pass = 0; printf("    sun in the mirror: %.4f of expected\n", got); }
+            }
+            ok = ok && pass;
+            printf("    %-24s cos %.2f: albedo %.4f (mirror %.4f), light + bounce %.4f + %.4f, worst error %.2f %%%s\n",
+                   c->name, cv, amax, mw[0], e[0][0] / N, e[1][0] / N, 100.0 * rel, pass ? "" : "  FAIL");
+        }
+    printf("check-lb: %s\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+/* The image as linear sRGB against an RGB EXR of the same size, on 16x16 blocks:
+ * RMS difference over the mean below 1 %. */
+static int check_rgb(const float *xyz, int w, int h, int spp, const char *path) {
+    exr_image img;
+    memset(&img, 0, sizeof img);
+    if (exr_load_from_file(path, NULL, &img) != EXR_SUCCESS || img.num_parts < 1 ||
+        img.parts[0].width != w || img.parts[0].height != h || img.parts[0].header.num_channels != 3) {
+        fprintf(stderr, "check-rgb: cannot use %s\n", path);
+        return 0;
+    }
+    static const float M[3][3] = {{3.2404542f, -1.5371385f, -0.4985314f}, {-0.9692660f, 1.8760108f, 0.0415560f},
+                                  {0.0556434f, -0.2040259f, 1.0572252f}};
+    double se = 0.0, sum = 0.0, d1 = 0.0, worst = 0.0;
+    int n = 0;
+    for (int by = 0; by + 16 <= h; by += 16)
+        for (int bx = 0; bx + 16 <= w; bx += 16, n++)
+            for (int c = 0; c < 3; c++) {
+                const float *ref = NULL;
+                for (int k = 0; k < 3; k++)
+                    if (img.parts[0].header.channels[k].name[0] == "RGB"[c]) ref = (const float *)img.parts[0].images[k];
+                double a = 0.0, b = 0.0;
+                for (int y = by; ref && y < by + 16; y++)
+                    for (int x = bx; x < bx + 16; x++) {
+                        size_t p = (size_t)y * (size_t)w + (size_t)x;
+                        for (int k = 0; k < 3; k++) a += M[c][k] * xyz[p * 3 + (size_t)k] / spp / SP_YBAR_INTEGRAL / 256.0;
+                        b += ref[p] / 256.0;
+                    }
+                se += (a - b) * (a - b);
+                d1 += a - b;
+                sum += b;
+                worst = fmax(worst, fabs(a - b));
+            }
+    double mean = sum / (3 * n), rms = sqrt(se / (3 * n)) / mean;
+    printf("check-rgb: block RMS %.3f %%, worst block %.3f %%, mean %+.3f %% of the mean %.4f\n", 100.0 * rms,
+           100.0 * worst / mean, 100.0 * d1 / (3 * n) / mean, mean);
+    exr_image_free(&img);
+    return rms < 0.01;
+}
+
 static int diff_exr(const char *a, const char *b, double tol) {
     exr_spectral_image A, B;
     memset(&A, 0, sizeof A);
@@ -743,6 +935,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--check-btdf") == 0) return check_btdf();
     if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
     if (argc == 2 && strcmp(argv[1], "--check-swap") == 0) return check_swap();
+    if (argc == 2 && strcmp(argv[1], "--check-lb") == 0) return check_lb();
     if ((argc == 4 || argc == 5) && strcmp(argv[1], "--diff") == 0) {
         double tol = 1e-2;
         if (argc == 5) {
@@ -757,7 +950,7 @@ int main(int argc, char **argv) {
     }
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0;
-    const char *envfile = NULL;
+    const char *envfile = NULL, *rgbref = NULL;
     Opts o = {640, 400, 16, 8, 1u, 1.0f, 0.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -776,6 +969,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--check-sunsky")) check = 2;
         else if (!strcmp(a, "--check-sss")) check = 3;
         else if (!strcmp(a, "--check-normals")) check = 4;
+        else if (!strcmp(a, "--check-rgb") && more) rgbref = argv[++i];
         else if (!strcmp(a, "--env") && more) envfile = argv[++i];
         else if (!strcmp(a, "--auto-exposure")) auto_exp = 1;
         else if (a[0] != '-' && !obj) obj = a;
@@ -787,8 +981,9 @@ int main(int argc, char **argv) {
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
                 "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
-                "       [--env file.env] [--auto-exposure]\n"
-                "       spectral_pt --diff a.exr b.exr [tol]\n");
+                "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
+                "       spectral_pt --diff a.exr b.exr [tol]\n"
+                "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n");
         return 2;
     }
     char cambuf[4096];
@@ -884,6 +1079,7 @@ int main(int argc, char **argv) {
     if (check == 2 && !check_sunsky(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     if (check == 3 && !check_sss(&scene, bands, pm, o.w, o.h, o.spp)) rc = 1;
     if (check == 4 && !check_normals(&scene, &o.cam, bands, pm, o.w, o.h, o.spp)) rc = 1;
+    if (rgbref && !check_rgb(xyz, o.w, o.h, o.spp, rgbref)) rc = 1;
     rr->destroy(rr);
     spt_khost_free(&kh);
     spt_scene_free(&scene);

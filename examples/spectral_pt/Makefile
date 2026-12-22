@@ -56,7 +56,7 @@ $(BUILD)/lightrt_c_cuda.o: $(LIGHTRT)/lightrt_c_cuda.cu | $(BUILD)/tp
 $(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt.h | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -DSPT_HAVE_CUDA $(INC) -c $< -o $@
 
-$(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h | $(BUILD)/tp
+$(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h vk/spt_shade_lb.spv.h | $(BUILD)/tp
 	$(CC) $(CFLAGS) -w -c $< -o $@
 
 $(BUILD)/tp:

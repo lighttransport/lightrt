@@ -245,4 +245,32 @@ fi
 # 15. reciprocal boundary: swapping view and light leaves the boundary layer's
 #    response unchanged (spectral_pt --check-swap)
 "$BIN" --check-swap
+# 16. LightBSDF surfaces (lb_* keys): one vertex under a varying sky, the
+#    light-sampled and the bounce part each against direct integration (within
+#    five standard errors + 0.2 %), albedo <= 1, and the sun in a mirror
+"$BIN" --check-lb
+# 17. LightBSDF images against mtlxrender --spectral (MTLXRENDER=binary), 1 %
+#    on 16x16 blocks, for eight materials on every backend
+if [ -x "${MTLXRENDER:-}" ]; then
+    for be in cpu cuda vk; do
+        if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            python3 "$HERE/scripts/check_lb_mtlx.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
+                --out "$OUT/lb" --backend "$be"
+        fi
+    done
+else
+    echo "skip: 17 (set MTLXRENDER to a mtlxrender binary)"
+fi
+# 18. LightBSDF surfaces under an area light, a sky map and a sun placed in a
+#    mirror direction: cuda and vk against the CPU (rel RMSE < 1e-2)
+rm -f "$OUT"/lb_lights/*/cpu.exr
+SKY=(); [ -f "$OUT/ground/sky.exr" ] && SKY=(--sky "$OUT/ground/sky.exr")
+for be in cuda vk; do
+    if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        python3 "$HERE/scripts/check_lb_mtlx.py" --bin "$BIN" --lights --spp 16 --out "$OUT/lb_lights" \
+            --backend "$be" "${SKY[@]}"
+    fi
+done
 echo "all checks passed"

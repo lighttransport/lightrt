@@ -58,6 +58,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         const SptMaterial *m = &s->mats[i];
         if (m->kd.data) ntex += (size_t)m->kd.w * (size_t)m->kd.h * SPT_NB;
         if (m->ke.data) ntex += (size_t)m->ke.w * (size_t)m->ke.h * SPT_NB;
+        if (m->has_lb) ntex += SPT_LB_N;
         if (m->sss) {
             if (m->rough > 0.0f) ntex += 2 * SPT_GGX_NE;
             ntex += (2 + (size_t)m->boundary_t.w * (size_t)m->boundary_t.h +
@@ -87,6 +88,12 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
             off += n;
         }
         d->emissive = (uint32_t)m->emissive;
+        if (m->has_lb) { /* off > 0: every material has a kd */
+            memcpy(o->tex + off, m->lb, sizeof m->lb);
+            d->lb = (uint32_t)off;
+            o->k.lb = 1u;
+            off += SPT_LB_N;
+        }
         if (m->sss) {
             const SptTexture *t3[4] = {&m->sigma_a, &m->sigma_s, &m->boundary_t,
                                        &m->boundary_r};
@@ -109,7 +116,6 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
         }
     }
     SptKScene *k = &o->k;
-    memset(k, 0, sizeof *k);
     if (s->env.data) {
         size_t n = (size_t)s->env.w * (size_t)s->env.h * SPT_NB;
         memcpy(o->tex + off, s->env.data, n * sizeof(float));

@@ -1,4 +1,11 @@
 #version 460
+#ifdef SPT_LB // LightBSDF surfaces (SptMatK.lb): spt_shade_lb.spv.h, for scenes that have them
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "../../../vk/shaders/lightbsdf.glsl"
+#include "../../../vk/shaders/lightbsdf_spectral.glsl"
+#include "../../../vk/shaders/lightbsdf_wave.glsl"
+#endif
 //
 // spt_shade.comp - spectral_pt shading on Vulkan: a line-for-line GLSL port of
 // spt_kernel.h (keep the two in step). pc.mode selects the kernel:
@@ -23,7 +30,7 @@ const float PI = 3.14159265358979;
 const uint NO_HIT = 0xFFFFFFFFu;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint pad0; uint pad1; uint pad2; };
+              uint depth; uint mirror; uint mono; uint pad2; };
 struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
@@ -241,6 +248,17 @@ void start_path(uint i) {
         float x = hero + float(j) / float(NL);
         P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
     }
+#ifdef SPT_LB // lanes 0-2 a third of the range apart, scaled by 4/3 for the sums over 4
+    for (uint j = 0u; j < 3u; j++) {
+        float x = hero + float(j) / 3.0;
+        P[i].T[j] = float(NL) / 3.0;
+        P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+    }
+    P[i].T.w = 0.0;
+    P[i].lam.w = P[i].lam.x;
+    P[i].mirror = 0u;
+    P[i].mono = 0u;
+#endif
     float sx = (float(px) + rnd(i, pass_, 0u, 1u)) / float(pc.w);
     float sy = (float(py) + rnd(i, pass_, 0u, 2u)) / float(pc.h);
     float a = (2.0 * sx - 1.0) * pc.tan_w, b = (1.0 - 2.0 * sy) * pc.tan_h;
@@ -384,6 +402,72 @@ bool roulette(inout vec4 T, float u, float qmax) {
     return true;
 }
 
+#ifdef SPT_LB
+#define lbf(k) tex(mats(mb + 19u) + (k))
+#define lbf3(k) vec3(lbf(k), lbf(k + 1u), lbf(k + 2u))
+struct Lb { LbsParams p; LbParams q; LbsWave w; vec3 nm, tx, ty, ns, v; };
+
+Lb lb_init(uint mb, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir) {
+    Lb b;
+    const vec4 z = vec4(0.0), one = vec4(1.0, 0.0, 0.0, 0.0);
+    b.p.base_weight = 1.0; b.p.base_lo = z; b.p.base_hi = z; b.p.base_metalness = lbf(0u);
+    b.p.specular_roughness = lbf(1u); b.p.specular_weight = lbf(2u); b.p.specular_ior = lbf(3u);
+    b.p.specular_b = lbf3(4u); b.p.specular_c = lbf3(7u);
+    b.p.transmission_weight = 0.0; b.p.trans_lo = z; b.p.trans_hi = z; b.p.transmission_depth = 0.0;
+    b.p.subsurface_weight = 0.0; b.p.sss_lo = z; b.p.sss_hi = z;
+    b.p.coat_weight = lbf(10u); b.p.coat_lo = one; b.p.coat_hi = z;
+    b.p.coat_roughness = lbf(11u); b.p.coat_ior = lbf(12u);
+    b.p.coat_b = lbf3(13u); b.p.coat_c = lbf3(16u);
+    b.p.thin_walled = false; b.p.compensate = false;
+    b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
+    b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
+    b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u));
+    b.nm = lam3; b.ns = ns;
+    b.q = lbs_lane_params(b.p, lam3);
+    b.q.base_color = kd3;
+    frame(ns, b.tx, b.ty);
+    b.v = lb_normalize(-vec3(dot(dir, b.tx), dot(dir, b.ty), dot(dir, ns)));
+    return b;
+}
+
+float lb_eval_wi(Lb b, vec3 wi, out vec3 f) { // local wi
+    LbState st;
+    f = vec3(0.0);
+    if (!(wi.z > 0.0) || !lb_prepare(b.q, b.v, st)) return 0.0;
+    float pdf = lb_eval_terms_mode(st, wi, f, true, true);
+    return lbs_wave_terms_prepared(b.p, b.w, b.q, b.v, wi, b.nm, f, pdf);
+}
+
+// spt_lb_draw: 0 absorbed, 1 local direction still to be evaluated, 2 mirror (weight complete)
+uint lb_draw(Lb b, float u, float x, float y, float z, out vec3 l, out vec3 weight) {
+    LbState st;
+    float tm = lbs_wave_mix(b.p, b.w, b.v), t = lbs_wave_pick(b.p, tm);
+    weight = vec3(0.0);
+    l = vec3(0.0, 0.0, 1.0);
+    bool wave = u >= 1.0 - t;
+    u = wave ? (u - (1.0 - t)) / t : u / (1.0 - t);
+    if (wave && u >= 0.5) return lbs_wave_draw(b.p, b.w, b.v, x, y, z, b.nm, l) ? 1u : 0u;
+    if (!lb_prepare(b.q, b.v, st)) return 0u;
+    if (wave) {
+        vec3 rest;
+        l = vec3(-b.v.xy, b.v.z);
+        weight = 2.0 * tm / t * lbs_wave_coherent(b.p, b.w, st, st.v.z, lbs_dispersive(b.p) ? b.nm.xxx : b.nm, rest);
+        return 2u;
+    }
+    float pc = st.prob[LB_COAT], ps = pc + st.prob[LB_SPEC];
+    if (u >= ps && st.prob[LB_UP] > 0.0) {
+        float r = sqrt(x), sp, cp;
+        lb_sincos_turn(y, sp, cp);
+        l = vec3(r * cp, r * sp, sqrt(max(0.0, 1.0 - x)));
+        return 1u;
+    }
+    l = lb_reflect(st.v, lb_half(u < pc ? st.ac : st.a, st.v, x, y));
+    if (!(l.z > 0.0)) return 0u;
+    l = lb_normalize(l);
+    return 1u;
+}
+#endif
+
 void kill(uint i, vec4 T) { P[i].T = T; P[i].alive = 0u; inert_ray(i); }
 
 void shade(uint i) {
@@ -399,6 +483,10 @@ void shade(uint i) {
     vec3 rdir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
     float rtmax = rays[i * 8u + 7u];
     uint d1 = depth + 1u;
+#ifdef SPT_LB
+    uint mirror = P[i].mirror;
+    P[i].mirror = 0u;
+#endif
     vec4 T = P[i].T, lam = P[i].lam;
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
@@ -479,6 +567,19 @@ void shade(uint i) {
                 for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
             accum(i, lam, L);
         }
+#ifdef SPT_LB
+        if (mirror != 0u && HAS_SUN != 0u) { // the sun in a mirror: light sampling cannot find it
+            vec3 ds = rdir - SUN_DIR;
+            if (dot(ds, ds) < 2.0 * SUN_OMC) {
+                vec4 L;
+                for (uint j = 0u; j < NL; j++) {
+                    L[j] = T[j] * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]);
+                    if (CLAMP > 0.0) L[j] = min(L[j], CLAMP);
+                }
+                accum(i, lam, L);
+            }
+        }
+#endif
         P[i].alive = 0u;
         inert_ray(i);
         return;
@@ -602,7 +703,27 @@ void shade(uint i) {
                         : min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, lam[j]), 0.0), 1.0);
         kmax = max(kmax, kd[j]);
     }
+#ifdef SPT_LB
+    bool is_lb = !exiting && !ggx && mats(mb + 19u) != 0u;
+    if (kmax <= 0.0 && !is_lb) { kill(i, T); return; }
+    Lb lbs;
+    float nee_pdf = 0.0; // is_lb: the light's density, 0 = no MIS
+    if (is_lb) {
+        if (!(dot(ns, rdir) < 0.0)) ns = n;
+        if (P[i].mono == 0u && (lbf3(4u) != vec3(0.0) || lbf3(13u) != vec3(0.0))) {
+            P[i].mono = 1u;
+            T = vec4(3.0 * T.x, 0.0, 0.0, T.w);
+        }
+        bool mono = P[i].mono != 0u;
+        lbs = lb_init(mb, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir);
+        // the light branches fill in a white Lambertian without MIS; the BSDF and the MIS weight follow
+        kd = vec4(1.0);
+    }
+#else
+    const bool is_lb = false;
+    float nee_pdf;
     if (kmax <= 0.0) { kill(i, T); return; }
+#endif
     vec3 org = sp.p + n * pc.eps;
 
     float sel = rnd(i, pass_, d1, 6u);
@@ -639,7 +760,8 @@ void shade(uint i) {
             if (cos_s > 0.0 && dot(n, wi) > 0.0) {
                 float pl = P_ENV * e_pdf;
                 if (pl > 0.0) {
-                    float pbs = ggx ? pg : cos_s / PI;
+                    float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
+                    nee_pdf = pl;
                     float w = pl * pl / (pl * pl + pbs * pbs);
                     vec4 L;
                     for (uint j = 0u; j < NL; j++)
@@ -671,7 +793,8 @@ void shade(uint i) {
         if (cos_s > 0.0 && cos_l > 0.0 && dot(n, wi) > 0.0) {
             uint lb = mat(lt) * 20u;
             float pl = P_LIGHT * light_pmf(lo) / lp.area * dist2 / cos_l;
-            float pbs = ggx ? pg : cos_s / PI;
+            float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
+            nee_pdf = pl;
             float w = pl * pl / (pl * pl + pbs * pbs);
             vec4 L;
             for (uint j = 0u; j < NL; j++)
@@ -694,6 +817,44 @@ void shade(uint i) {
         if (galive == 0u) inert_ray(i);
         return;
     }
+
+#ifdef SPT_LB
+    if (is_lb) {
+        vec3 l, weight, wl = vec3(sr[4], sr[5], sr[6]);
+        float x0 = rnd(i, pass_, d1, 13u), x1 = rnd(i, pass_, d1, 3u);
+        float x2 = rnd(i, pass_, d1, 4u), x3 = rnd(i, pass_, d1, 14u);
+        uint kind = lb_draw(lbs, x0, x1, x2, x3, l, weight);
+        float lpdf = 0.0; // 0: mirror, emission is taken without MIS
+        // light direction, then bounce: a loop, so that the evaluation is in the code once
+        [[dont_unroll]] for (uint k = 0u; k < 2u; k++) {
+            if (k == 0u ? S[i].valid == 0u : kind != 1u) continue;
+            vec3 f;
+            float pb = lb_eval_wi(lbs, k == 0u ? vec3(dot(wl, lbs.tx), dot(wl, lbs.ty), dot(wl, ns)) : l, f);
+            if (k == 0u) {
+                float w = nee_pdf > 0.0 ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0;
+                S[i].L.xyz *= w * PI * f / dot(ns, wl);
+            } else {
+                lpdf = pb;
+                weight = f / pb;
+                if (!(pb > 0.0)) kind = 0u;
+            }
+        }
+        vec3 wi = safe_normalize(l.x * lbs.tx + l.y * lbs.ty + l.z * ns);
+        if (kind == 0u || !(dot(wi, n) > 0.0)) { kill(i, T); return; }
+        float lr[8];
+        set_ray(lr, org, wi, 0.0, 1e30);
+        store_ray(i, lr);
+        P[i].pdf_bsdf = lpdf;
+        P[i].mirror = kind == 2u ? 1u : 0u;
+        T.xyz *= weight;
+        uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
+        if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
+        P[i].T = T;
+        P[i].alive = la;
+        if (la == 0u) inert_ray(i);
+        return;
+    }
+#endif
 
     float r1 = rnd(i, pass_, d1, 3u), r2 = rnd(i, pass_, d1, 4u);
     vec3 tx, ty;

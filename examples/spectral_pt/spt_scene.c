@@ -105,6 +105,52 @@ static float tex_mean(const SptTexture *t) {
     return (float)(acc / (double)n);
 }
 
+/* lb_* keys: an opaque spectral LightBSDF whose base colour is the material's
+ * Kd spectrum. Lengths in nm. Returns 0 with a message on a bad key or value. */
+static int lb_parse(const tobj_material *m, SptMaterial *d, char *err, size_t errlen) {
+    static const struct { const char *key; int at, n; float lo, hi; } K[] = {
+        {"lb_metalness", SPT_LB_METAL, 1, 0, 1}, {"lb_roughness", SPT_LB_ROUGH, 1, 0, 1},
+        {"lb_specular", SPT_LB_SPEC, 1, 0, 1}, {"lb_ior", SPT_LB_IOR, 1, 1, 3},
+        {"lb_ior_sellmeier", SPT_LB_B, 6, 0, 1e4f},
+        {"lb_coat", SPT_LB_COAT, 1, 0, 1}, {"lb_coat_roughness", SPT_LB_COAT_ROUGH, 1, 0, 1},
+        {"lb_coat_ior", SPT_LB_COAT_IOR, 1, 1, 3}, {"lb_coat_ior_sellmeier", SPT_LB_COAT_B, 6, 0, 1e4f},
+        {"lb_wave", SPT_LB_WAVE, 1, 0, 1}, {"lb_wave_height", SPT_LB_WAVE + 1, 1, 0, 1e6f},
+        {"lb_wave_length", SPT_LB_WAVE + 2, 1, 1e-3f, 1e6f},
+        {"lb_coat_wave", SPT_LB_WAVE + 3, 1, 0, 1}, {"lb_coat_wave_height", SPT_LB_WAVE + 4, 1, 0, 1e6f},
+        {"lb_coat_wave_length", SPT_LB_WAVE + 5, 1, 1e-3f, 1e6f},
+        {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1}};
+    enum { NK = sizeof K / sizeof K[0] };
+    float *v = d->lb;
+    v[SPT_LB_ROUGH] = 0.3f; v[SPT_LB_SPEC] = 1.0f; v[SPT_LB_IOR] = 1.5f; v[SPT_LB_COAT_IOR] = 1.6f;
+    v[SPT_LB_WAVE + 1] = 27.0f; v[SPT_LB_WAVE + 2] = 1000.0f; /* lightbsdf_wave_surface's defaults */
+    v[SPT_LB_WAVE + 4] = 20.0f; v[SPT_LB_WAVE + 5] = 1000.0f;
+    for (size_t i = 0; i < m->num_unknown_params; i++) {
+        const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
+        if (!key || strncmp(key, "lb_", 3) != 0) continue;
+        int k = 0;
+        while (k < NK && strcmp(key, K[k].key) != 0) k++;
+        int ok = k < NK && p;
+        for (int j = 0; ok && j < K[k].n; j++) {
+            char *end;
+            float x = strtof(p, &end);
+            ok = end != p && x >= K[k].lo && x <= K[k].hi;
+            v[K[k].at + j] = x;
+            p = end;
+        }
+        if (ok) ok = p[strspn(p, " \t\r")] == '\0';
+        if (!ok) {
+            snprintf(err, errlen, "material %s: %s %s", d->name, k < NK ? "bad value for" : "unknown key", key);
+            return 0;
+        }
+        d->has_lb = 1;
+    }
+    if ((v[SPT_LB_WAVE] > 0.0f && (v[SPT_LB_METAL] != 1.0f || v[SPT_LB_COAT] > 0.0f)) ||
+        (v[SPT_LB_WAVE + 3] > 0.0f && (v[SPT_LB_METAL] != 0.0f || !(v[SPT_LB_COAT] > 0.0f))))
+        fprintf(stderr, "warning: material %s: lb_wave needs lb_metalness 1 and no coat, lb_coat_wave "
+                "lb_metalness 0 and a coat; ignored\n", d->name);
+    return 1;
+}
+
 int spt_scene_load(const char *obj_path, SptScene *out, char *err,
                    size_t errlen) {
     memset(out, 0, sizeof *out);
@@ -178,6 +224,11 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
                          m->name ? m->name : "?");
                 ok = 0;
             }
+        }
+        if (ok) ok = lb_parse(m, d, err, errlen);
+        if (ok && d->has_lb && d->sss) {
+            snprintf(err, errlen, "material %s: lb_* and sss_* keys cannot be combined", d->name);
+            ok = 0;
         }
         tobj_spectral_material_free(&sm);
     }
