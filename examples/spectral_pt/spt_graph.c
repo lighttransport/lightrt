@@ -31,7 +31,10 @@ typedef struct {
 
 typedef struct { int id, n; MtlxType type; } V; /* n lanes of value id mean something */
 
-typedef struct { char *key; uint32_t off, wh; } Img;
+typedef struct { char *key; uint32_t off, wh; int mips; } Img;
+
+static int use_mips;
+void spt_graph_mipmaps(int on) { use_mips = on; }
 
 struct SptGraph {
     int no_fold; /* keep operations on constants, so that --check-nodes runs them on the backend */
@@ -340,12 +343,73 @@ static uint32_t texels(SptGraph *g, size_t words) {
     s->ntexels += words;
     return off;
 }
-static const Img *image(SptGraph *g, const char *file, int spectral) {
+/* Half the size of the float image p (w x h, n channels) in place: every texel is the
+ * mean over the area it covers. */
+static void halve(float *p, int *w, int *h, int n) {
+    const int w0 = *w, h0 = *h, w1 = w0 > 1 ? w0 / 2 : 1, h1 = h0 > 1 ? h0 / 2 : 1;
+    float *t = (float *)malloc((size_t)w1 * (size_t)h0 * (size_t)n * sizeof(float));
+    for (int axis = 0; axis < 2; axis++) {
+        const int m0 = axis ? h0 : w0, m1 = axis ? h1 : w1, rows = axis ? w1 : h0;
+        const float *src = axis ? t : p;
+        float *dst = axis ? p : t;
+        const size_t s = axis ? (size_t)w1 : 1u, r0 = axis ? 1u : (size_t)w0, r1 = axis ? 1u : (size_t)w1;
+        const double len = (double)m0 / m1;
+        for (int i = 0; i < m1; i++) {
+            const double a = i * len, b = i + 1 == m1 ? m0 : a + len;
+            for (int j = 0; j < rows; j++)
+                for (int c = 0; c < n; c++) {
+                    double sum = 0.0;
+                    for (int k = (int)a; k < m0 && k < b; k++) {
+                        const double lo = k > a ? k : a, hi = k + 1 < b ? k + 1 : b;
+                        sum += (hi - lo) * src[((size_t)k * s + (size_t)j * r0) * (size_t)n + (size_t)c];
+                    }
+                    dst[((size_t)i * s + (size_t)j * r1) * (size_t)n + (size_t)c] = (float)(sum / len);
+                }
+        }
+    }
+    free(t);
+    *w = w1;
+    *h = h1;
+}
+static float srgb_encode(float x) { return x <= 0.0031308f ? 12.92f * x : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f; }
+/* The levels below an image that ends the texel buffer: spectral texels, or RGBA8
+ * whose colour is averaged in linear light when it is sRGB. */
+static void mipmap(SptGraph *g, Img *m, int spectral, int srgb) {
+    int w = (int)(m->wh & 0xffffu) + 1, h = (int)(m->wh >> 16) + 1;
+    const int n = spectral ? 8 : 4;
+    const size_t count = (size_t)w * (size_t)h;
+    float *p = (float *)malloc(count * (size_t)n * sizeof(float));
+    if (spectral) memcpy(p, g->s->texels + m->off, count * 32);
+    else for (size_t i = 0; i < count; i++)
+        for (int c = 0; c < 4; c++) {
+            const uint32_t b = g->s->texels[m->off + i] >> (8 * c) & 255u;
+            p[4 * i + (size_t)c] = srgb && c < 3 ? srgb_to_linear_f((float)b / 255.0f) : (float)b / 255.0f;
+        }
+    m->mips = 1;
+    while (w > 1 || h > 1) {
+        halve(p, &w, &h, n);
+        const size_t k = (size_t)w * (size_t)h;
+        const uint32_t off = texels(g, spectral ? 8 * k : k);
+        if (!off) break;
+        uint32_t *q = g->s->texels + off;
+        if (spectral) memcpy(q, p, k * 32);
+        else for (size_t i = 0; i < k; i++) {
+            q[i] = 0u;
+            for (int c = 0; c < 4; c++) {
+                const float x = srgb && c < 3 ? srgb_encode(p[4 * i + (size_t)c]) : p[4 * i + (size_t)c];
+                q[i] |= (uint32_t)(fminf(fmaxf(x, 0.0f), 1.0f) * 255.0f + 0.5f) << (8 * c);
+            }
+        }
+    }
+    free(p);
+}
+static const Img *image(SptGraph *g, const char *file, int spectral, int srgb) {
     char key[1200];
-    snprintf(key, sizeof key, "%d|%s", spectral, file);
+    srgb = srgb && use_mips; /* only the levels depend on it */
+    snprintf(key, sizeof key, "%d%d|%s", spectral, srgb, file);
     for (int i = 0; i < g->nimg; i++)
         if (!strcmp(g->img[i].key, key)) return &g->img[i];
-    Img m = {NULL, 0, 0};
+    Img m = {NULL, 0, 0, 0};
     if (spectral) {
         SpecTex *t = spectex_load(file);
         if (!t) return NULL;
@@ -370,12 +434,70 @@ static const Img *image(SptGraph *g, const char *file, int spectral) {
         m.wh = (uint32_t)(w - 1) | (uint32_t)(h - 1) << 16;
     }
     if (!m.off) return NULL;
+    if (use_mips) mipmap(g, &m, spectral, srgb);
     m.key = strdup(key);
     g->img = (Img *)realloc(g->img, (size_t)(g->nimg + 1) * sizeof(Img));
     g->img[g->nimg] = m;
     return &g->img[g->nimg++];
 }
+/* The derivatives of a value's lanes by the surface's u and v, where they are the
+ * same at every point (steps aside); 0 if they are not known to be. */
+static int slope(const SptGraph *g, int id, float J[4][2]) {
+    const Val *v = &g->v[id];
+    float a[3][4][2];
+    memset(J, 0, 8 * sizeof(float));
+    if (v->op == OP_CONST) return 1;
+    if (v->op == SPT_G_GEOM) {
+        J[0][0] = J[1][1] = 1.0f;
+        return v->ext == SPT_GG_UV;
+    }
+    int flat = 1;
+    for (int k = 0; k < v->nsrc; k++) {
+        float q[4][2];
+        if (v->src[k] < 0) continue;
+        if (!slope(g, v->src[k], q)) return 0;
+        if (v->splat[k]) for (int i = 1; i < 4; i++) memcpy(q[i], q[0], sizeof q[0]);
+        for (int i = 0; i < 4; i++) flat &= q[i][0] == 0.0f && q[i][1] == 0.0f;
+        if (k < 3) memcpy(a[k], q, sizeof q);
+        else if (v->op == SPT_G_PACK) memcpy(J[3], q[0], sizeof q[0]);
+    }
+    if (flat || v->op == SPT_G_FLOOR || v->op == SPT_G_CEIL || v->op == SPT_G_ROUND) { memset(J, 0, 8 * sizeof(float)); return 1; }
+    const Val *x = &g->v[v->src[0]], *y = v->nsrc > 1 && v->src[1] >= 0 ? &g->v[v->src[1]] : NULL;
+    for (int i = 0; i < 4; i++)
+        for (int c = 0; c < 2; c++) switch (v->op) {
+            case SPT_G_ADD: J[i][c] = a[0][i][c] + a[1][i][c]; break;
+            case SPT_G_SUB: J[i][c] = a[0][i][c] - a[1][i][c]; break;
+            case SPT_G_MUL:
+                if (y->op == OP_CONST) J[i][c] = a[0][i][c] * y->c[v->splat[1] ? 0 : i];
+                else if (x->op == OP_CONST) J[i][c] = a[1][i][c] * x->c[v->splat[0] ? 0 : i];
+                else return 0;
+                break;
+            case SPT_G_DIV:
+                if (y->op != OP_CONST) return 0;
+                J[i][c] = a[0][i][c] == 0.0f ? 0.0f : a[0][i][c] / y->c[v->splat[1] ? 0 : i];
+                break;
+            case SPT_G_SWIZ: {
+                const uint32_t k = v->imm >> (4 * i) & 15u;
+                J[i][c] = k < 4u ? a[0][k][c] : 0.0f;
+                break;
+            }
+            case SPT_G_PACK: if (i < 3) J[i][c] = a[i][0][c]; break;
+            default: return 0;
+        }
+    return 1;
+}
+/* The mip bits for a lookup of m at `at`: the square root of the area its texture
+ * coordinate covers per unit of the surface's uv. */
+static uint32_t lod_bits(const SptGraph *g, const Img *m, V at) {
+    float J[4][2];
+    if (!m->mips || !slope(g, at.id, J)) return 0u;
+    const float det = fabsf(J[0][0] * J[1][1] - J[0][1] * J[1][0]);
+    if (!(det > 0.0f) || !isfinite(det)) return 0u;
+    const float b = 512.0f + roundf(4.0f * log2f(det));
+    return (uint32_t)(b < 1.0f ? 1.0f : b > 1023.0f ? 1023.0f : b) * SPT_GT_LOD;
+}
 static V tex(SptGraph *g, const Img *m, uint32_t ext, V at, V dflt) { /* rgba */
+    if (!(ext & SPT_GT_CLOSEST) && ext < SPT_GT_LOD) ext |= lod_bits(g, m, at);
     return mk(op4(g, SPT_G_TEX, ext, m->wh, m->off, full(g, at, 2), full(g, dflt, 3), NOSRC, NOSRC), 4, MV_COLOR4);
 }
 static uint32_t address(SptGraph *g, const MtlxNode *n, const char *name) {
@@ -406,7 +528,7 @@ static V image_node(SptGraph *g, const MtlxNode *n) {
     uint32_t ext = address(g, n, "uaddressmode") * SPT_GT_U + address(g, n, "vaddressmode") * SPT_GT_V;
     if (f && f->colorspace_srgb) ext |= SPT_GT_SRGB;
     if (!strcmp(filter, "closest")) ext |= SPT_GT_CLOSEST;
-    const Img *m = path && !g->err[0] ? image(g, path, 0) : NULL; /* a missing file: the default, with a message */
+    const Img *m = path && !g->err[0] ? image(g, path, 0, f->colorspace_srgb) : NULL; /* a missing file: the default, with a message */
     r = m ? tex(g, m, ext, at, d) : pack(g, MV_COLOR4, lane(g, d, 0), lane(g, d, 1), lane(g, d, 2), flt(g, 1));
     MtlxType ty = n->type == MV_FLOAT || n->type == MV_VEC2 || n->type == MV_VEC3 || n->type == MV_COLOR4 ? n->type : MV_COLOR3;
     return mk(r.id, ncomp(ty), ty);
@@ -475,7 +597,7 @@ static V hextiled_node(SptGraph *g, const MtlxNode *n) {
     if (f && f->has_connection) fail(g, "a connected file name is not supported");
     if (path && strstr(path, "<UDIM>")) fail(g, "UDIM textures are not supported");
     if (strcmp(filter, "linear") && strcmp(filter, "closest")) fail(g, "filter '%s' is not supported", filter);
-    const Img *m = path && !g->err[0] ? image(g, path, 0) : NULL;
+    const Img *m = path && !g->err[0] ? image(g, path, 0, f->colorspace_srgb) : NULL;
     if (!m) return in_or(g, n, "default", zero(g, n->type));
     uint32_t ext = (f->colorspace_srgb ? SPT_GT_SRGB : 0u) | (strcmp(filter, "closest") ? 0u : SPT_GT_CLOSEST);
     V at = t && (t->src_node >= 0 || t->has_value) ? input(g, t) : uv(g), z = flt(g, 0), one = flt(g, 1);
@@ -487,6 +609,8 @@ static V hextiled_node(SptGraph *g, const MtlxNode *n) {
     V luma3 = to_v3(g, in_or(g, n, "lumacoeffs", cvec(g, MV_COLOR3, 0.2722287f, 0.6740818f, 0.0536895f, 0)), MV_COLOR3);
     V ty1 = lane(g, tv, 1), cx = mul(g, lane(g, at, 0), lane(g, tv, 0));
     V cy = mul(g, lane(g, at, 1), sel(g, SPT_G_SELEQ, ty1, z, lane(g, tv, 0), ty1));
+    /* mip levels as without the tiles' own scales, whose mean is about 1 */
+    if (!(ext & SPT_GT_CLOSEST)) ext |= lod_bits(g, m, vec2(g, cx, cy));
     /* the simplex cell of the point, its three corners and their weights */
     V k = flt(g, 3.46410162f), sx = mul(g, cx, k), sy = mul(g, cy, k);
     V kx = sub(g, sx, mul(g, flt(g, 0.57735027f), sy)), ky = mul(g, flt(g, 1.15470054f), sy);
@@ -1197,7 +1321,7 @@ int spt_graph_node(SptGraph *g, int id, SptMaterial *m, char *err, size_t errlen
 }
 
 int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo, float hi, char *err, size_t errlen) {
-    const Img *m = image(g, file, 0);
+    const Img *m = image(g, file, 0, 0);
     if (!m) { snprintf(err, errlen, "%s", g->err[0] ? g->err : "cannot read the image"); return 0; }
     V t = tex(g, m, 0u, uv(g), zero(g, MV_COLOR3));
     t = clamp(g, mul(g, lane(g, t, 0), flt(g, scale)), lo, hi);
@@ -1205,7 +1329,7 @@ int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo
     return 1;
 }
 int spt_graph_map_normal(SptGraph *g, const char *file, char *err, size_t errlen) {
-    const Img *m = image(g, file, 0);
+    const Img *m = image(g, file, 0, 0);
     if (!m) { snprintf(err, errlen, "%s", g->err[0] ? g->err : "cannot read the image"); return 0; }
     V t = tex(g, m, 0u, uv(g), zero(g, MV_COLOR3));
     int id = op4(g, SPT_G_NORMALMAP, 0, 0, 0, (S){t.id, 0}, (S){flt(g, 1).id, 0}, NOSRC, NOSRC);
@@ -1535,12 +1659,12 @@ static void spectral_colour(SptGraph *g, const MtlxNode *n, const char *name, in
         const char *f = in_string(u, "file", "");
         char path[1100];
         snprintf(path, sizeof path, "%s%s%s", f[0] == '/' ? "" : dir, f[0] == '/' ? "" : "/", f);
-        const Img *m = image(g, path, 1);
+        const Img *m = image(g, path, 1, 0);
         if (!m) fail(g, "cannot read %s", path);
         const MtlxInput *t = find(u, "texcoord");
         if (m) {
             V at = t && t->src_node >= 0 ? input(g, t) : uv(g);
-            int id = op4(g, SPT_G_TEXS, 0, m->wh, m->off, full(g, at, 2), NOSRC, NOSRC, NOSRC);
+            int id = op4(g, SPT_G_TEXS, lod_bits(g, m, at), m->wh, m->off, full(g, at, 2), NOSRC, NOSRC, NOSRC);
             op4(g, SPT_G_OUTS8, (uint32_t)slot, 0, 0, (S){id, 0}, NOSRC, NOSRC, NOSRC);
         }
         g->at = outer;

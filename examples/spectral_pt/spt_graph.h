@@ -13,6 +13,7 @@
 
 typedef struct SptGHit {
     float uv[2], p[3], n[3], t[3], v[3]; /* n: interpolated normal, unit; t: dP/du */
+    float lod; /* log2 of the footprint's width in uv (spt_g_lod) */
 } SptGHit;
 
 SPT_FN float spt_g_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -192,9 +193,8 @@ SPT_FN void spt_g_texel(const uint32_t *tx, uint32_t at, uint32_t srgb, float *o
     }
 }
 SPT_FN int spt_g_finite(float x) { return x - x == 0.0f; }
-SPT_FN void spt_g_tex(const uint32_t *tx, uint32_t off, uint32_t wh, uint32_t ext, const float *uv,
-                      const float *dflt, float *o) {
-    int w = (int)(wh & 0xffffu) + 1, h = (int)(wh >> 16) + 1;
+SPT_FN void spt_g_level(const uint32_t *tx, uint32_t off, int w, int h, uint32_t ext, const float *uv,
+                        const float *dflt, float *o) {
     uint32_t mu = ext / SPT_GT_U & 3u, mv = ext / SPT_GT_V & 3u, srgb = ext & SPT_GT_SRGB;
     float u = uv[0], v = uv[1];
     if (!spt_g_finite(u) || !spt_g_finite(v) || (mu == 3u && (u < 0.0f || u > 1.0f)) ||
@@ -224,9 +224,45 @@ SPT_FN void spt_g_tex(const uint32_t *tx, uint32_t off, uint32_t wh, uint32_t ex
         o[c] = a * (1.0f - dy) + b * dy;
     }
 }
-/* As spectex_sample: bilinear, periodic, 8 float words per texel. */
-SPT_FN void spt_g_texs(const uint32_t *tx, uint32_t off, uint32_t wh, const float *uv, float *o) {
+/* Mip levels for a lookup: the first texels, sizes and weight t of the finer level
+ * l[0] and the coarser one l[1]. 0 if the image itself serves. */
+typedef struct { uint32_t off[2]; int w[2], h[2]; float t; } SptGMip;
+SPT_FN int spt_g_mip(uint32_t off, uint32_t wh, uint32_t ext, float lod, uint32_t words, SptGMip *m) {
     int w = (int)(wh & 0xffffu) + 1, h = (int)(wh >> 16) + 1;
+    uint32_t bits = ext / SPT_GT_LOD;
+    if (bits == 0u) return 0;
+    lod += 0.5f * log2f((float)w * (float)h) + ((float)bits - 512.0f) * 0.125f;
+    if (!(lod > 0.0f)) return 0;
+    float l = floorf(lod);
+    m->t = lod - l;
+    for (float k = 0.0f; k < l && (w > 1 || h > 1); k += 1.0f) {
+        off += (uint32_t)w * (uint32_t)h * words;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    m->off[0] = off; m->w[0] = w; m->h[0] = h;
+    if (w > 1 || h > 1) {
+        off += (uint32_t)w * (uint32_t)h * words;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    m->off[1] = off; m->w[1] = w; m->h[1] = h;
+    return 1;
+}
+SPT_FN void spt_g_tex(const uint32_t *tx, uint32_t off, uint32_t wh, uint32_t ext, const float *uv,
+                      const float *dflt, float lod, float *o) {
+    SptGMip m;
+    if (!spt_g_mip(off, wh, ext, lod, 1u, &m)) {
+        spt_g_level(tx, off, (int)(wh & 0xffffu) + 1, (int)(wh >> 16) + 1, ext, uv, dflt, o);
+        return;
+    }
+    float a[4], b[4];
+    spt_g_level(tx, m.off[0], m.w[0], m.h[0], ext, uv, dflt, a);
+    spt_g_level(tx, m.off[1], m.w[1], m.h[1], ext, uv, dflt, b);
+    for (int c = 0; c < 4; c++) o[c] = a[c] + m.t * (b[c] - a[c]);
+}
+/* As spectex_sample: bilinear, periodic, 8 float words per texel. */
+SPT_FN void spt_g_levels(const uint32_t *tx, uint32_t off, int w, int h, const float *uv, float *o) {
     float x = (uv[0] - floorf(uv[0])) * (float)w - 0.5f;
     float y = ((1.0f - uv[1]) - floorf(1.0f - uv[1])) * (float)h - 0.5f;
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
@@ -238,6 +274,19 @@ SPT_FN void spt_g_texs(const uint32_t *tx, uint32_t off, uint32_t wh, const floa
         float d = spt_g_bits(tx[off + (yb + xa) * 8u + k]), e = spt_g_bits(tx[off + (yb + xb) * 8u + k]);
         o[k] = (a + fx * (b - a)) * (1.0f - fy) + (d + fx * (e - d)) * fy;
     }
+}
+
+SPT_FN void spt_g_texs(const uint32_t *tx, uint32_t off, uint32_t wh, uint32_t ext, const float *uv,
+                       float lod, float *o) {
+    SptGMip m;
+    if (!spt_g_mip(off, wh, ext, lod, 8u, &m)) {
+        spt_g_levels(tx, off, (int)(wh & 0xffffu) + 1, (int)(wh >> 16) + 1, uv, o);
+        return;
+    }
+    float b[8];
+    spt_g_levels(tx, m.off[0], m.w[0], m.h[0], uv, o);
+    spt_g_levels(tx, m.off[1], m.w[1], m.h[1], uv, b);
+    for (int k = 0; k < 8; k++) o[k] += m.t * (b[k] - o[k]);
 }
 
 /* ---- geometry ------------------------------------------------------------------ */
@@ -290,6 +339,20 @@ SPT_FN void spt_g_hit(const float *verts, const float *uvs, const float *nrm, ui
         float b[3];
         spt_g_onb(h->n, h->t, b);
     }
+    h->lod = -1e30f;
+}
+/* A cone of the given width that meets the triangle: the width in uv of a square
+ * with the footprint's area. */
+SPT_FN float spt_g_lod(const float *verts, const float *uvs, uint32_t tri, const float *dir, float width) {
+    const float *v = verts + tri * 9u, *t = uvs + tri * 6u;
+    float e1[3], e2[3], g[3];
+    if (!(width > 0.0f)) return -1e30f;
+    for (int c = 0; c < 3; c++) { e1[c] = v[3 + c] - v[c]; e2[c] = v[6 + c] - v[c]; }
+    spt_cross(g, e1, e2);
+    float a = sqrtf(spt_dot(g, g)), c = fabsf(spt_dot(g, dir)) / a;
+    float q = fabsf((t[2] - t[0]) * (t[5] - t[1]) - (t[3] - t[1]) * (t[4] - t[0]));
+    if (!(a > 0.0f) || !(q > 0.0f)) return -1e30f;
+    return 0.5f * log2f(width * width * q / (a * fmaxf(c, 0.01f)));
 }
 
 /* ---- the interpreter -------------------------------------------------------------- */
@@ -399,8 +462,8 @@ SPT_FN void spt_g_run(const uint32_t *code, uint32_t n, const float *K, const ui
                 if (ext != SPT_GG_P) spt_g_unitv(o);
             }
             break;
-        case SPT_G_TEX: spt_g_tex(texels, w[2], imm, ext, a, b, o); break;
-        case SPT_G_TEXS: spt_g_texs(texels, w[2], imm, a, o); break;
+        case SPT_G_TEX: spt_g_tex(texels, w[2], imm, ext, a, b, h->lod, o); break;
+        case SPT_G_TEXS: spt_g_texs(texels, w[2], imm, ext, a, h->lod, o); break;
         case SPT_G_NORMALMAP: spt_g_normalmap(h, a, b[0], o); break;
         case SPT_G_OUT: for (uint32_t i = 0u; i < ext; i++) rec[imm + i] = a[i]; continue;
         case SPT_G_OUTRGB: {
@@ -444,6 +507,8 @@ SPT_FN void spt_k_graph(const SptKScene *s, uint32_t i, const SptPath *P, const 
     for (uint32_t k = 0u; k < SPT_GR_N; k++) rec[k] = s->tex[m->lb + k];
     SptGHit g;
     spt_g_hit(s->verts, s->uvs, s->nrm, h->prim_id, h->u, h->v, rays[i].dir, &g);
+    if (s->cone_px > 0.0f)
+        g.lod = spt_g_lod(s->verts, s->uvs, h->prim_id, rays[i].dir, p->cone + spt_cone(s, p) * h->t);
     spt_g_run(s->prog + m->g_off, m->g_n, s->tex + m->g_const, s->texels, s->tex, p->lam, &g, rec);
     if (m->g_flags & SPT_GF_NORMAL) {
         /* The normal keeps its side of the interpolated one; both are turned

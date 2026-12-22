@@ -31,7 +31,7 @@ const float PI = 3.14159265358979;
 const uint NO_HIT = 0xFFFFFFFFu;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint mirror; uint mono; uint pad2; vec4 sigma; };
+              uint depth; uint mirror; uint mono; float cone; vec4 sigma; };
 struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
@@ -64,6 +64,8 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define P_ENV       uintBitsToFloat(SU[23])
 #define P_LIGHT     uintBitsToFloat(SU[24])
 #define CLAMP       uintBitsToFloat(SU[25])
+#define CONE_PX     uintBitsToFloat(SU[27])
+#define CONE_B      uintBitsToFloat(SU[28])
 #define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
@@ -266,6 +268,7 @@ void start_path(uint i) {
     P[i].mirror = 0u;
     P[i].mono = 0u;
     P[i].sigma = vec4(0.0);
+    P[i].cone = 0.0;
 #endif
     float sx = (float(px) + rnd(i, pass_, 0u, 1u)) / float(pc.w);
     float sy = (float(py) + rnd(i, pass_, 0u, 2u)) / float(pc.h);
@@ -530,6 +533,12 @@ void shade(uint i) {
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
 #ifdef SPT_LB
+#ifdef SPT_LB
+    if (CONE_PX > 0.0 && P[i].medium == 0u && prim != NO_HIT) { // spt_cone
+        float pb = P[i].pdf_bsdf;
+        P[i].cone += (pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX) * ht;
+    }
+#endif
     if (GLASS && P[i].medium == 0u && prim != NO_HIT) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
 #endif
 

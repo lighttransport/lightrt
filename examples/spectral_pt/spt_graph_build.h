@@ -17,6 +17,9 @@ void spt_graph_free(SptGraph *g);
 /* Keeps operations on constants in the programs (for tests of the interpreters). */
 void spt_graph_no_folding(SptGraph *g);
 
+/* From now on images get mip levels, for SptKScene.cone_px (--mipmaps). */
+void spt_graph_mipmaps(int on);
+
 /* Starts a material's program; doc may be NULL. */
 void spt_graph_begin(SptGraph *g, const MtlxDoc *doc);
 /* The surface node of doc as a LightBSDF material: parameters, emission and

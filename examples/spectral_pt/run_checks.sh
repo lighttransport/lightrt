@@ -326,4 +326,17 @@ for be in cpu cuda vk; do
             --out "$OUT/glass_lights" --backend "$be" --jobs 2
     fi
 done
+# 24. mip levels: less error at few samples, the same image at many
+if [ -d "$MR" ]; then
+    for be in cpu cuda vk; do
+        [ "$be" = cpu ] && ref=1024 || ref=4096
+        if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            python3 "$HERE/scripts/check_mipmaps.py" --bin "$BIN" --resources "$MR" --ref-spp "$ref" \
+                --out "$OUT/mipmaps" --backend "$be"
+        fi
+    done
+else
+    echo "skip: 24 (set MATERIALX_RESOURCES)"
+fi
 echo "all checks passed"

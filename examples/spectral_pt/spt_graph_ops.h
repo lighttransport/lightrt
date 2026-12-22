@@ -80,6 +80,9 @@
 #define SPT_GT_CLOSEST 2u
 #define SPT_GT_U 4u  /* address modes, 2 bits each: 0 periodic, 1 clamp, 2 mirror, 3 constant */
 #define SPT_GT_V 16u
+/* bits 6-15: 0 = no mip levels; else levels follow the image, each half the size
+ * down to 1x1, and 512 + 8 log2 of the texture coordinate's scale to the surface's uv */
+#define SPT_GT_LOD 64u
 
 /* The record of a hit, in floats: the SPT_LB_* parameters, then */
 #define SPT_GR_BASEW 26u /* base_weight */

@@ -3,7 +3,7 @@
  *
  *   spectral_pt scene.obj [--cam scene.cam] [--backend cpu|cuda|vk]
  *               [--spp N] [--w W] [--h H] [--depth D] [--seed S]
- *               [--exposure E] [--clamp V] [--out prefix] [--check-uniform]
+ *               [--exposure E] [--clamp V] [--mipmaps] [--out prefix] [--check-uniform]
  *   spectral_pt --diff a.exr b.exr [tol]
  *
  * Integrator: hero-wavelength sampling (SPT_NLAMBDA wavelengths per path,
@@ -24,6 +24,7 @@
 
 #include "exr.h"
 #include "spt.h"
+#include "spt_graph_build.h"
 #include "spt_mtlx.h"
 
 #define SP_YBAR_INTEGRAL 106.856639f /* integral of ybar over 380-780 nm */
@@ -933,6 +934,7 @@ static int diff_exr(const char *a, const char *b, double tol) {
 }
 
 int main(int argc, char **argv) {
+    int mipmaps = 0;
     if (argc == 2 && strcmp(argv[1], "--check-btdf") == 0) return check_btdf();
     if (argc == 2 && strcmp(argv[1], "--check-exit") == 0) return check_exit();
     if (argc == 2 && strcmp(argv[1], "--check-swap") == 0) return check_swap();
@@ -971,6 +973,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--depth") && more) o.depth = atoi(argv[++i]);
         else if (!strcmp(a, "--seed") && more) o.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(a, "--exposure") && more) o.exposure = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--mipmaps")) mipmaps = 1;
         else if (!strcmp(a, "--clamp") && more) o.clamp = (float)atof(argv[++i]);
         else if (!strcmp(a, "--out") && more) outp = argv[++i];
         else if (!strcmp(a, "--check-uniform")) check = 1;
@@ -989,7 +992,7 @@ int main(int argc, char **argv) {
                 "       spectral_pt scene.glb|.gltf|.obj --mtlx materials.mtlx ...\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--clamp V] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
+                "       [--clamp V] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
                 "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb\n"
@@ -1013,6 +1016,7 @@ int main(int argc, char **argv) {
 
     SptScene scene;
     char err[512] = "";
+    spt_graph_mipmaps(mipmaps);
     if (!(mtlx ? spt_scene_load_mtlx(obj, mtlx, &scene, err, sizeof err)
                : spt_scene_load(obj, &scene, err, sizeof err))) {
         fprintf(stderr, "error: %s\n", err);
@@ -1050,6 +1054,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     kh.k.clamp = o.clamp > 0.0f ? o.clamp : 0.0f;
+    if (mipmaps) {
+        kh.k.cone_b = 1.0f / sqrtf((float)o.spp);
+        kh.k.cone_px = 2.0f * kh.k.cam.tan_h / (float)o.h * kh.k.cone_b;
+    }
     printf("scene: %zu triangles, %zu materials, %zu emissive triangles; backend %s (%s)\n",
            scene.ntris, scene.nmats, scene.nlights, backend, rr->name);
 

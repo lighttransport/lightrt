@@ -310,7 +310,16 @@ every hit and writes the surface's parameters to a 50-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
-RGBA, spectral ones as 8 floats per texel, in one buffer without mipmaps.
+RGBA, spectral ones as 8 floats per texel, in one buffer.
+
+`--mipmaps` adds mip levels to graph and `map_lb_*` images (a third more
+memory) and filters each lookup over the path's share of the pixel or of the
+last bounce's lobe. That share shrinks with the sample count, so the image still
+converges to the unfiltered one. The gain is modest, because most noise at few
+samples comes from the wavelengths: 4 to 6 % less luminance error on a floor of
+small high-contrast tiles, at no measurable cost in time. Textures whose
+coordinates are not a linear function of the surface's uv, and `Kd` maps, are not
+filtered. It is off by default; `mtlxrender --spectral` does not filter either.
 
 In an `.mtl` file, `map_lb_<parameter> image.png` varies any single-valued
 `lb_*` parameter: the image's first channel, times the `lb_*` value if that key
@@ -611,6 +620,9 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     tinted, rough, mixed and thin glass, 0.93 % for dispersive glass, 0.57 % for
     MaterialX's unmodified chess set (limit 1 %). With a lamp and a sun, CUDA and
     Vulkan match the CPU (rel RMSE < 1e-2).
+24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
+    samples, which must be closer to a 4096-sample image with `--mipmaps` than
+    without, and with 4096, where both must agree (mean within 0.1 %).
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

@@ -9,7 +9,7 @@
 layout(local_size_x = 64) in;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint mirror; uint mono; uint pad2; vec4 sigma; };
+              uint depth; uint mirror; uint mono; float cone; vec4 sigma; };
 layout(std430, binding = 0) readonly buffer SceneF { float SF[]; };
 layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 layout(std430, binding = 2) readonly buffer Paths { Path P[]; };
@@ -25,8 +25,10 @@ layout(push_constant) uniform PC { uint n; } pc;
 #define mats(i)  SU[SU[8] + (i)]
 #define nrm(i)   SF[SU[20] + (i)]
 #define prog(i)  SU[SU[26] + (i)]
+#define CONE_PX  uintBitsToFloat(SU[27])
+#define CONE_B   uintBitsToFloat(SU[28])
 
-struct Hit { vec2 uv; vec3 p, n, t, v; };
+struct Hit { vec2 uv; vec3 p, n, t, v; float lod; }; // as SptGHit
 Hit H;
 vec4 R[SPT_G_NREG];
 float rec[SPT_GR_N];
@@ -193,8 +195,7 @@ vec4 texel(uint at, bool srgb) {
     if (srgb) v.rgb = uintBitsToFloat(uvec3(TX[b.r], TX[b.g], TX[b.b]));
     return v;
 }
-vec4 sample_tex(uint off, uint wh, uint ext, vec2 uv, vec3 dflt) {
-    int w = int(wh & 0xffffu) + 1, h = int(wh >> 16) + 1;
+vec4 sample_level(uint off, int w, int h, uint ext, vec2 uv, vec3 dflt) {
     uint mu = ext / SPT_GT_U & 3u, mv = ext / SPT_GT_V & 3u;
     bool srgb = (ext & SPT_GT_SRGB) != 0u;
     float u = uv.x, v = uv.y;
@@ -213,9 +214,36 @@ vec4 sample_tex(uint off, uint wh, uint ext, vec2 uv, vec3 dflt) {
     vec4 b = texel(yb + xa, srgb) * (1.0 - dx) + texel(yb + xb, srgb) * dx;
     return a * (1.0 - dy) + b * dy;
 }
-vec4 spec4(uint at) { return uintBitsToFloat(uvec4(TX[at], TX[at + 1u], TX[at + 2u], TX[at + 3u])); }
-void sample_texs(uint off, uint wh, vec2 uv, out vec4 lo, out vec4 hi) {
+// mip levels as spt_g_mip in spt_graph.h
+struct Mip { uint off0, off1; int w0, h0, w1, h1; float t; };
+void halve(inout uint off, inout int w, inout int h, uint words) {
+    if (w == 1 && h == 1) return;
+    off += uint(w) * uint(h) * words;
+    w = max(w / 2, 1);
+    h = max(h / 2, 1);
+}
+bool mip(uint off, uint wh, uint ext, uint words, out Mip m) {
     int w = int(wh & 0xffffu) + 1, h = int(wh >> 16) + 1;
+    uint bits = ext / SPT_GT_LOD;
+    if (bits == 0u) return false;
+    float lod = H.lod + 0.5 * log2(float(w) * float(h)) + (float(bits) - 512.0) * 0.125;
+    if (!(lod > 0.0)) return false;
+    float l = floor(lod);
+    m.t = lod - l;
+    for (float k = 0.0; k < l && (w > 1 || h > 1); k += 1.0) halve(off, w, h, words);
+    m.off0 = off; m.w0 = w; m.h0 = h;
+    halve(off, w, h, words);
+    m.off1 = off; m.w1 = w; m.h1 = h;
+    return true;
+}
+vec4 sample_tex(uint off, uint wh, uint ext, vec2 uv, vec3 dflt) {
+    Mip m;
+    if (!mip(off, wh, ext, 1u, m)) return sample_level(off, int(wh & 0xffffu) + 1, int(wh >> 16) + 1, ext, uv, dflt);
+    vec4 a = sample_level(m.off0, m.w0, m.h0, ext, uv, dflt);
+    return a + m.t * (sample_level(m.off1, m.w1, m.h1, ext, uv, dflt) - a);
+}
+vec4 spec4(uint at) { return uintBitsToFloat(uvec4(TX[at], TX[at + 1u], TX[at + 2u], TX[at + 3u])); }
+void sample_levels(uint off, int w, int h, vec2 uv, out vec4 lo, out vec4 hi) {
     float x = (uv.x - floor(uv.x)) * float(w) - 0.5;
     float y = ((1.0 - uv.y) - floor(1.0 - uv.y)) * float(h) - 0.5;
     int x0 = int(floor(x)), y0 = int(floor(y));
@@ -227,6 +255,19 @@ void sample_texs(uint off, uint wh, vec2 uv, out vec4 lo, out vec4 hi) {
     lo = (a + fx * (b - a)) * (1.0 - fy) + (c + fx * (d - c)) * fy;
     a = spec4(o.x + 4u); b = spec4(o.y + 4u); c = spec4(o.z + 4u); d = spec4(o.w + 4u);
     hi = (a + fx * (b - a)) * (1.0 - fy) + (c + fx * (d - c)) * fy;
+}
+
+void sample_texs(uint off, uint wh, uint ext, vec2 uv, out vec4 lo, out vec4 hi) {
+    Mip m;
+    if (!mip(off, wh, ext, 8u, m)) {
+        sample_levels(off, int(wh & 0xffffu) + 1, int(wh >> 16) + 1, uv, lo, hi);
+        return;
+    }
+    vec4 a, b;
+    sample_levels(m.off0, m.w0, m.h0, uv, lo, hi);
+    sample_levels(m.off1, m.w1, m.h1, uv, a, b);
+    lo += m.t * (a - lo);
+    hi += m.t * (b - hi);
 }
 
 // ---- geometry ----
@@ -372,7 +413,7 @@ void run(uint pc0, uint n, vec3 lam) {
         case SPT_G_TEX: o = sample_tex(w2, imm, ext, a.xy, b.xyz); break;
         case SPT_G_TEXS: {
             vec4 hi;
-            sample_texs(w2, imm, a.xy, o, hi);
+            sample_texs(w2, imm, ext, a.xy, o, hi);
             R[(dst + 1u) & (SPT_G_NREG - 1u)] = hi;
             break;
         }
@@ -435,6 +476,14 @@ void main() {
     float det = d1.x * d2.y - d1.y * d2.x;
     if (abs(det) > 1e-12) H.t = (e1 * d2.y - e2 * d1.y) * (1.0 / det);
     else { vec3 b; onb(H.n, H.t, b); }
+
+    H.lod = -1e30;
+    if (CONE_PX > 0.0) { // spt_g_lod
+        float pb = P[i].pdf_bsdf, spread = pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX;
+        float width = P[i].cone + spread * uintBitsToFloat(hits[i * 4u]);
+        float a = sqrt(dot(ng, ng)), c = abs(dot(ng, dir)) / a, area = abs(det);
+        if (width > 0.0 && a > 0.0 && area > 0.0) H.lod = 0.5 * log2(width * width * area / (a * max(c, 0.01)));
+    }
 
     uint lb = mats(mb + 19u);
     for (uint k = 0u; k < SPT_GR_N; k++) rec[k] = tex(lb + k);

@@ -16,7 +16,7 @@
 
 #define SHADE_BINDINGS 13
 #define GRAPH_BINDINGS 7
-#define SU_HEAD 27
+#define SU_HEAD 29
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -35,10 +35,10 @@ typedef struct {
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 27-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * 29-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
  * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
  * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light,
- * clamp and the offset of the graph programs. */
+ * clamp, the offset of the graph programs, cone_px and cone_b. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     size_t nl = kh->nlights ? kh->nlights : 1;
@@ -77,6 +77,8 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[23], &k->p_env, sizeof(float));
     memcpy(&hd[24], &k->p_light, sizeof(float));
     memcpy(&hd[25], &k->clamp, sizeof(float));
+    memcpy(&hd[27], &k->cone_px, sizeof(float));
+    memcpy(&hd[28], &k->cone_b, sizeof(float));
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;

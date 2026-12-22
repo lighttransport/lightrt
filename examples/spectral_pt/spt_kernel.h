@@ -91,7 +91,7 @@ typedef struct SptPath {
     uint32_t depth;  /* events so far on the current path */
     uint32_t mirror; /* 1 if the last bounce was a diffracting surface's delta lobe */
     uint32_t mono;   /* 1 once a dispersive surface has left only lane 0 */
-    uint32_t pad;
+    float cone;      /* --mipmaps: width of the path's cone at the ray's origin */
     float sigma[3];  /* absorption per unit length at lanes 0-2, inside glass */
     uint32_t pad2;
 } SptPath; /* 20 words */
@@ -154,6 +154,10 @@ typedef struct SptKScene {
     float p_sun;     /* NEE probabilities: sun, environment map, area lights */
     float p_env;
     float p_light;
+    /* --mipmaps: a path stands for the area between it and the pixel's other
+     * samples. Spread angle of a camera or mirror segment, and 1/sqrt(spp), which over
+     * sqrt(pdf) is that of other bounces. 0: off */
+    float cone_px, cone_b;
     float clamp;     /* max indirect specular radiance per band; 0 disables */
     uint32_t w, h;
     uint32_t seed;
@@ -166,6 +170,11 @@ typedef struct SptKScene {
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
     SptCamK cam;
 } SptKScene;
+
+/* Spread angle of the current segment's cone. */
+SPT_FN float spt_cone(const SptKScene *s, const SptPath *p) {
+    return p->pdf_bsdf > 0.0f ? fminf(s->cone_b / sqrtf(p->pdf_bsdf), 1.0f) : s->cone_px;
+}
 
 /* ---- RNG: counter-based, identical on every backend --------------------- */
 SPT_FN uint32_t spt_hash4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
@@ -677,6 +686,7 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     p->depth = 0u;
     p->medium = 0u;
     p->pdf_bsdf = 0.0f;
+    p->cone = 0.0f;
     p->mirror = p->mono = 0u;
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
@@ -732,6 +742,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     uint32_t d1 = depth + 1u;
     const uint32_t mirror = p->mirror;
     p->mirror = 0u;
+    if (s->cone_px > 0.0f && !p->medium && h->prim_id != SPT_NO_HIT) p->cone += spt_cone(s, p) * h->t;
     if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT) /* a segment inside glass */
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * h->t);
     /* inside a medium: the flight ended in a scattering event (no hit) or at
