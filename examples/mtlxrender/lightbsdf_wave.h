@@ -1,4 +1,4 @@
-/* EXT-006 experimental CPU wrapper. Unit directions, nm, randoms in [0,1).
+/* EXT-006 experimental wrapper, C and CUDA (GLSL: vk/shaders/lightbsdf_wave.glsl). Unit directions, nm, randoms in [0,1).
  * Unsupported materials retain EXT-004. Call both functions with the same controls. */
 #pragma once
 #include "lightbsdf_spectral.h"
@@ -11,7 +11,7 @@ typedef struct {
     float all_orders;   /* 0: first-order lobe (default); else the mix of wave_lobes.h */
 } LbsWave;
 
-static inline float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
+SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
     if (v.z <= 0 || p->transmission_weight > 0 || p->fluor_yield > 0) return 0;
     int c = p->base_metalness == 0 && p->coat_weight > 0;
     if (c ? (p->base_metalness != 0 || p->coat_weight <= 0)
@@ -22,14 +22,14 @@ static inline float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
     return lb_clamp01(c ? w.coat_wave_weight : w.wave_weight);
 }
 
-static inline float lbs_wave_budget(const LbState *s, float mu, int i) {
+SP_FN float lbs_wave_budget(const LbState *s, float mu, int i) {
     float u = lb_clamp01(s->p.coat_weight)*lb_albedo_upper(s->ac,s->f0c,mu);
     return lb_clamp01(fminf(u,1-lbs_coat_skin_through(s,mu,i)));
 }
 
 /* cache: per thread, zero-initialized; the all-order budgets of this vertex.
  * delta != NULL requests discrete mass only (pass the mirror as wi). */
-static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi,
+SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi,
                                    const float *nm, float *out, float *delta, float pdf,
                                    const LbParams *q_in, LbsWaveCache *cache) {
     float t = lbs_wave_mix(p,w,v);
@@ -70,7 +70,7 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
                 if (!(bo[j] > 0)) continue;
                 float pj = lbs_wl_density(j,r,q2)*wi.z;
                 pl += bo[j]*pj;
-                sum += pj*fminf(raw*share[j],fminf((b-d)*bo[j],(bi-di)*bn[j]));
+                sum += pj*lbs_wl_min(raw*share[j],lbs_wl_min((b-d)*bo[j],(bi-di)*bn[j]));
             }
             pdf += t*pl/6;
             out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
@@ -85,7 +85,7 @@ static inline float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v
     return pdf;
 }
 
-static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
+SP_FN float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
                                    const float *nm, float *out, float *delta, LbsWaveCache *cache) {
     float pdf = delta ? 0 : lbs_eval(p,v,wi,nm,out);
     if (!lbs_wave_mix(p,w,v)) return pdf;
@@ -94,7 +94,7 @@ static inline float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
     return lbs_wave_terms_prepared(p,w,v,wi,nm,out,delta,pdf,&q,cache);
 }
 
-static inline float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
+SP_FN float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
                                   const float *nm,float *out) {
     LbsWaveCache cache;
     memset(&cache,0,sizeof cache);
@@ -103,7 +103,7 @@ static inline float lbs_wave_eval(const LbsParams *p,LbsWave w,LbV v,LbV wi,
 
 /* Incoming direction of the continuous proposal: a spectral lane, then its lobe.
  * Returns 0 below the horizon. v is normalized. */
-static inline int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, float z,
+SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, float z,
                                 const float *nm, LbV *wi, LbsWaveCache *cache) {
     int c = p->base_metalness == 0, lane = (int)(3*z);
     if (lane > 2) lane = 2;
@@ -131,7 +131,7 @@ static inline int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, f
     return 1;
 }
 
-static inline int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,float x,float y,
+SP_FN int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,float x,float y,
                                   float z,uint32_t seed,const float *nm,LbSample *o) {
     float t = lbs_wave_mix(p,w,v);
     if (!t) return lbs_sample(p,v,u,x,y,z,seed,nm,o);

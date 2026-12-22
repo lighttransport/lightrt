@@ -318,7 +318,7 @@ if(BUILD_TESTING)
         # LightBSDF GLSL port against the C header and the Lean rows, and a
         # furnace through trace_materialx_path.comp. Skips without a device.
         add_executable(lightbsdf_vk_test
-            lightrt_vkew.c lightrt_c_tri.c tests/test_lightbsdf_vk.c)
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_lightbsdf_vk.c)
         target_include_directories(lightbsdf_vk_test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender
@@ -335,7 +335,7 @@ if(BUILD_TESTING)
 
         # GLSL skin factors at every float input (Lean LightBsdfSkinInputs tau_rel_vk / v_rel_vk). Skips without a device.
         add_executable(skin_glsl_exhaustive_vk
-            lightrt_vkew.c lightrt_c_tri.c tests/test_skin_glsl_exhaustive_vk.c)
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_skin_glsl_exhaustive_vk.c)
         target_include_directories(skin_glsl_exhaustive_vk PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender)
@@ -349,7 +349,7 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME skin_glsl_exhaustive_vk COMMAND skin_glsl_exhaustive_vk)
         add_executable(light_hair_vk_test
-            lightrt_vkew.c lightrt_c_tri.c tests/test_light_hair_vk.c)
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_light_hair_vk.c)
         target_include_directories(light_hair_vk_test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
         target_link_libraries(light_hair_vk_test ${CMAKE_DL_LIBS})
@@ -363,7 +363,7 @@ if(BUILD_TESTING)
 
         # Spectral LightBSDF (EXT-004): GLSL port against lightbsdf_spectral.h. Skips without a device.
         add_executable(lightbsdf_spectral_vk_test
-            lightrt_vkew.c lightrt_c_tri.c tests/test_lightbsdf_spectral_vk.c)
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_lightbsdf_spectral_vk.c)
         target_include_directories(lightbsdf_spectral_vk_test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender
@@ -377,6 +377,23 @@ if(BUILD_TESTING)
             target_link_libraries(lightbsdf_spectral_vk_test m)
         endif()
         add_test(NAME lightbsdf_spectral_vk_test COMMAND lightbsdf_spectral_vk_test)
+
+        # Wave diffraction (EXT-006): GLSL port against lightbsdf_wave.h. Skips without a device.
+        add_executable(lightbsdf_wave_vk_test
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_lightbsdf_wave_vk.c)
+        target_include_directories(lightbsdf_wave_vk_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender/tests)
+        target_link_libraries(lightbsdf_wave_vk_test ${CMAKE_DL_LIBS})
+        if(Threads_FOUND)
+            target_link_libraries(lightbsdf_wave_vk_test Threads::Threads)
+        endif()
+        if(NOT MSVC)
+            target_compile_options(lightbsdf_wave_vk_test PRIVATE -ffp-contract=off)
+            target_link_libraries(lightbsdf_wave_vk_test m)
+        endif()
+        add_test(NAME lightbsdf_wave_vk_test COMMAND lightbsdf_wave_vk_test)
     endif()
 endif()
 
