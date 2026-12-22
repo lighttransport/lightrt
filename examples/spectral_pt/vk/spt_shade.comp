@@ -32,7 +32,7 @@ const uint NO_HIT = 0xFFFFFFFFu;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
               uint depth; uint mirror; uint mono; float cone; vec4 sigma; };
-struct Shadow { vec4 L; uint valid; uint pad0; uint pad1; uint pad2; };
+struct Shadow { vec4 L; uint valid; uint light; uint b1; uint b2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
 // first 10 words of SU are the start offsets, words 10..19 the environment
@@ -422,7 +422,25 @@ uint g_rec = 0xFFFFFFFFu;
 #define lbf3(k) vec3(lbf(k), lbf(k + 1u), lbf(k + 2u))
 struct Lb { LbsParams p; LbParams q; LbsWave w; vec3 nm, tx, ty, ns, v; };
 
-Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir) {
+// turn the frame about ns so that tx is the brush direction (spt_lb_brush, spt_tri_du)
+void lb_brush(vec3 ns, vec3 du, float turns, inout vec3 tx, inout vec3 ty) {
+    vec3 t = du - dot(du, ns) * ns;
+    float d = length(t), sn, cs;
+    if (!(d > 1e-6 * length(du))) return;
+    t /= d;
+    lb_sincos_turn(turns - floor(turns), sn, cs);
+    tx = cs * t + sn * cross(ns, t);
+    ty = cross(ns, tx);
+}
+vec3 tri_du(uint tri) {
+    uint t = tri * 6u;
+    vec3 v0 = vtx(tri, 0u);
+    vec2 a = vec2(uvs(t + 2u) - uvs(t), uvs(t + 3u) - uvs(t + 1u)), b = vec2(uvs(t + 4u) - uvs(t), uvs(t + 5u) - uvs(t + 1u));
+    float det = a.x * b.y - a.y * b.x;
+    return abs(det) > 1e-12 ? ((vtx(tri, 1u) - v0) * b.y - (vtx(tri, 2u) - v0) * a.y) / det : vec3(0.0);
+}
+
+Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tri) {
     Lb b;
     const vec4 z = vec4(0.0), one = vec4(1.0, 0.0, 0.0, 0.0);
     b.p.base_weight = HAS_REC ? REC[g_rec + SPT_GR_BASEW] : 1.0; b.p.base_lo = z; b.p.base_hi = z; b.p.base_metalness = lbf(0u);
@@ -436,7 +454,7 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir) {
     b.p.thin_walled = false; b.p.compensate = false;
     b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
     b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
-    b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u));
+    b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u));
     b.nm = lam3; b.ns = ns;
     b.q = lbs_lane_params(b.p, lam3);
     b.q.base_color = kd3;
@@ -446,6 +464,8 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir) {
         b.q.subsurface_color = one_wl ? sc.xxx : sc;
     }
     frame(ns, b.tx, b.ty);
+    if (b.w.correlation_length_v_nm > 0.0 || b.w.coat_correlation_length_v_nm > 0.0)
+        lb_brush(ns, tri_du(tri), lbf(28u), b.tx, b.ty);
     b.v = lb_normalize(-vec3(dot(dir, b.tx), dot(dir, b.ty), dot(dir, ns)));
     return b;
 }
@@ -514,6 +534,7 @@ void kill(uint i, vec4 T) { P[i].T = T; P[i].alive = 0u; inert_ray(i); }
 
 void shade(uint i) {
     S[i].valid = 0u;
+    S[i].light = 0u;
     float sr[8];
     set_ray(sr, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, -1.0);
     store_sray(i, sr);
@@ -729,14 +750,14 @@ void shade(uint i) {
     }
 
 #ifdef SPT_LB
-    const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph, not a sampled light
+    const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph
 #else
     const bool varying_ke = false;
 #endif
     if (!exiting && (mats(mb + 6u) != 0u || varying_ke) && cos_front > 0.0) {
         float w = 1.0;
         float pb = P[i].pdf_bsdf;
-        if (pb > 0.0 && !varying_ke) {
+        if (pb > 0.0 && tri_light(tri) >= 0.0) {
             uint li = uint(tri_light(tri));
             float pl = P_LIGHT * light_pmf(li) / sp.area * ht * ht / cos_front;
             w = pb * pb / (pb * pb + pl * pl);
@@ -754,6 +775,12 @@ void shade(uint i) {
             for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
         accum(i, lam, L);
     }
+#ifdef SPT_LB
+    if (GRAPH != 0u && !exiting && (mats(mb + 23u) & SPT_GF_SCALE) != 0u) { // weight of the BSDF graph
+        const uint g = i * SPT_GR_N;
+        T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
+    }
+#endif
 
     vec3 n = cos_front < 0.0 ? -ng : ng;
     vec3 ns = exiting || ggx ? ns_ex : shading_normal(tri, hu, hv, n);
@@ -785,7 +812,7 @@ void shade(uint i) {
             T = vec4(3.0 * T.x, 0.0, 0.0, T.w);
         }
         bool mono = P[i].mono != 0u;
-        lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir);
+        lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir, tri);
         if (glass) lb_glass(lbs, mono, thin);
         // the light branches fill in a white Lambertian without MIS; the BSDF and the MIS weight follow
         kd = vec4(1.0);
@@ -877,6 +904,13 @@ void shade(uint i) {
                        cos_s / pl;
             S[i].L = L;
             S[i].valid = 1u;
+#ifdef SPT_LB
+            if (GRAPH != 0u && (mats(lb + 23u) & SPT_GF_EMIT) != 0u) { // spt_graph.comp, mode 1
+                S[i].light = lt + 1u;
+                S[i].b1 = floatBitsToUint(u2 * su);
+                S[i].b2 = floatBitsToUint(1.0 - su);
+            }
+#endif
             set_ray(sr, org, wi, 0.0, dist * (1.0 - 1e-4));
             store_sray(i, sr);
         }

@@ -31,7 +31,9 @@ KEYS = {"metal": ("lb_metalness", "base_metalness"), "rough": ("lb_roughness", "
         "length": ("lb_wave_length", "correlation_length_nm"), "coat_wave": ("lb_coat_wave", "coat_wave_weight"),
         "coat_height": ("lb_coat_wave_height", "coat_height_rms_nm"),
         "coat_length": ("lb_coat_wave_length", "coat_correlation_length_nm"),
-        "orders": ("lb_wave_all_orders", "wave_all_orders")}
+        "orders": ("lb_wave_all_orders", "wave_all_orders"),
+        "length_v": ("lb_wave_length_v", "correlation_length_v_nm"), "turn": ("lb_wave_rotation", "wave_rotation"),
+        "coat_length_v": ("lb_coat_wave_length_v", "coat_correlation_length_v_nm")}
 CASES = {
     "metal": dict(metal=1, rough=0.3),
     "plastic": dict(rough=0.25),
@@ -41,7 +43,10 @@ CASES = {
     "wave_all": dict(metal=1, wave=1, height=120, length=3000, orders=1),
     "coat_wave_first": dict(rough=0.6, coat=1, coat_rough=0.2, coat_wave=1, coat_height=40, coat_length=3000),
     "coat_wave_all": dict(rough=0.6, coat=1, coat_rough=0.2, coat_wave=1, coat_height=120, coat_length=3000,
-                          orders=1)}
+                          orders=1),
+    "brushed": dict(metal=1, wave=1, height=120, length=8000, length_v=600, turn=0.1, orders=1),
+    "brushed_coat": dict(rough=0.6, coat=1, coat_rough=0.2, coat_wave=1, coat_height=40, coat_length=600,
+                         coat_length_v=8000, turn=-0.05)}
 WALLS = {"bright": (dict(rough=0.5), [(380, 0.8), (780, 0.8)]), "dark": (dict(rough=0.5), [(380, 0.03), (780, 0.03)])}
 QUADS = {"plate": [(-1, 0, 1), (1, 0, 1), (1, 0, -1), (-1, 0, -1)],
          "bright": [(-1, 0, -1), (0, 0, -1), (0, 1, -1), (-1, 1, -1)],
@@ -56,7 +61,10 @@ def write(out, params, lights=False, sky=None):
     for i, (name, quad) in enumerate(QUADS.items()):
         obj += ["v %g %g %g" % p for p in quad]
         b = 4 * i + 1
-        obj += [f"o {name}", f"usemtl {name}", f"f {b} {b+1} {b+2}", f"f {b} {b+2} {b+3}"]
+        f = "%d/%d" if name == "plate" and "turn" in params else "%d"  # a skewed map, for the brush direction
+        f = [f % ((v, v) if "/" in f else v) for v in range(b, b + 4)]
+        obj += ["vt 0 0", "vt 2 0.5", "vt 1.7 1.5", "vt -0.3 1"] if "/" in f[0] else []
+        obj += [f"o {name}", f"usemtl {name}", "f %s %s %s" % (f[0], f[1], f[2]), "f %s %s %s" % (f[0], f[2], f[3])]
         p, spectrum = mats[name]
         lo, hi = spectrum[0][1], spectrum[-1][1]
         mtl += [f"newmtl {name}", "Kd_spectral 380 400 %g %g" % (lo, hi)]

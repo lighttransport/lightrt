@@ -230,6 +230,8 @@ spectrum or map; the other parameters are constants or
 | `lb_ior_sellmeier`, `lb_coat_ior_sellmeier` | off | dispersion: B1 B2 B3 C1 C2 C3 (µm²) |
 | `lb_wave`, `lb_wave_height`, `lb_wave_length` | 0, 27, 1000 | diffraction of an uncoated pure metal: weight, RMS height and correlation length (nm) |
 | `lb_coat_wave`, `lb_coat_wave_height`, `lb_coat_wave_length` | 0, 20, 1000 | the same for a coat on a non-metal |
+| `lb_wave_length_v`, `lb_coat_wave_length_v` | 0 | [brushed](#brushed-metal) surfaces: correlation length across the first one; 0 means equal |
+| `lb_wave_rotation` | 0 | turns the brushing direction in the surface; 1 is a full turn |
 | `lb_wave_all_orders` | 0 | 1: all scattering orders |
 | `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
 | `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
@@ -252,6 +254,34 @@ sun's disc. Fluorescence and LightBSDF's skin diffusion are not
 supported (in MTL or MaterialX); `sss_*` keys cannot be combined with `lb_*`. A 512×512 image with 64
 samples of an all-orders metal takes 1.5 s on Vulkan (RTX 3070) and 13.8 s on
 a 32-thread CPU.
+
+### Brushed metal
+
+```
+newmtl brushed
+Kd_spectral 380 400 0.55 0.95
+lb_metalness 1
+lb_wave 1
+lb_wave_all_orders 1
+lb_wave_height 213
+lb_wave_length 336000
+lb_wave_length_v 3500
+```
+
+`lb_wave_length` runs along the scratches and `lb_wave_length_v` across them;
+light spreads mostly across. The axes are the direction of increasing u on the
+surface and its perpendicular, turned by `lb_wave_rotation`; without uvs an
+arbitrary fixed direction is used. In MaterialX the inputs are
+`correlation_length_v_nm`, `coat_correlation_length_v_nm` and `wave_rotation`,
+and all of them can be textured, for instance for circular brushing.
+
+The numbers above were fitted to the reflection of a brushed steel sample
+(Dong et al. 2015), not taken from its height maps: real scratches are not a
+Gaussian surface, so the measured height and lengths do not predict the
+highlight. Fitted, four samples match with an error of 0.13 to 0.26 of the
+reflected light, against 1.6 to 1.7 with a single length. The mass of a stretched lobe above the horizon has no closed
+form; an upper bound is used, which never adds light and in three test cases
+loses at most 1 % more of it than the exact mass would.
 
 ### Glass
 
@@ -306,7 +336,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 50-float record that the
+every hit and writes the surface's parameters to a 57-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
@@ -329,12 +359,34 @@ is present (so `lb_wave_height 150` sets the height of white in nm).
 Supported nodes: images (`image`, `tiledimage`, `hextiledimage`, `gltf_image`,
 spectral textures), `normalmap`, geometry, math, matrices, conditionals, mixing
 and compositing, colour and channel nodes, ramps, splits, shape patterns and all
-noises. Anything else stops with an error that names the node: layered BSDF
-graphs, hair, `hextilednormalmap` and UDIMs.
+noises. Anything else stops with an error that names the node, such as hair,
+`hextilednormalmap` and UDIMs.
 
-Emission that varies over a surface is found only by paths that hit it, because
-sampling it as a light would mean running the graph there. A small, bright
-textured emitter is therefore noisy; one with constant emission is sampled.
+### BSDF graphs
+
+A `surface` node with a graph of BSDFs is supported: `mix`, `add`, `multiply`
+and `layer` over diffuse, subsurface, conductor, dielectric and generalized
+Schlick BSDFs, a volume's absorption under a dielectric, and uniform EDFs. Such
+a graph is a weighted sum of layer stacks that LightBSDF has: a body, a
+dielectric highlight and a coat. Each hit draws one stack at random, so the
+image converges to the sum, with more noise than a single material. A surface
+may also be the output of a `nodegraph`.
+
+- LightBSDF's own rule shares the energy between layers, not MaterialX's
+  albedo scaling, so layered materials differ slightly from other renderers.
+- Ignored with a warning: sheen, thin film, diffuse and anisotropic roughness,
+  the subsurface radius, the tint of a dielectric reflection, opacity.
+- Errors: more than two dielectrics over a body, more than 16 stacks, a
+  multiplied BSDF on top of a layer, a coloured one below it, `translucent_bsdf`,
+  hair, and BSDF or surface nodes defined by the document itself.
+
+### Textured emission
+
+Emission that varies over a surface is sampled as a light. The loader estimates
+how bright each triangle is, which only decides how often it is chosen; the
+graph is then evaluated at the sampled point, so the estimate causes no error.
+Lamps with few triangles and small bright spots stay noisy. `--mipmaps` does
+not filter these lookups.
 
 The pass adds 7 % to a 1024×1024 render of a textured metal on Vulkan and 22 %
 on CUDA limited to a quarter of the GPU.
@@ -623,6 +675,15 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
     samples, which must be closer to a 4096-sample image with `--mipmaps` than
     without, and with 4096, where both must agree (mean within 0.1 %).
+
+25. BSDF graphs: `scripts/check_bsdf_graphs.py`. Six graphs with one stack equal
+    the same `open_pbr_surface` bit for bit; four mixtures equal the weighted sum
+    of their parts (mean within 0.4 %, 8×8 blocks within 2 %); a coloured factor
+    scales the light.
+26. Textured lamps: `scripts/check_emission.py` lights a floor and a wall with a
+    checkered lamp of two sizes, and again with the lamp built from tiles of
+    constant emission: means within 0.5 %, and on 16×16 blocks no further apart
+    than two images of the tiles with different seeds.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

@@ -171,7 +171,8 @@ static const struct { const char *name; size_t at; int n; } spec_inputs[] = {
     {"coat_ior_sellmeier_c", LP(coat_c), 3}, {"fluorescence_yield", LP(fluor_yield), 1},
     {"wave_weight", WV(0), 1}, {"height_rms_nm", WV(1), 1}, {"correlation_length_nm", WV(2), 1},
     {"coat_wave_weight", WV(3), 1}, {"coat_height_rms_nm", WV(4), 1},
-    {"coat_correlation_length_nm", WV(5), 1}};
+    {"coat_correlation_length_nm", WV(5), 1}, {"correlation_length_v_nm", WV(7), 1},
+    {"coat_correlation_length_v_nm", WV(8), 1}, {"wave_rotation", WV(9), 1}};
 #undef LP
 #undef WV
 
@@ -275,6 +276,9 @@ static void build_spec_nodes(SpecShared *sh, const MtlxDoc *doc, const SpectralC
             s->wave[4] = in_float(n, "coat_height_rms_nm", 20.0f);
             s->wave[5] = in_float(n, "coat_correlation_length_nm", 1000.0f);
             s->wave[6] = in_float(n, "wave_all_orders", 0.0f);
+            s->wave[7] = in_float(n, "correlation_length_v_nm", 0.0f);
+            s->wave[8] = in_float(n, "coat_correlation_length_v_nm", 0.0f);
+            s->wave[9] = in_float(n, "wave_rotation", 0.0f);
         }
         LbsParams *l = &s->lp;
         l->base_weight = in_float(n, "base_weight", 1.0f);
@@ -679,9 +683,10 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 if (v3_is_finite(wn) && v3_len(wn) > 0.1f) params.normal = v3_normalize(wn);
             }
             if (sn->dyn_emis) emis_lum = mtlx_eval_input(&ctx, sn->dyn_emis).v[0];
-            if (sn->ndyn || sn->has_tex) { /* sample the textures and graphs into a per-hit copy */
+            if (sn->ndyn || sn->has_tex || sn->surf.wave[7] > 0.0f || sn->surf.wave[8] > 0.0f) { /* sample the textures and graphs into a per-hit copy */
                 tex_surf = sn->surf;
                 spec_eval_dyn(&ctx, sn, &tex_surf);
+                tex_surf.du[0] = hi.dpdu.x; tex_surf.du[1] = hi.dpdu.y; tex_surf.du[2] = hi.dpdu.z;
                 params.transmission_depth = tex_surf.lp.transmission_depth;
                 for (int sl = 0; sl < 4; ++sl) {
                     if (!sn->tex[sl]) continue;

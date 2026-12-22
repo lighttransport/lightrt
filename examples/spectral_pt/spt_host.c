@@ -205,6 +205,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     k->tri_light = s->tri_light_index;
     k->cmf = o->cmf;
     k->nlights = (uint32_t)s->nlights;
+    for (size_t i = 0; i < s->nlights; i++) k->emit |= s->mats[s->mat[s->light_tris[i]]].g_flags & SPT_GF_EMIT;
     {
         int ns = s->sun.data != NULL, nl = s->nlights > 0, ne = o->env_n > 0;
         int nstrat = ns + nl + ne;
@@ -230,6 +231,31 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
     c->tan_w = c->tan_h * (float)w / (float)h;
     return 1;
+}
+
+/* Mean strength of the graph's emission over a triangle, at n points and three wavelengths,
+ * seen head on. It only sets how often the triangle is sampled as a light. */
+float spt_emit_mean(const SptScene *s, size_t tri, int n) {
+    const SptMaterial *m = &s->mats[s->mat[tri]];
+    const float lam[4] = {450.0f, 540.0f, 610.0f, 450.0f};
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        float u = sqrtf(((float)i + 0.5f) / (float)n), v = (float)i * 0.61803399f, rec[SPT_GR_N], dir[3], e1[3], e2[3];
+        v -= floorf(v);
+        memcpy(rec, m->rec0, sizeof rec);
+        const float *p = s->verts + tri * 9;
+        for (int c = 0; c < 3; c++) { e1[c] = p[3 + c] - p[c]; e2[c] = p[6 + c] - p[c]; }
+        spt_cross(dir, e2, e1);
+        spt_normalize(dir);
+        SptGHit g;
+        spt_g_hit(s->verts, s->uvs, s->nrm, (uint32_t)tri, u * (1.0f - v), u * v, dir, &g);
+        spt_g_run(m->code, (uint32_t)m->ncode, m->consts, s->texels, m->tabs, lam, &g, rec);
+        for (int j = 0; j < 3; j++) {
+            float x = rec[SPT_GR_EMIT + j] * rec[SPT_GR_EMITS];
+            if (x > 0.0f && x < 1e30f) sum += x;
+        }
+    }
+    return (float)(sum / (3.0 * n));
 }
 
 void spt_khost_free(SptKHost *k) {
@@ -281,6 +307,10 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
 #pragma omp parallel for
         for (long i = 0; i < (long)N; i++)
             spt_k_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands, prim_mat);
+        if (kk.emit) {
+#pragma omp parallel for schedule(dynamic, 1024)
+            for (long i = 0; i < (long)N; i++) spt_k_emit(&kk, (uint32_t)i, P, srays, S);
+        }
         tr->occluded(tr, (const lrt_ray *)srays, occ, N);
         alive = 0;
 #pragma omp parallel for reduction(+ : alive)

@@ -17,7 +17,7 @@
 #include "lightbsdf_wave_vk_test.spv.h"
 
 #define N 65536
-_Static_assert(sizeof(WaveRow) == 102 * 4, "row layout of lightbsdf_wave_vk_test.comp");
+_Static_assert(sizeof(WaveRow) == 104 * 4, "row layout of lightbsdf_wave_vk_test.comp");
 
 int main(void) {
     lrt_vk_engine_options opt;

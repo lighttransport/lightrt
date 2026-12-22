@@ -75,6 +75,7 @@
 #define SPT_GG_T 3u
 #define SPT_GG_B 4u
 #define SPT_GG_V 5u
+#define SPT_GG_RND 6u /* uniform in [0,1), one per hit: draws a layer stack */
 
 #define SPT_GT_SRGB 1u
 #define SPT_GT_CLOSEST 2u
@@ -85,25 +86,28 @@
 #define SPT_GT_LOD 64u
 
 /* The record of a hit, in floats: the SPT_LB_* parameters, then */
-#define SPT_GR_BASEW 26u /* base_weight */
-#define SPT_GR_SSW 27u   /* subsurface_weight */
-#define SPT_GR_BASE 28u  /* colours at the path's first three wavelengths */
-#define SPT_GR_COATC 31u
-#define SPT_GR_SSC 34u
-#define SPT_GR_NORMAL 37u /* unit shading normal, on the viewer's side */
-#define SPT_GR_TRANS 40u  /* glass: transmission_weight, transmission_depth, */
-#define SPT_GR_TDEPTH 41u
-#define SPT_GR_TSCAT 42u  /* the mean of transmission_scatter, */
-#define SPT_GR_TRANSC 43u /* and transmission_color at the first three wavelengths */
-#define SPT_GR_EMIT 46u  /* emission: factors of the material's ke spectrum at the first */
-#define SPT_GR_EMITS 49u /* three wavelengths, and the strength */
-#define SPT_GR_N 50u
+#define SPT_GR_BASEW 29u /* base_weight */
+#define SPT_GR_SSW 30u   /* subsurface_weight */
+#define SPT_GR_BASE 31u  /* colours at the path's first three wavelengths */
+#define SPT_GR_COATC 34u
+#define SPT_GR_SSC 37u
+#define SPT_GR_NORMAL 40u /* unit shading normal, on the viewer's side */
+#define SPT_GR_TRANS 43u  /* glass: transmission_weight, transmission_depth, */
+#define SPT_GR_TDEPTH 44u
+#define SPT_GR_TSCAT 45u  /* the mean of transmission_scatter, */
+#define SPT_GR_TRANSC 46u /* and transmission_color at the first three wavelengths */
+#define SPT_GR_EMIT 49u  /* emission: factors of the material's ke spectrum at the first */
+#define SPT_GR_EMITS 52u /* three wavelengths, and the strength */
+#define SPT_GR_SCALE 53u /* factor of the whole BSDF at the first three wavelengths, */
+#define SPT_GR_SCALES 56u /* and its scalar part */
+#define SPT_GR_N 57u
 
 /* SptMatK.g_flags */
 #define SPT_GF_KD 1u     /* the base colour is the material's Kd texture */
 #define SPT_GF_NORMAL 2u /* the program writes SPT_GR_NORMAL */
 #define SPT_GF_GLASS 4u  /* transmission_weight may be positive */
-#define SPT_GF_EMIT 16u  /* the graph writes SPT_GR_EMIT; not a sampled light */
+#define SPT_GF_EMIT 16u  /* the graph writes SPT_GR_EMIT; spt_k_emit applies it to light samples */
+#define SPT_GF_SCALE 32u /* the program writes SPT_GR_SCALE */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif

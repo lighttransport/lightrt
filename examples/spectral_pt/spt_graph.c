@@ -1516,14 +1516,37 @@ static int emission(SptMaterial *m, const float tab[SPT_NB]) {
     return 1;
 }
 /* The graph writes the emission, as a factor of tab at the path's wavelengths and
- * a strength. Only paths that hit the surface find it: light sampling would have
- * to run the graph at the light. */
+ * a strength. spt_emit_mean estimates each triangle's share when lights are
+ * chosen, and spt_k_emit runs the graph at the sampled point. */
 static void varying_emission(SptGraph *g, SptMaterial *m, const float tab[SPT_NB]) {
     emission(m, tab);
     m->emissive = 0;
     g->flags |= SPT_GF_EMIT;
 }
 static float bin_nm(int b) { return SPT_LAMBDA0 + SPT_DLAMBDA * (float)b; }
+
+/* RGB radiance col * emit under D65. */
+static void light_colour(SptGraph *g, SptMaterial *m, V col, V emit) {
+    float *rec = m->rec0;
+    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(SC_D65, 0.0f);
+    if (!is_const(g, col.id) || !is_const(g, emit.id)) {
+        const float *q = cval(g, col);
+        if (!present(g, emit) || (is_const(g, col.id) && q[0] <= 0.0f && (col.n == 1 || (q[1] <= 0.0f && q[2] <= 0.0f)))) return;
+        V e = bin(g, SPT_G_MAX, mul(g, col.n == 1 ? wide(g, col, zero(g, MV_COLOR3)) : col, emit), flt(g, 0));
+        V p = bin(g, SPT_G_MAX, bin(g, SPT_G_MAX, lane(g, e, 0), lane(g, e, 1)), lane(g, e, 2));
+        put(g, rec, SPT_GR_EMITS, p, 1);
+        put_rgb(g, SPT_GR_EMIT, divz(g, e, p));
+        for (int b = 0; b < SPT_NB; b++) t[b] = k * sc_illum(SC_D65, 0.0f, bin_nm(b));
+        varying_emission(g, m, t);
+        return;
+    }
+    for (int i = 0; i < 3; i++) { c[i] = fmaxf(cval(g, col)[col.n == 1 ? 0 : i] * cval(g, emit)[0], 0.0f); peak = fmaxf(peak, c[i]); }
+    if (!(peak > 0.0f)) return;
+    for (int i = 0; i < 3; i++) c[i] /= peak;
+    sp_s8_from_rgb(c, s8);
+    for (int b = 0; b < SPT_NB; b++) t[b] = peak * k * sc_illum(SC_D65, 0.0f, bin_nm(b)) * sp_s8_eval(s8, bin_nm(b), 0.0f, 1.0f);
+    emission(m, t);
+}
 
 static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     float *rec = m->rec0;
@@ -1609,24 +1632,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     const MtlxInput *ec = find(n, gltf ? "emissive" : usd ? "emissiveColor" : "emission_color");
     V col = ec ? to_v3(g, input(g, ec), MV_COLOR3) : flt(g, gltf || usd || !strcmp(cat, "disney_principled") ? 0.0f : 1.0f);
     if (gltf) emit = to_float(g, in_f(g, n, "emissive_strength", 1.0f));
-    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(SC_D65, 0.0f);
-    if (!is_const(g, col.id) || !is_const(g, emit.id)) {
-        const float *q = cval(g, col);
-        if (!present(g, emit) || (is_const(g, col.id) && q[0] <= 0.0f && (col.n == 1 || (q[1] <= 0.0f && q[2] <= 0.0f)))) return;
-        V e = bin(g, SPT_G_MAX, mul(g, col.n == 1 ? wide(g, col, zero(g, MV_COLOR3)) : col, emit), flt(g, 0));
-        V p = bin(g, SPT_G_MAX, bin(g, SPT_G_MAX, lane(g, e, 0), lane(g, e, 1)), lane(g, e, 2));
-        put(g, rec, SPT_GR_EMITS, p, 1);
-        put_rgb(g, SPT_GR_EMIT, divz(g, e, p));
-        for (int b = 0; b < SPT_NB; b++) t[b] = k * sc_illum(SC_D65, 0.0f, bin_nm(b));
-        varying_emission(g, m, t);
-        return;
-    }
-    for (int i = 0; i < 3; i++) { c[i] = fmaxf(cval(g, col)[col.n == 1 ? 0 : i] * cval(g, emit)[0], 0.0f); peak = fmaxf(peak, c[i]); }
-    if (!(peak > 0.0f)) return;
-    for (int i = 0; i < 3; i++) c[i] /= peak;
-    sp_s8_from_rgb(c, s8);
-    for (int b = 0; b < SPT_NB; b++) t[b] = peak * k * sc_illum(SC_D65, 0.0f, bin_nm(b)) * sp_s8_eval(s8, bin_nm(b), 0.0f, 1.0f);
-    emission(m, t);
+    light_colour(g, m, col, emit);
 }
 
 /* A spectrum input that does not vary: literal text, or a spectrum node. */
@@ -1686,7 +1692,8 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         {"wave_weight", SPT_LB_WAVE, 1, 0}, {"height_rms_nm", SPT_LB_WAVE + 1, 1, 27},
         {"correlation_length_nm", SPT_LB_WAVE + 2, 1, 1000}, {"coat_wave_weight", SPT_LB_WAVE + 3, 1, 0},
         {"coat_height_rms_nm", SPT_LB_WAVE + 4, 1, 20}, {"coat_correlation_length_nm", SPT_LB_WAVE + 5, 1, 1000},
-        {"wave_all_orders", SPT_LB_WAVE + 6, 1, 0}};
+        {"wave_all_orders", SPT_LB_WAVE + 6, 1, 0}, {"correlation_length_v_nm", SPT_LB_WAVE + 7, 1, 0},
+        {"coat_correlation_length_v_nm", SPT_LB_WAVE + 8, 1, 0}, {"wave_rotation", SPT_LB_BRUSH, 1, 0}};
     const int wave = !strcmp(n->category, "lightbsdf_wave_surface");
     int glass = 0, thin = 0, diffracts = 0;
     for (size_t i = 0; i < sizeof P / sizeof P[0]; i++) {
@@ -1728,6 +1735,322 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
     }
 }
 
+/* ---- BSDF graphs ---------------------------------------------------------------------------
+ * mix, add, multiply and the weights of the closures are linear, so a graph is a weighted sum
+ * of stacks that LightBSDF has: a body (diffuse, subsurface, metal, glass or nothing), one
+ * dielectric interface over it and a coat over that. The program draws one stack per hit with
+ * a probability proportional to its weight; its record then describes that stack, and
+ * SPT_GR_SCALE carries the sum of the weights. Within a stack LightBSDF's coat and base
+ * share the energy by its own rule, not by MaterialX's albedo scaling. */
+enum { BODY_NONE, BODY_DIFFUSE, BODY_SSS, BODY_METAL, BODY_GLASS };
+typedef struct {
+    V w, colour, rough, ior, coat_rough, coat_ior; /* colour: of the body */
+    V tint;                                        /* factor of the whole stack, when tinted */
+    int body, spec, coat, tinted, depth;
+    const MtlxInput *normal;
+} Stack;
+enum { MAX_STACKS = 16 };
+typedef struct {
+    Stack s[MAX_STACKS];
+    int n, scaled; /* scaled: by a multiply, which leaves what passes through a layer alone */
+    V total;       /* sum of the weights */
+} Stacks;
+typedef struct { char text[256]; } Notes;
+
+static void note(Notes *d, const char *s) {
+    size_t k = strlen(d->text);
+    if (!strstr(d->text, s)) snprintf(d->text + k, sizeof d->text - k, " %s", s);
+}
+static int equals(const SptGraph *g, V v, float x) {
+    if (!is_const(g, v.id)) return 0;
+    for (int i = 0; i < v.n && i < 3; i++) if (cval(g, v)[i] != x) return 0;
+    return 1;
+}
+static const MtlxNode *closure(const SptGraph *g, const MtlxNode *n, const char *name) {
+    const MtlxInput *in = find(n, name);
+    return in && in->src_node >= 0 ? &g->doc->nodes[in->src_node] : NULL;
+}
+static int is_closure(const MtlxNode *n) {
+    if (!n) return 0;
+    const char *c = n->category, *e = strrchr(c, '_');
+    return (e && (!strcmp(e, "_bsdf") || !strcmp(e, "_edf") || !strcmp(e, "_vdf"))) || !strcmp(c, "layer") || n->type == MV_NONE;
+}
+static void push(SptGraph *g, Stacks *o, Stack s, V w) {
+    if (equals(g, w, 0.0f)) return;
+    if (o->n == MAX_STACKS) { fail(g, "the BSDF graph has more than %d layer stacks", MAX_STACKS); return; }
+    s.w = w;
+    o->s[o->n++] = s;
+}
+static V amount(SptGraph *g, const MtlxNode *n) {
+    return clamp(g, to_float(g, in_or(g, n, "mix", in_f(g, n, "amount", 0.0f))), 0.0f, 1.0f);
+}
+/* A multiply node: its closure, and the other input as the factor. */
+static const MtlxNode *factor(SptGraph *g, const MtlxNode *n, V *f) {
+    const MtlxNode *a = closure(g, n, "in1"), *b = closure(g, n, "in2");
+    const int first = is_closure(a) || !b;
+    *f = in_f(g, n, first ? "in2" : "in1", 1.0f);
+    return first ? a : b;
+}
+static V rgb_in(SptGraph *g, const MtlxNode *n, const char *name, float r, float gr, float b) {
+    return to_v3(g, in_or(g, n, name, cvec(g, MV_COLOR3, r, gr, b, 0.0f)), MV_COLOR3);
+}
+static V exp3(SptGraph *g, V a) { return un(g, SPT_G_EXP, sub(g, zero(g, MV_COLOR3), a)); }
+
+static void stacks(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d, int depth);
+
+/* T over B; T is a bare dielectric. */
+static Stack cover(SptGraph *g, const Stack *t, const Stack *b, Notes *d) {
+    Stack s = *b;
+    if (b->tinted) fail(g, "a layer over a BSDF multiplied by a colour is not supported");
+    if (!s.normal) s.normal = t->normal;
+    else if (t->normal && (t->normal->src_node != s.normal->src_node)) note(d, "normal (of an upper layer)");
+    if (!b->spec && b->body != BODY_METAL) {
+        s.spec = 1;
+        s.rough = t->rough;
+        s.ior = t->ior;
+    } else if (!b->coat) {
+        s.coat = 1;
+        s.coat_rough = t->rough;
+        s.coat_ior = t->ior;
+    } else fail(g, "more than two dielectric layers over a body are not supported");
+    return s;
+}
+static void leaf(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d) {
+    const char *c = n->category;
+    Stack s;
+    memset(&s, 0, sizeof s);
+    s.colour = s.tint = cvec(g, MV_COLOR3, 1, 1, 1, 0);
+    s.rough = s.coat_rough = flt(g, 1.0f);
+    s.ior = s.coat_ior = flt(g, 1.5f);
+    s.normal = find(n, "normal");
+    if (s.normal && s.normal->src_node < 0) s.normal = NULL;
+    V w = clamp(g, to_float(g, in_f(g, n, "weight", 1.0f)), 0.0f, 1.0f);
+    o->total = w;
+    const char *mode = in_string(n, "scatter_mode", "R");
+    if (!strcmp(c, "diffuse_bsdf") || !strcmp(c, "oren_nayar_diffuse_bsdf") || !strcmp(c, "burley_diffuse_bsdf")) {
+        s.body = BODY_DIFFUSE;
+        s.colour = rgb_in(g, n, "color", 0.18f, 0.18f, 0.18f);
+        if (find(n, "roughness") && !equals(g, to_float(g, in_f(g, n, "roughness", 0.0f)), 0.0f)) note(d, "diffuse roughness");
+    } else if (!strcmp(c, "subsurface_bsdf")) {
+        s.body = BODY_SSS;
+        s.colour = rgb_in(g, n, "color", 0.18f, 0.18f, 0.18f);
+        note(d, "subsurface radius");
+    } else if (!strcmp(c, "conductor_bsdf") || !strcmp(c, "dielectric_bsdf") || !strcmp(c, "generalized_schlick_bsdf")) {
+        /* the closures take GGX widths per axis, LightBSDF a roughness whose square is the width */
+        V r = in_or(g, n, "roughness", cvec(g, MV_VEC2, 0.05f, 0.05f, 0, 0));
+        V ax = lane(g, r, 0), ay = r.n > 1 ? lane(g, r, 1) : ax;
+        if (ay.id != ax.id && !(is_const(g, ax.id) && is_const(g, ay.id) && cval(g, ax)[0] == cval(g, ay)[0])) note(d, "anisotropic roughness");
+        V a = un(g, SPT_G_SQRT, bin(g, SPT_G_MAX, mul(g, ax, ay), flt(g, 0.0f)));
+        s.rough = clamp(g, un(g, SPT_G_SQRT, a), 0.01f, 1.0f);
+        if (!equals(g, to_float(g, in_f(g, n, "thinfilm_thickness", 0.0f)), 0.0f)) note(d, "thin film");
+        if (!equals(g, to_float(g, in_f(g, n, "retroreflective", 0.0f)), 0.0f)) note(d, "retroreflection");
+        if (c[0] == 'c') {
+            V e = rgb_in(g, n, "ior", 0.183f, 0.421f, 1.373f), k = rgb_in(g, n, "extinction", 3.424f, 2.346f, 1.770f);
+            V one = cvec(g, MV_COLOR3, 1, 1, 1, 0), m = sub(g, e, one), p = add(g, e, one), k2 = mul(g, k, k);
+            s.body = BODY_METAL;
+            s.colour = quo(g, add(g, mul(g, m, m), k2), add(g, mul(g, p, p), k2));
+        } else {
+            V tint = rgb_in(g, n, "tint", 1, 1, 1);
+            s.spec = 1;
+            s.ior = to_float(g, in_f(g, n, "ior", 1.5f));
+            if (c[0] == 'g') {
+                V f0 = rgb_in(g, n, "color0", 1, 1, 1);
+                const float *f = cval(g, f0);
+                if (!equals(g, rgb_in(g, n, "color90", 1, 1, 1), 1.0f) || !equals(g, to_float(g, in_f(g, n, "exponent", 5.0f)), 5.0f))
+                    note(d, "color90 and exponent");
+                if (is_const(g, f0.id) && f[0] <= 0.25f && f[1] <= 0.25f && f[2] <= 0.25f && strcmp(mode, "RT")) { /* a dielectric */
+                    float q = sqrtf(fmaxf((f[0] + f[1] + f[2]) / 3.0f, 0.0f));
+                    s.ior = flt(g, (1.0f + q) / (1.0f - q));
+                    if (f[0] != f[1] || f[1] != f[2]) note(d, "tint of color0");
+                } else if (!strchr(mode, 'T')) { s.body = BODY_METAL; s.spec = 0; s.colour = f0; }
+            }
+            if (strchr(mode, 'T')) {
+                s.body = BODY_GLASS;
+                s.colour = tint;
+                if (!strcmp(mode, "T")) s.spec = 0; /* an interface above it may set the reflection */
+            } else if (!equals(g, tint, 1.0f)) note(d, "tint");
+        }
+    } else if (!strcmp(c, "sheen_bsdf")) {
+        note(d, "sheen_bsdf");
+        o->total = flt(g, 0.0f); /* absent: what lies below stays as it is */
+        return;
+    } else {
+        fail(g, "%s is not supported", c);
+        return;
+    }
+    push(g, o, s, w);
+}
+static void stacks(SptGraph *g, const MtlxNode *n, Stacks *o, Notes *d, int depth) {
+    memset(o, 0, sizeof *o);
+    o->total = flt(g, 0.0f);
+    if (!n || g->err[0]) return;
+    if (depth > 24) { fail(g, "the BSDF graph is too deep"); return; }
+    const MtlxNode *outer = g->at;
+    const char *c = n->category;
+    g->at = n;
+    Stacks *t = (Stacks *)malloc(2 * sizeof *t), *b = t + 1;
+    if (!strcmp(c, "mix") || !strcmp(c, "add")) {
+        const int mix = c[0] == 'm';
+        V m = mix ? amount(g, n) : flt(g, 1.0f), k = mix ? one_minus(g, m) : m;
+        stacks(g, closure(g, n, mix ? "bg" : "in1"), b, d, depth + 1);
+        stacks(g, closure(g, n, mix ? "fg" : "in2"), t, d, depth + 1);
+        for (int i = 0; i < b->n; i++) push(g, o, b->s[i], mul(g, b->s[i].w, k));
+        for (int i = 0; i < t->n; i++) push(g, o, t->s[i], mul(g, t->s[i].w, m));
+        o->total = mix && equals(g, b->total, 1.0f) && equals(g, t->total, 1.0f)
+                       ? flt(g, 1.0f) : add(g, mul(g, b->total, k), mul(g, t->total, m));
+        o->scaled = b->scaled | t->scaled;
+    } else if (!strcmp(c, "multiply")) {
+        V f;
+        const MtlxNode *a = factor(g, n, &f);
+        f = bin(g, SPT_G_MAX, f, flt(g, 0.0f));
+        stacks(g, a, o, d, depth + 1);
+        if (!equals(g, f, 1.0f)) {
+            o->scaled = 1;
+            if (f.n == 1) o->total = mul(g, o->total, f);
+            for (int i = 0; i < o->n; i++) {
+                Stack *s = &o->s[i];
+                if (f.n == 1) s->w = mul(g, s->w, f);
+                else if (s->body == BODY_DIFFUSE && !s->spec) s->colour = mul(g, s->colour, to_v3(g, f, MV_COLOR3));
+                else { s->tint = mul(g, s->tint, to_v3(g, f, MV_COLOR3)); s->tinted = 1; }
+            }
+        }
+    } else if (!strcmp(c, "layer")) {
+        const MtlxNode *base = closure(g, n, "base");
+        stacks(g, closure(g, n, "top"), t, d, depth + 1);
+        if (base && strstr(base->category, "_vdf")) { /* a glass and its interior */
+            V s = rgb_in(g, base, "absorption", 0, 0, 0);
+            if (find(base, "scattering") && !equals(g, rgb_in(g, base, "scattering", 0, 0, 0), 0.0f)) note(d, "scattering");
+            *o = *t;
+            for (int i = 0; i < o->n; i++) {
+                if (o->s[i].body != BODY_GLASS) { fail(g, "a volume needs a transmitting BSDF on top"); break; }
+                if (!equals(g, o->s[i].colour, 1.0f)) note(d, "tint of a glass with an interior");
+                o->s[i].colour = exp3(g, s); /* the transmittance of a unit length */
+                o->s[i].depth = 1;
+            }
+        } else {
+            /* sum_t w_t (sum_b w_b (t over b) + (1 - sum_b w_b) t) + (1 - sum_t w_t) b */
+            stacks(g, base, b, d, depth + 1);
+            if (t->scaled) fail(g, "a multiplied BSDF on top of a layer is not supported");
+            V rt = equals(g, t->total, 1.0f) ? flt(g, 0.0f) : one_minus(g, t->total);
+            V rb = equals(g, b->total, 1.0f) ? flt(g, 0.0f) : one_minus(g, b->total);
+            if ((is_const(g, rt.id) && cval(g, rt)[0] < -1e-6f) || (is_const(g, rb.id) && cval(g, rb)[0] < -1e-6f))
+                fail(g, "a layer needs BSDFs whose weights add to at most 1");
+            rt = bin(g, SPT_G_MAX, rt, flt(g, 0.0f));
+            rb = bin(g, SPT_G_MAX, rb, flt(g, 0.0f));
+            for (int i = 0; i < t->n && !g->err[0]; i++) {
+                const Stack *u = &t->s[i];
+                if (u->body == BODY_NONE && u->spec && !u->coat) {
+                    for (int j = 0; j < b->n; j++) push(g, o, cover(g, u, &b->s[j], d), mul(g, u->w, b->s[j].w));
+                    push(g, o, *u, mul(g, u->w, rb));
+                } else if (u->body == BODY_NONE) { /* two interfaces */
+                    Stack lower = *u, upper = *u;
+                    lower.coat = 0;
+                    upper.coat = 0; upper.rough = u->coat_rough; upper.ior = u->coat_ior;
+                    for (int j = 0; j < b->n && !g->err[0]; j++) {
+                        Stack in = cover(g, &lower, &b->s[j], d);
+                        push(g, o, cover(g, &upper, &in, d), mul(g, u->w, b->s[j].w));
+                    }
+                    push(g, o, *u, mul(g, u->w, rb));
+                } else push(g, o, *u, u->w); /* opaque: nothing passes */
+            }
+            for (int j = 0; j < b->n; j++) push(g, o, b->s[j], mul(g, rt, b->s[j].w));
+            o->total = add(g, t->total, mul(g, rt, b->total));
+            if (equals(g, t->total, 1.0f)) o->total = t->total;
+            o->scaled = 0;
+        }
+    } else leaf(g, n, o, d);
+    free(t);
+    g->at = outer;
+}
+
+static V radiance(SptGraph *g, const MtlxNode *n, int depth) { /* of an EDF */
+    V nil = zero(g, MV_COLOR3);
+    if (!n || depth > 24) return nil;
+    const char *c = n->category;
+    if (!strcmp(c, "uniform_edf")) return rgb_in(g, n, "color", 1, 1, 1);
+    if (!strcmp(c, "add")) return add(g, radiance(g, closure(g, n, "in1"), depth + 1), radiance(g, closure(g, n, "in2"), depth + 1));
+    if (!strcmp(c, "mix")) return mixv(g, radiance(g, closure(g, n, "fg"), depth + 1), radiance(g, closure(g, n, "bg"), depth + 1), wide(g, amount(g, n), nil));
+    if (!strcmp(c, "multiply")) {
+        V f;
+        const MtlxNode *a = factor(g, n, &f);
+        return mul(g, radiance(g, a, depth + 1), f);
+    }
+    fail(g, "%s is not supported", c);
+    return nil;
+}
+
+/* Value of the drawn stack: the first whose cumulative weight exceeds at. */
+static V drawn(SptGraph *g, const V *v, const V *cum, int n, V at) {
+    V r = v[n - 1];
+    for (int k = n - 2; k >= 0; k--) if (v[k].id != r.id) r = sel(g, SPT_G_SELGT, cum[k], at, v[k], r);
+    return r;
+}
+static void bsdf_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
+    Notes d = {""};
+    Stacks o;
+    if (!equals(g, to_float(g, in_f(g, n, "opacity", 1.0f)), 1.0f)) note(&d, "opacity");
+    stacks(g, closure(g, n, "bsdf"), &o, &d, 0);
+    if (g->err[0]) return;
+    for (int i = 0; i < o.n; i++)
+        if (o.s[i].body == BODY_GLASS && !o.s[i].spec) note(&d, "scatter_mode T without R (the glass also reflects)");
+    if (d.text[0]) fprintf(stderr, "warning: material %s: LightBSDF has no counterpart, ignored:%s\n", m->name, d.text);
+    light_colour(g, m, radiance(g, closure(g, n, "edf"), 0), flt(g, 1.0f));
+    float *rec = m->rec0;
+    for (int k = 0; k < 3; k++) rec[SPT_GR_COATC + k] = 1.0f;
+    rec[SPT_LB_ROUGH] = 1.0f;
+    rec[SPT_LB_IOR] = rec[SPT_LB_COAT_IOR] = 1.5f;
+    if (!o.n) { put_rgb(g, SPT_GR_BASE, zero(g, MV_COLOR3)); return; } /* black */
+    V cum[MAX_STACKS], v[MAX_STACKS], black = zero(g, MV_COLOR3), nil = flt(g, 0.0f), one = flt(g, 1.0f), sum = nil;
+    int glass = 0, normal = 0, tinted = 0;
+    for (int i = 0; i < o.n; i++) {
+        cum[i] = sum = i ? add(g, sum, o.s[i].w) : o.s[i].w;
+        glass |= o.s[i].body == BODY_GLASS;
+        normal |= o.s[i].normal != NULL;
+        tinted |= o.s[i].tinted;
+    }
+    V at = o.n > 1 ? mul(g, geom(g, SPT_GG_RND, MV_FLOAT), sum) : nil;
+#define EACH(expr) for (int i = 0; i < o.n; i++) { const Stack *s = &o.s[i]; v[i] = (expr); }
+#define PICK(slot, expr) do { EACH(expr) put(g, rec, slot, drawn(g, v, cum, o.n, at), 1); } while (0)
+#define PICK_RGB(slot, expr) do { EACH(expr) put_rgb(g, slot, drawn(g, v, cum, o.n, at)); } while (0)
+    PICK(SPT_GR_BASEW, s->body == BODY_DIFFUSE || s->body == BODY_METAL || s->body == BODY_GLASS ? one : nil);
+    PICK(SPT_LB_METAL, s->body == BODY_METAL ? one : nil);
+    PICK(SPT_LB_SPEC, s->spec || s->body == BODY_METAL || s->body == BODY_GLASS ? one : nil);
+    PICK(SPT_LB_ROUGH, s->rough);
+    PICK(SPT_LB_IOR, s->ior);
+    PICK(SPT_LB_COAT, s->coat ? one : nil);
+    PICK(SPT_LB_COAT_ROUGH, s->coat_rough);
+    PICK(SPT_LB_COAT_IOR, s->coat_ior);
+    PICK(SPT_GR_SSW, s->body == BODY_SSS ? one : nil);
+    PICK_RGB(SPT_GR_BASE, s->body == BODY_DIFFUSE || s->body == BODY_METAL ? s->colour : black);
+    int sss = 0;
+    for (int i = 0; i < o.n; i++) sss |= o.s[i].body == BODY_SSS;
+    if (sss) PICK_RGB(SPT_GR_SSC, s->body == BODY_SSS ? s->colour : black);
+    if (glass) {
+        const int thin = in_static(g, n, "thin_walled", 0.0f) != 0.0f;
+        g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
+        PICK(SPT_GR_TRANS, s->body == BODY_GLASS ? one : nil);
+        PICK(SPT_GR_TDEPTH, s->depth ? one : nil);
+        PICK_RGB(SPT_GR_TRANSC, s->body == BODY_GLASS ? s->colour : cvec(g, MV_COLOR3, 1, 1, 1, 0));
+    }
+    if (normal) {
+        V at_n = geom(g, SPT_GG_N, MV_VEC3);
+        for (int i = 0; i < o.n; i++) v[i] = o.s[i].normal ? to_v3(g, node(g, o.s[i].normal->src_node), MV_VEC3) : at_n;
+        put(g, rec, SPT_GR_NORMAL, drawn(g, v, cum, o.n, at), 3);
+        g->flags |= SPT_GF_NORMAL;
+    }
+    if (tinted || !equals(g, sum, 1.0f)) {
+        V t = cvec(g, MV_COLOR3, 1, 1, 1, 0);
+        if (tinted) { EACH(s->tint) t = drawn(g, v, cum, o.n, at); }
+        V p = bin(g, SPT_G_MAX, bin(g, SPT_G_MAX, lane(g, t, 0), lane(g, t, 1)), lane(g, t, 2));
+        put(g, rec, SPT_GR_SCALES, mul(g, sum, p), 1);
+        put_rgb(g, SPT_GR_SCALE, divz(g, t, p));
+        g->flags |= SPT_GF_SCALE;
+    }
+#undef EACH
+#undef PICK
+#undef PICK_RGB
+}
+
 int spt_graph_glass(SptGraph *g, const char *colour, int thin, char *err, size_t errlen) {
     float c[3];
     int used = 0;
@@ -1754,6 +2077,7 @@ int spt_graph_surface(SptGraph *g, int id, const char *dir, SptMaterial *m, char
         put_rgb(g, SPT_GR_BASE, flt(g, 0.8f));
     } else if (!strcmp(n->category, "lightbsdf_spectral_surface") || !strcmp(n->category, "lightbsdf_wave_surface"))
         spectral_surface(g, n, dir, m);
+    else if (!strcmp(n->category, "surface")) bsdf_surface(g, n, m);
     else rgb_surface(g, n, m);
     return spt_graph_finish(g, m, err, errlen);
 }

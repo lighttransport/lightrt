@@ -9,6 +9,8 @@ typedef struct {
     float wave_weight, height_rms_nm, correlation_length_nm;
     float coat_wave_weight, coat_height_rms_nm, coat_correlation_length_nm;
     float all_orders;   /* 0: first-order lobe (default); else the mix of wave_lobes.h */
+    /* brushed: the length along local y, the first length being along x; 0 = the same */
+    float correlation_length_v_nm, coat_correlation_length_v_nm;
 } LbsWave;
 
 SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
@@ -19,7 +21,14 @@ SP_FN float lbs_wave_mix(const LbsParams *p, LbsWave w, LbV v) {
     float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
     float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
     if (!(h >= 0 && h <= 1e6f && l > 0 && l <= 1e6f)) return 0;
+    l = c ? w.coat_correlation_length_v_nm : w.correlation_length_v_nm;
+    if (!(l >= 0 && l <= 1e6f)) return 0;
     return lb_clamp01(c ? w.coat_wave_weight : w.wave_weight);
+}
+
+SP_FN float lbs_wave_length_v(LbsWave w, int c) {
+    float l = c ? w.coat_correlation_length_v_nm : w.correlation_length_v_nm;
+    return l > 0 ? l : c ? w.coat_correlation_length_nm : w.correlation_length_nm;
 }
 
 /* Probability of the wave proposal (mirror, then continuous, half each) for a mix t. A coat
@@ -46,7 +55,7 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
     int c = p->base_metalness == 0 && p->coat_weight > 0;
     float cw = c ? lb_clamp01(q.coat_weight) : 1;
     float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
-    float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
+    float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm, lv = lbs_wave_length_v(w,c);
     LbV a = lb_v(s.v.x+wi.x,s.v.y+wi.y,s.v.z+wi.z);
     LbV halfv = lb_normalize(a);
     float vh = lb_clamp01(lb_dot(s.v,halfv));
@@ -56,7 +65,7 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
     if (!delta) pdf *= 1-tp;
     for (int i=0;i<3;i++) {
         float n = nm[lbs_dispersive(p)?0:i];
-        float k = 2*LB_PI*h/n, r = l/n;
+        float k = 2*LB_PI*h/n, r = l/n, rv = lv/n;
         float f = c ? s.f0c : lb_clamp01(q.base_color[i]);
         float b = c ? lbs_wave_budget(&s,s.v.z,i) : 1;
         float z = 2*k*s.v.z;
@@ -70,13 +79,13 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
         if (w.all_orders) {
             float share[LBS_WL_N], sum = 0, pl = 0;
             float q2 = a.x*a.x+a.y*a.y;
-            const LbsWlBudget *o = lbs_wl_cached(&cache->out,s.v.z,k,r);
+            const LbsWlBudget *o = lbs_wl_cached2(&cache->out,s.v,k,r,rv);
             const float *bo = o->beta;
-            const float *bn = lbs_wl_cached(&cache->in,wi.z,k,r)->beta;
+            const float *bn = lbs_wl_cached2(&cache->in,wi,k,r,rv)->beta;
             lbs_wl_shares(z*z,share);
             for (int j=0;j<LBS_WL_N;j++) {
                 if (!(bo[j] > 0)) continue;
-                float pj = lbs_wl_density(j,r,q2)*wi.z;
+                float pj = (l == lv ? lbs_wl_density(j,r,q2) : lbs_wl_density2(j,r,rv,a.x,a.y))*wi.z;
                 pl += bo[j]*pj;
                 sum += pj*lbs_wl_min(raw*share[j],lbs_wl_min((b-d)*bo[j],(bi-di)*bn[j]));
             }
@@ -84,8 +93,8 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
             out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
             continue;
         }
-        float den = 1+r*r*(a.x*a.x+a.y*a.y);
-        float density = r*r*wi.z/(LB_PI*den*den);
+        float den = 1+(l == lv ? r*r*(a.x*a.x+a.y*a.y) : r*r*a.x*a.x+rv*rv*a.y*a.y);
+        float density = r*rv*wi.z/(LB_PI*den*den);
         pdf += tp*density/6;
         float wave = density*fminf(raw,fminf(b-d,bi-di));
         out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*wave : (1-t)*out[i]+t*wave;
@@ -116,10 +125,10 @@ SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, 
     int c = p->base_metalness == 0, lane = (int)(3*z);
     if (lane > 2) lane = 2;
     float n = nm[lbs_dispersive(p) ? 0 : lane];
-    float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm, r;
+    float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm, lv = lbs_wave_length_v(w,c), r;
     if (w.all_orders) {
         float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
-        const LbsWlBudget *b = lbs_wl_cached(&cache->out,v.z,2*LB_PI*h/n,l/n);
+        const LbsWlBudget *b = lbs_wl_cached2(&cache->out,v,2*LB_PI*h/n,l/n,lv/n);
         const float *beta = b->beta, *disc = b->disc;
         float e = (3*z-lane)*b->total;
         int j = 0, last = -1;
@@ -130,9 +139,9 @@ SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, 
             e -= beta[j]*disc[j];
         }
         if (last < 0) return 0;          /* smooth: no continuous part */
-        r = lbs_wl_radius(last,l/n,disc[last],x);
+        r = lbs_wl_radius(last,l/n,disc[last],x);   /* along x; along y it is l/lv times that */
     } else r = n/l*sqrtf(x/(1-x));
-    float wx = -v.x+r*cosf(2*LB_PI*y), wy = -v.y+r*sinf(2*LB_PI*y);
+    float wx = -v.x+r*cosf(2*LB_PI*y), wy = -v.y+r*sinf(2*LB_PI*y)*(l/lv);
     float zz = 1-wx*wx-wy*wy;
     if (!(zz>0)) return 0;
     *wi = lb_v(wx,wy,sqrtf(zz));

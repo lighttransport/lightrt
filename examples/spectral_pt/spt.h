@@ -79,6 +79,8 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen
 int spt_scene_load_mtlx(const char *geom_path, const char *mtlx_path, SptScene *out, char *err, size_t errlen);
 /* Emitter table and BVH, once verts, mat and mats are set. */
 int spt_scene_finish(SptScene *out, char *err, size_t errlen);
+/* Mean emission strength of a triangle whose material has SPT_GF_EMIT. */
+float spt_emit_mean(const SptScene *s, size_t tri, int n);
 void spt_scene_free(SptScene *s);
 int spt_camera_load(const char *path, SptCamera *cam);
 /* Reads an .env file (envmap <exr>, sun <exr>, sun_constant <spectrum>, sun_dir x y z,

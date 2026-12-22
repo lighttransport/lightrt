@@ -17,7 +17,8 @@ typedef struct SpecSurface {
     int use_var[4];
     int any_var;
     int medium_thin;       /* thin-walled: no interior medium */
-    float wave[7];         /* EXT-006 controls */
+    float wave[10];        /* EXT-006 controls: LbsWave, then the brush rotation in turns */
+    float du[3];           /* the hit's dP/du, for a brushed surface */
 } SpecSurface;
 
 SP_FN float spec_colour(const SpecSurface *s, int slot, float nm) {

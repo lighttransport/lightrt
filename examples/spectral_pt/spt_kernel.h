@@ -99,7 +99,7 @@ typedef struct SptPath {
 typedef struct SptShadow {
     float L[SPT_NLAMBDA];
     uint32_t valid;
-    uint32_t pad[3];
+    uint32_t light, b1, b2; /* a light whose graph spt_k_emit still has to run: triangle + 1, barycentrics (float bits) */
 } SptShadow; /* 8 words */
 
 /* A spectral texture is w*h texels of SPT_NB floats at tex[off]. A medium
@@ -165,6 +165,7 @@ typedef struct SptKScene {
     float eps;
     uint32_t lb;     /* a material has lb != 0: three wavelengths per path */
     uint32_t glass;  /* a material has SPT_GF_GLASS */
+    uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
@@ -542,8 +543,9 @@ enum {
     SPT_LB_METAL, SPT_LB_ROUGH, SPT_LB_SPEC, SPT_LB_IOR, SPT_LB_B, SPT_LB_C = SPT_LB_B + 3,
     SPT_LB_COAT = SPT_LB_C + 3, SPT_LB_COAT_ROUGH, SPT_LB_COAT_IOR,
     SPT_LB_COAT_B, SPT_LB_COAT_C = SPT_LB_COAT_B + 3,
-    SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the 7 fields of LbsWave */
-    SPT_LB_N = SPT_LB_WAVE + 7
+    SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the 9 fields of LbsWave */
+    SPT_LB_BRUSH = SPT_LB_WAVE + 9,  /* turns from the texture's u direction to the first length */
+    SPT_LB_N
 };
 typedef struct SptLb {
     LbsParams p;
@@ -554,10 +556,31 @@ typedef struct SptLb {
     LbsWaveCache cache;
 } SptLb;
 
+/* Turn the frame (tx, ty) about ns so that tx is the brush direction: du projected, then turned. */
+SPT_FN void spt_lb_brush(const float *ns, const float *du, float turns, float *tx, float *ty) {
+    float t[3], b[3], d = spt_dot(du, ns);
+    for (int c = 0; c < 3; c++) t[c] = du[c] - d * ns[c];
+    d = sqrtf(spt_dot(t, t));
+    if (!(d > 1e-6f * sqrtf(spt_dot(du, du)))) return; /* no direction: keep the frame */
+    for (int c = 0; c < 3; c++) t[c] /= d;
+    spt_cross(b, ns, t);
+    float cs = cosf(2.0f * SPT_PI * turns), sn = sinf(2.0f * SPT_PI * turns);
+    for (int c = 0; c < 3; c++) tx[c] = cs * t[c] + sn * b[c];
+    spt_cross(ty, ns, tx);
+}
+/* Direction of the texture's u in a triangle; zero without texture coordinates. */
+SPT_FN void spt_tri_du(const SptKScene *s, uint32_t tri, float *du) {
+    const float *v = s->verts + tri * 9u, *t = s->uvs + tri * 6u;
+    float dv1 = t[3] - t[1], dv2 = t[5] - t[1], det = (t[2] - t[0]) * dv2 - dv1 * (t[4] - t[0]);
+    for (int c = 0; c < 3; c++)
+        du[c] = fabsf(det) > 1e-12f ? ((v[3 + c] - v[c]) * dv2 - (v[6 + c] - v[c]) * dv1) / det : 0.0f;
+}
+
 /* t: the parameters; g: the hit's record if a graph wrote them, else null.
- * one: a dispersive evaluation, which uses wavelength 0 in every lane. */
+ * one: a dispersive evaluation, which uses wavelength 0 in every lane.
+ * du: the texture's u direction, for a brushed surface; may be null. */
 SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd, const float *lam,
-                        const float *ns, const float *dir, SptLb *b) {
+                        const float *ns, const float *dir, const float *du, SptLb *b) {
     LbsParams zero = {0};
     b->p = zero;
     b->p.base_weight = g ? g[SPT_GR_BASEW] : 1.0f;
@@ -579,7 +602,7 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
         b->ns[c] = ns[c];
     }
     const float *u = t + SPT_LB_WAVE;
-    LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6]};
+    LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8]};
     b->w = w;
     lbs_lane_params(&b->p, b->nm, &b->q);
     for (int c = 0; c < 3; c++) {
@@ -590,6 +613,8 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
         }
     }
     spt_frame(ns, b->tx, b->ty);
+    if (du && (w.correlation_length_v_nm > 0.0f || w.coat_correlation_length_v_nm > 0.0f))
+        spt_lb_brush(ns, du, t[SPT_LB_BRUSH], b->tx, b->ty);
     b->v = lb_normalize(lb_v(-spt_dot(dir, b->tx), -spt_dot(dir, b->ty), -spt_dot(dir, ns)));
     for (int k = 0; k < LBS_WL_WAYS; k++) b->cache.out.e[k].s = b->cache.in.e[k].s = 0.0f;
     b->cache.out.next = b->cache.in.next = 0u;
@@ -731,6 +756,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     SptPath *p = &P[i];
     SptShadow *sh = &S[i];
     sh->valid = 0u;
+    sh->light = 0u;
     SptRay *sr = &srays[i];
     for (int c = 0; c < 3; c++) { sr->org[c] = 0.0f; sr->dir[c] = 0.0f; }
     sr->dir[2] = 1.0f;
@@ -982,10 +1008,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     }
 
     /* emission hit by the path (front face only), MIS against NEE */
-    const int varying = with_lb && (m->g_flags & SPT_GF_EMIT); /* emission from the graph, not a sampled light */
+    const int varying = with_lb && (m->g_flags & SPT_GF_EMIT); /* emission from the graph */
     if (!exiting && (m->emissive || varying) && cos_front > 0.0f) {
         float w = 1.0f;
-        if (p->pdf_bsdf > 0.0f && !varying) {
+        if (p->pdf_bsdf > 0.0f && s->tri_light[tri] >= 0.0f) { /* no light: a graph that seemed dark there */
             uint32_t li = (uint32_t)s->tri_light[tri];
             float pl = s->p_light * s->light_pmf[li] / sp.area * h->t * h->t / cos_front;
             w = p->pdf_bsdf * p->pdf_bsdf / (p->pdf_bsdf * p->pdf_bsdf + pl * pl);
@@ -1001,6 +1027,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (s->clamp > 0.0f && depth > 0u && p->pdf_bsdf == 0.0f)
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
         spt_accum(s->cmf, pxyz, pbands, p->lam, L);
+    }
+    if (with_lb && !exiting && (m->g_flags & SPT_GF_SCALE)) { /* weight of the BSDF graph */
+        const float *g = s->rec + i * SPT_GR_N;
+        for (int j = 0; j < 3; j++) p->T[j] *= g[SPT_GR_SCALE + (uint32_t)j] * g[SPT_GR_SCALES];
     }
 
     /* two-sided Lambertian; a medium's exit point is one of reflectance bt
@@ -1038,7 +1068,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         /* a dispersive evaluation uses wavelength 0 in every lane */
         float k3[3] = {kd[0], p->mono ? kd[0] : kd[1], p->mono ? kd[0] : kd[2]};
         float l3[3] = {p->lam[0], p->mono ? p->lam[0] : p->lam[1], p->mono ? p->lam[0] : p->lam[2]};
-        spt_lb_init(t, g, p->mono != 0u, k3, l3, ns, r->dir, &lb);
+        float du[3] = {0.0f, 0.0f, 0.0f};
+        if (t[SPT_LB_WAVE + 7] > 0.0f || t[SPT_LB_WAVE + 8] > 0.0f) spt_tri_du(s, tri, du);
+        spt_lb_init(t, g, p->mono != 0u, k3, l3, ns, r->dir, du, &lb);
         if (glass) spt_lb_glass(&lb, g, p->mono != 0u, thin);
         /* the light branches below fill in a white Lambertian without MIS;
          * the BSDF and the MIS weight are applied once after them */
@@ -1143,6 +1175,12 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                                    lp.uv[1], p->lam[j]) *
                            cos_s / pl;
             sh->valid = 1u;
+            if (with_lb && (lm->g_flags & SPT_GF_EMIT)) {
+                float b1 = u2 * su, b2 = 1.0f - su;
+                sh->light = lt + 1u;
+                memcpy(&sh->b1, &b1, 4);
+                memcpy(&sh->b2, &b2, 4);
+            }
             for (int c = 0; c < 3; c++) { sr->org[c] = org[c]; sr->dir[c] = wi[c]; }
             sr->tmin = 0.0f;
             sr->tmax = dist * (1.0f - 1e-4f);

@@ -132,11 +132,22 @@ static void check_glass(const SptScene *s) {
 
 int spt_scene_finish(SptScene *out, char *err, size_t errlen) {
     const size_t ntris = out->ntris;
+    /* emission from a graph: about 4 million evaluations at most */
+    size_t nemit = 0;
+    for (size_t i = 0; i < ntris; i++) nemit += (out->mats[out->mat[i]].g_flags & SPT_GF_EMIT) != 0;
+    float *estr = nemit ? (float *)calloc(ntris, sizeof(float)) : NULL;
+    if (estr) {
+        const int n = nemit > 1000000 ? 4 : nemit > 15625 ? (int)(4000000 / nemit) : 256;
+#pragma omp parallel for schedule(dynamic, 256)
+        for (long i = 0; i < (long)ntris; i++)
+            if (out->mats[out->mat[i]].g_flags & SPT_GF_EMIT) estr[i] = spt_emit_mean(out, (size_t)i, n);
+    }
+#define LIT(i) (out->mats[out->mat[i]].emissive || (estr && estr[i] > 0.0f))
     check_glass(out);
     /* emitters, sampled by area * mean radiance */
     out->tri_light_index = (float *)malloc(ntris * sizeof(float));
     size_t nl = 0;
-    for (size_t i = 0; i < ntris; i++) nl += out->mats[out->mat[i]].emissive;
+    for (size_t i = 0; i < ntris; i++) nl += LIT(i);
     out->nlights = nl;
     out->light_tris = (uint32_t *)malloc((nl ? nl : 1) * sizeof(uint32_t));
     out->light_cdf = (float *)malloc((nl ? nl : 1) * sizeof(float));
@@ -146,19 +157,22 @@ int spt_scene_finish(SptScene *out, char *err, size_t errlen) {
     for (size_t i = 0; i < ntris; i++) {
         out->tri_light_index[i] = -1.0f;
         const SptMaterial *m = &out->mats[out->mat[i]];
-        if (!m->emissive) continue;
+        if (!LIT(i)) continue;
         const float *p = out->verts + i * 9;
         float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]};
         float e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
         float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2],
               cz = e1[0] * e2[1] - e1[1] * e2[0];
         double w = 0.5 * sqrt((double)(cx * cx + cy * cy + cz * cz)) * tex_mean(&m->ke);
+        if (!m->emissive) w *= estr[i];
         out->light_tris[l] = (uint32_t)i;
         out->light_pmf[l] = (float)w;
         out->tri_light_index[i] = (float)l;
         total += w;
         l++;
     }
+#undef LIT
+    free(estr);
     double acc = 0.0;
     for (size_t i = 0; i < nl; i++) {
         out->light_pmf[i] = (float)(out->light_pmf[i] / total);
@@ -197,6 +211,8 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         {"lb_coat_wave", SPT_LB_WAVE + 3, 1, 0, 1}, {"lb_coat_wave_height", SPT_LB_WAVE + 4, 1, 0, 1e6f},
         {"lb_coat_wave_length", SPT_LB_WAVE + 5, 1, 1e-3f, 1e6f},
         {"lb_wave_all_orders", SPT_LB_WAVE + 6, 1, 0, 1},
+        {"lb_wave_length_v", SPT_LB_WAVE + 7, 1, 0, 1e6f}, {"lb_coat_wave_length_v", SPT_LB_WAVE + 8, 1, 0, 1e6f},
+        {"lb_wave_rotation", SPT_LB_BRUSH, 1, -1, 1},
         {"lb_transmission", SPT_GR_TRANS, 1, 0, 1}, {"lb_transmission_depth", SPT_GR_TDEPTH, 1, 0, 1e30f}};
     enum { NK = sizeof K / sizeof K[0] };
     float v[SPT_GR_N] = {0};

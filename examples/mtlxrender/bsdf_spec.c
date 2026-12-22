@@ -17,7 +17,7 @@ static _Thread_local LbsWaveCache wave_cache;
 
 static LbsWave spec_wave(const SpecSurface *s) {
     LbsWave w = {s->wave[0], s->wave[1], s->wave[2],
-                 s->wave[3], s->wave[4], s->wave[5], s->wave[6]};
+                 s->wave[3], s->wave[4], s->wave[5], s->wave[6], s->wave[7], s->wave[8]};
     return w;
 }
 
@@ -69,6 +69,18 @@ static void clamp3(const v3 c, float out[3]) {
     out[0] = clampf(c.x, 0.0f, 1.0f); out[1] = clampf(c.y, 0.0f, 1.0f); out[2] = clampf(c.z, 0.0f, 1.0f);
 }
 
+/* Local frame: x along the brush of a brushed surface, else any tangent. */
+static void spec_frame(const SpecSurface *s, v3 N, v3 *t, v3 *b) {
+    onb(N, t, b);
+    if (!(s->wave[7] > 0.0f || s->wave[8] > 0.0f)) return;
+    v3 du = v3_make(s->du[0], s->du[1], s->du[2]), u = v3_sub(du, v3_scale(N, v3_dot(du, N)));
+    if (!(v3_len(u) > 1e-6f * v3_len(du))) return;
+    u = v3_normalize(u);
+    float a = 2.0f * LB_PI * s->wave[9];
+    *t = v3_add(v3_scale(u, cosf(a)), v3_scale(v3_cross(N, u), sinf(a)));
+    *b = v3_cross(N, *t);
+}
+
 void spec_surface_from_rgb(SpecSurface *s, const OpenPBRParams *p) {
     memset(s, 0, sizeof *s);
     LbsParams *l = &s->lp;
@@ -104,7 +116,7 @@ void spec_surface_set(SpecSurface *s, int slot, const SpVar *v) {
 
 float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], float f[3]) {
     v3 N = v3_normalize(Ns), t, b;
-    onb(N, &t, &b);
+    spec_frame(s, N, &t, &b);
     f[0] = f[1] = f[2] = 0.0f;
     float cl = fabsf(v3_dot(wi, N));
     if (!(cl > 0.0f)) return 0.0f;
@@ -117,7 +129,7 @@ float spec_eval(const SpecSurface *s, v3 Ns, v3 wo, v3 wi, const float nm[3], fl
 
 int spec_sample(const SpecSurface *s, v3 Ns, v3 wo, pcg32 *rng, const float nm[3], SpecSample *out) {
     v3 N = v3_normalize(Ns), t, b;
-    onb(N, &t, &b);
+    spec_frame(s, N, &t, &b);
     float r0 = pcg32_f(rng), r1 = pcg32_f(rng), r2 = pcg32_f(rng), r3 = pcg32_f(rng);
     uint32_t seed = s->lp.compensate ? (uint32_t)(pcg32_f(rng) * 16777216.0f) : 0u;
     LbSample ls;

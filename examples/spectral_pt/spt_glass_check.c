@@ -316,7 +316,7 @@ static int vertex(void) {
                 spt_k_graph(&k, 0u, &pt, &r, &h);
                 const float ns[3] = {0, inside ? -1.0f : 1.0f, 0}, kd[3] = {0, 0, 0};
                 SptLb lb;
-                spt_lb_init(rec, rec, 0, kd, lam, ns, dir, &lb);
+                spt_lb_init(rec, rec, 0, kd, lam, ns, dir, NULL, &lb);
                 spt_lb_glass(&lb, rec, 0, 1);
                 const double x0 = -lb.v.x, y0 = -lb.v.y;
                 #pragma omp parallel for schedule(static, 4000) reduction(+ : q[:2][:3])

@@ -14,6 +14,7 @@
 typedef struct SptGHit {
     float uv[2], p[3], n[3], t[3], v[3]; /* n: interpolated normal, unit; t: dP/du */
     float lod; /* log2 of the footprint's width in uv (spt_g_lod) */
+    float rnd; /* SPT_GG_RND */
 } SptGHit;
 
 SPT_FN float spt_g_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -340,6 +341,7 @@ SPT_FN void spt_g_hit(const float *verts, const float *uvs, const float *nrm, ui
         spt_g_onb(h->n, h->t, b);
     }
     h->lod = -1e30f;
+    h->rnd = 0.5f;
 }
 /* A cone of the given width that meets the triangle: the width in uv of a square
  * with the footprint's area. */
@@ -454,7 +456,8 @@ SPT_FN void spt_g_run(const uint32_t *code, uint32_t n, const float *K, const ui
             spt_g_worley((int)(ext >> 5 & 1u), a, b[0], (int)(ext >> 4 & 1u), (int)(ext & 15u), o);
             break;
         case SPT_G_GEOM:
-            if (ext == SPT_GG_UV) { o[0] = h->uv[0]; o[1] = h->uv[1]; }
+            if (ext == SPT_GG_RND) o[0] = h->rnd;
+            else if (ext == SPT_GG_UV) { o[0] = h->uv[0]; o[1] = h->uv[1]; }
             else {
                 const float *s = ext == SPT_GG_P ? h->p : ext == SPT_GG_N ? h->n : ext == SPT_GG_V ? h->v : h->t;
                 if (ext == SPT_GG_B) spt_cross(o, h->n, h->t);
@@ -496,6 +499,23 @@ SPT_FN void spt_g_run(const uint32_t *code, uint32_t n, const float *K, const ui
 }
 
 /* The graph pass for pixel i: s->rec[i] for a hit on a material with a program. */
+/* Between shading and the shadow rays: the emission of the sampled light point, seen along the
+ * shadow ray. Images are read at full resolution, also with --mipmaps. */
+SPT_FN void spt_k_emit(const SptKScene *s, uint32_t i, const SptPath *P, const SptRay *srays, SptShadow *S) {
+    SptShadow *sh = &S[i];
+    if (!sh->valid || !sh->light) return;
+    const uint32_t tri = sh->light - 1u;
+    const SptMatK *m = &s->mats[s->mat[tri]];
+    float rec[SPT_GR_N], b1, b2;
+    for (uint32_t k = 0u; k < SPT_GR_N; k++) rec[k] = s->tex[m->lb + k];
+    memcpy(&b1, &sh->b1, 4);
+    memcpy(&b2, &sh->b2, 4);
+    SptGHit g;
+    spt_g_hit(s->verts, s->uvs, s->nrm, tri, b1, b2, srays[i].dir, &g);
+    spt_g_run(s->prog + m->g_off, m->g_n, s->tex + m->g_const, s->texels, s->tex, P[i].lam, &g, rec);
+    for (uint32_t j = 0u; j < SPT_NLAMBDA; j++) sh->L[j] *= j < 3u ? rec[SPT_GR_EMIT + j] * rec[SPT_GR_EMITS] : 0.0f;
+}
+
 SPT_FN void spt_k_graph(const SptKScene *s, uint32_t i, const SptPath *P, const SptRay *rays,
                         const SptHit *hits) {
     const SptPath *p = &P[i];
@@ -507,6 +527,7 @@ SPT_FN void spt_k_graph(const SptKScene *s, uint32_t i, const SptPath *P, const 
     for (uint32_t k = 0u; k < SPT_GR_N; k++) rec[k] = s->tex[m->lb + k];
     SptGHit g;
     spt_g_hit(s->verts, s->uvs, s->nrm, h->prim_id, h->u, h->v, rays[i].dir, &g);
+    g.rnd = spt_rnd(i, p->sample, p->depth + 1u, 16u, s->seed);
     if (s->cone_px > 0.0f)
         g.lod = spt_g_lod(s->verts, s->uvs, h->prim_id, rays[i].dir, p->cone + spt_cone(s, p) * h->t);
     spt_g_run(s->prog + m->g_off, m->g_n, s->tex + m->g_const, s->texels, s->tex, p->lam, &g, rec);

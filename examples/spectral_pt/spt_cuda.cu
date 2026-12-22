@@ -32,6 +32,10 @@ template <int LB> __global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays,
 }
 
 /* the graph pass, for n pixels */
+__global__ void k_emit(SptKScene s, uint32_t n, const SptPath *P, const SptRay *srays, SptShadow *S) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) spt_k_emit(&s, i, P, srays, S);
+}
 __global__ void k_graph(SptKScene s, uint32_t n, const SptPath *P, const SptRay *rays, const SptHit *hits) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) spt_k_graph(&s, i, P, rays, hits);
@@ -144,6 +148,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else k_shade<0><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        if (d.emit) k_emit<<<G, B, 0, st>>>(d, N, P, srays, S);
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
              (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));
         if (!ok) break;

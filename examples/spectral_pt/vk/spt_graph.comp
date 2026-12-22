@@ -17,7 +17,10 @@ layout(std430, binding = 3) readonly buffer Rays { float rays[]; }; // 8 words /
 layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
 layout(std430, binding = 5) readonly buffer Texels { uint TX[]; };
 layout(std430, binding = 6) writeonly buffer Records { float REC[]; };
-layout(push_constant) uniform PC { uint n; } pc;
+layout(std430, binding = 7) readonly buffer SRays { float srays[]; };
+struct Shadow { vec4 L; uint valid; uint light; uint b1; uint b2; };
+layout(std430, binding = 8) buffer Shadows { Shadow S[]; };
+layout(push_constant) uniform PC { uint n; uint mode; uint seed; } pc; // 0: spt_k_graph, 1: spt_k_emit
 #define verts(i) SF[SU[0] + (i)]
 #define uvs(i)   SF[SU[1] + (i)]
 #define tex(i)   SF[SU[2] + (i)]
@@ -28,7 +31,7 @@ layout(push_constant) uniform PC { uint n; } pc;
 #define CONE_PX  uintBitsToFloat(SU[27])
 #define CONE_B   uintBitsToFloat(SU[28])
 
-struct Hit { vec2 uv; vec3 p, n, t, v; float lod; }; // as SptGHit
+struct Hit { vec2 uv; vec3 p, n, t, v; float lod; float rnd; }; // as SptGHit
 Hit H;
 vec4 R[SPT_G_NREG];
 float rec[SPT_GR_N];
@@ -406,7 +409,8 @@ void run(uint pc0, uint n, vec3 lam) {
         case SPT_G_CELL3: o.x = unit_of(hash3(ivec3(floor(a.xyz)))); break;
         case SPT_G_WORLEY: o = worley((ext >> 5 & 1u) != 0u, a.xyz, b.x, (ext >> 4 & 1u) != 0u, int(ext & 15u)); break;
         case SPT_G_GEOM:
-            if (ext == SPT_GG_UV) o.xy = H.uv;
+            if (ext == SPT_GG_RND) o.x = H.rnd;
+            else if (ext == SPT_GG_UV) o.xy = H.uv;
             else if (ext == SPT_GG_P) o.xyz = H.p;
             else o.xyz = unit(ext == SPT_GG_N ? H.n : ext == SPT_GG_V ? H.v : ext == SPT_GG_B ? cross(H.n, H.t) : H.t);
             break;
@@ -449,18 +453,31 @@ void run(uint pc0, uint n, vec3 lam) {
 vec3 v3(uint o) { return vec3(verts(o), verts(o + 1u), verts(o + 2u)); }
 vec3 n3(uint o) { return vec3(nrm(o), nrm(o + 1u), nrm(o + 2u)); }
 
+uint hash4(uint a, uint b, uint c, uint d) { // as spt_shade.comp
+    uint h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u;
+    h ^= (c + 0x165667B1u) * 0xC2B2AE3Du;
+    h ^= (d + 0x27D4EB2Fu) * 0x9E3779B1u;
+    h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+    return h;
+}
+float rnd(uint pix, uint pass_, uint depth, uint dim) {
+    return float(hash4(pix, pass_ ^ (pc.seed << 16), depth, dim) >> 8) * (1.0 / 16777216.0);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
     // struct layouts as in spt_shade.comp: hit = t, u, v, prim
-    uint tri = hits[i * 4u + 3u];
-    if (P[i].alive == 0u || P[i].medium != 0u || tri == 0xFFFFFFFFu) return;
+    const bool light = pc.mode != 0u;
+    uint tri = light ? S[i].light - 1u : hits[i * 4u + 3u];
+    if (light ? S[i].valid == 0u || S[i].light == 0u : P[i].alive == 0u || P[i].medium != 0u || tri == 0xFFFFFFFFu) return;
     uint mb = mat(tri) * 24u;
     uint n = mats(mb + 21u);
     if (n == 0u) return;
-    float b1 = uintBitsToFloat(hits[i * 4u + 1u]), b2 = uintBitsToFloat(hits[i * 4u + 2u]);
+    float b1 = uintBitsToFloat(light ? S[i].b1 : hits[i * 4u + 1u]), b2 = uintBitsToFloat(light ? S[i].b2 : hits[i * 4u + 2u]);
     precise float b0 = 1.0 - b1 - b2;
-    vec3 dir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
+    uint d = i * 8u + 4u;
+    vec3 dir = light ? vec3(srays[d], srays[d + 1u], srays[d + 2u]) : vec3(rays[d], rays[d + 1u], rays[d + 2u]);
     uint o = tri * 9u, q = tri * 6u;
     vec3 v0 = v3(o), v1 = v3(o + 3u), v2 = v3(o + 6u), e1 = v1 - v0, e2 = v2 - v0, ng = cross(e1, e2);
     vec2 t0 = vec2(uvs(q), uvs(q + 1u)), t1 = vec2(uvs(q + 2u), uvs(q + 3u)), t2 = vec2(uvs(q + 4u), uvs(q + 5u));
@@ -478,7 +495,9 @@ void main() {
     else { vec3 b; onb(H.n, H.t, b); }
 
     H.lod = -1e30;
-    if (CONE_PX > 0.0) { // spt_g_lod
+    H.rnd = 0.5;
+    if (!light) H.rnd = rnd(i, P[i].sample_, P[i].depth + 1u, 16u);
+    if (!light && CONE_PX > 0.0) { // spt_g_lod
         float pb = P[i].pdf_bsdf, spread = pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX;
         float width = P[i].cone + spread * uintBitsToFloat(hits[i * 4u]);
         float a = sqrt(dot(ng, ng)), c = abs(dot(ng, dir)) / a, area = abs(det);
@@ -489,6 +508,10 @@ void main() {
     for (uint k = 0u; k < SPT_GR_N; k++) rec[k] = tex(lb + k);
     gK = mats(mb + 22u);
     run(mats(mb + 20u), n, P[i].lam.xyz);
+    if (light) {
+        S[i].L *= vec4(vec3(rec[SPT_GR_EMIT], rec[SPT_GR_EMIT + 1u], rec[SPT_GR_EMIT + 2u]) * rec[SPT_GR_EMITS], 0.0);
+        return;
+    }
     if ((mats(mb + 23u) & SPT_GF_NORMAL) != 0u) {
         vec3 m = vec3(rec[SPT_GR_NORMAL], rec[SPT_GR_NORMAL + 1u], rec[SPT_GR_NORMAL + 2u]);
         float l = sqrt(dot(m, m));

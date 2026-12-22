@@ -15,7 +15,7 @@
 #include "vk/spt_graph.spv.h"
 
 #define SHADE_BINDINGS 13
-#define GRAPH_BINDINGS 7
+#define GRAPH_BINDINGS 9
 #define SU_HEAD 29
 
 typedef struct ShadePush {
@@ -229,7 +229,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
                                         b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
                                         b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC]};
-        vk_buffer gb[GRAPH_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS], b[B_TEXELS], b[B_REC]};
+        vk_buffer gb[GRAPH_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS], b[B_TEXELS], b[B_REC],
+                                        b[B_SRAYS], b[B_SHADOWS]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
              vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
              vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade) &&
@@ -292,9 +293,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         }
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
-            if (kh->nprog) record(cb, &v->graph, set_graph, &N, sizeof N, G, 1);
+            if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
             sp.mode = 1;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
+            if (kh->k.emit) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
             sp.mode = it == chunk_n - 1 ? 3 : 2;
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
@@ -327,9 +329,10 @@ static int vk_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPa
     vk_buffer b[GRAPH_BINDINGS];
     memset(b, 0, sizeof b);
     int ok = v->graph.valid && pack_scene(kh, &sf, &nf, &su, &nu);
-    const void *src[GRAPH_BINDINGS] = {sf, su, P, rays, hits, kh->k.texels, rec};
+    const void *src[GRAPH_BINDINGS] = {sf, su, P, rays, hits, kh->k.texels, rec, rays, rays}; /* the last two: mode 1 only */
     const size_t bytes[GRAPH_BINDINGS] = {nf * 4, nu * 4, n * sizeof(SptPath), n * sizeof(SptRay), n * sizeof(SptHit),
-                                          kh->ntexels * 4, (size_t)n * SPT_GR_N * sizeof(float)};
+                                          kh->ntexels * 4, (size_t)n * SPT_GR_N * sizeof(float),
+                                          sizeof(SptRay), sizeof(SptRay)};
     for (int i = 0; ok && i < GRAPH_BINDINGS; i++)
         ok = i == 6 ? vk_buffer_create_ex(e, bytes[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 0, &b[i])
@@ -341,7 +344,7 @@ static int vk_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPa
         VkCommandBuffer cb = vk_cmd_begin(e);
         ok = cb != VK_NULL_HANDLE;
         if (ok) {
-            record(cb, &v->graph, set, &n, sizeof n, (n + 63u) / 64u, 0);
+            record(cb, &v->graph, set, (const uint32_t[3]){n, 0u, kh->k.seed}, 12, (n + 63u) / 64u, 0);
             ok = vk_cmd_end_submit(e, cb);
         }
     }
@@ -390,7 +393,7 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     v->shade.valid = 1;
     if (graph) {
         v->graph.valid = vk_pipeline_build(e, spt_graph_spv, sizeof spt_graph_spv, GRAPH_BINDINGS, NULL,
-                                           (uint32_t)sizeof(uint32_t), NULL, &v->graph);
+                                           12u, NULL, &v->graph);
         if (!v->graph.valid) {
             fprintf(stderr, "vk: graph pipeline: %s\n", lrt_vk_engine_last_error(e));
             vk_pipeline_destroy(e, &v->shade);

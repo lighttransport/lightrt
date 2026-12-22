@@ -6,6 +6,7 @@ struct LbsWave {
   float wave_weight, height_rms_nm, correlation_length_nm;
   float coat_wave_weight, coat_height_rms_nm, coat_correlation_length_nm;
   float all_orders;
+  float correlation_length_v_nm, coat_correlation_length_v_nm; // brushed: along local y; 0 = the same
 };
 
 // 1 - exp(-x); GLSL has no expm1, so its Taylor series to x^7 below 0.25 (truncation < 1e-9)
@@ -25,9 +26,12 @@ int lbs_wl_row(float g, out float f) {
 float lbs_wl_share(int i, float f, int j) {
   return ((1.0 - f) * lbs_wl_tab[i * LBS_WL_N + j] + f * lbs_wl_tab[(i + 1) * LBS_WL_N + j]) * (1.0 / 65536.0);
 }
-float lbs_wl_disc(int j, float s, float mu) {
-  float r = s * (1.0 + sqrt(max(0.0, 1.0 - mu * mu))) / lbs_wl_c[j], d = r * r / (1.0 + r * r), y = 1.0 - d;
+float lbs_wl_within(int j, float r) {
+  float d = r * r / (1.0 + r * r), y = 1.0 - d;
   return lbs_wl_n[j] > 1.0 ? d * (2.0 - d) * (1.0 + y * y) : d;
+}
+float lbs_wl_disc(int j, float s, float mu) {
+  return lbs_wl_within(j, s * (1.0 + sqrt(max(0.0, 1.0 - mu * mu))) / lbs_wl_c[j]);
 }
 float lbs_wl_visible(int j, float s, float mu) {
   float a = min(lbs_wl_c[j] / s, 1e6), m = mu * mu;
@@ -36,6 +40,14 @@ float lbs_wl_visible(int j, float s, float mu) {
   float h = 0.5 * (x > 0.0 ? w / (1.0 + x) : 1.0 - x);
   return lbs_wl_n[j] > 1.0
     ? h + w * (0.5 * y + 0.25 * x - w * (0.0625 * y + (1.0 - m) * (0.375 * x + 0.125 * y - 0.15625 * w * y))) : h;
+}
+float lbs_wl_half(int j, float x) {
+  float u = x / sqrt(1.0 + x * x), w = u * u;
+  return lbs_wl_n[j] > 1.0 ? 1.09375 * u * (1.0 + w * (-1.0 + w * (0.6 - w * (1.0 / 7.0)))) : 0.5 * u;
+}
+float lbs_wl_strip(int j, float s, float o) { // between the tangents of the disc at offset o
+  s /= lbs_wl_c[j];
+  return lbs_wl_half(j, s * (1.0 - min(o, 1.0))) + lbs_wl_half(j, s * (1.0 + o));
 }
 float lbs_wl_need_g(float g, int j) {
   float scale = g < 0.0078125 ? g * 128.0 : 1.0;
@@ -65,6 +77,42 @@ float lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out fl
   }
   return total;
 }
+// lbs_wl_budget2: the budget of a brushed surface
+float lbs_wl_budget2(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
+  float st = min(1.0, sqrt(v.x * v.x + v.y * v.y)), sum = 0.0, sm = max(s.x, s.y);
+  vec2 e = st > 0.0 ? v.xy / st : vec2(1.0, 0.0), w = e / s, av = abs(v.xy), q = s / sm * v.xy;
+  float se = 1.0 / sqrt(w.x * w.x + w.y * w.y);
+  w = s * (1.0 + av);
+  float reach = min(sm * (1.0 + st), sqrt(w.x * w.x + w.y * w.y)), mq = sqrt(max(0.0, 1.0 - q.x * q.x - q.y * q.y));
+  for (int j = 0; j < LBS_WL_N; ++j) {
+    float h = 0.5 * lbs_wl_c[j] / se, b = 0.0;
+    for (int i = 0; i < 5; ++i) {
+      float t = i == 0 ? st : i == 1 ? st + h : st - (i == 2 ? 0.25 : i == 3 ? 1.0 : 2.0) * h;
+      t = clamp(t, 0.0, 1.0);
+      float g = k * (v.z + (i > 0 ? sqrt(1.0 - t * t) : v.z));
+      b = max(b, lbs_wl_need_g(g * g, j));
+    }
+    beta[j] = b;
+    sum += b * min(min(lbs_wl_visible(j, sm, mq), lbs_wl_strip(j, se, st)),
+                   min(lbs_wl_strip(j, s.x, av.x), lbs_wl_strip(j, s.y, av.y)));
+  }
+  float total = 0.0;
+  for (int j = 0; j < LBS_WL_N; ++j) {
+    beta[j] = sum > 0.0 ? beta[j] / sum : 0.0;
+    disc[j] = lbs_wl_within(j, reach / lbs_wl_c[j]);
+    total += beta[j] * disc[j];
+  }
+  return total;
+}
+float lbs_wl_budgets(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
+  return s.x == s.y ? lbs_wl_budget(v.z, k, s.x, beta, disc) : lbs_wl_budget2(v, k, s, beta, disc);
+}
+float lbs_wl_density2(int j, vec2 s, vec2 q) {
+  vec2 a = s / lbs_wl_c[j], y = a * q;
+  float x = 1.0 + y.x * y.x + y.y * y.y, d = x * x;
+  if (lbs_wl_n[j] > 1.0) d = d * d * x;
+  return lbs_wl_n[j] * a.x * a.y / (LB_PI * d);
+}
 float lbs_wl_density(int j, float s, float q2) {
   float a = s / lbs_wl_c[j], x = 1.0 + a * a * q2, d = x * x;
   if (lbs_wl_n[j] > 1.0) d = d * d * x;
@@ -84,7 +132,14 @@ float lbs_wave_mix(LbsParams p, LbsWave w, vec3 v) {
   float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
   float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
   if (!(h >= 0.0 && h <= 1e6 && l > 0.0 && l <= 1e6)) return 0.0;
+  l = c ? w.coat_correlation_length_v_nm : w.correlation_length_v_nm;
+  if (!(l >= 0.0 && l <= 1e6)) return 0.0;
   return lb_clamp01(c ? w.coat_wave_weight : w.wave_weight);
+}
+vec2 lbs_wave_lengths(LbsWave w, bool c) {
+  float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
+  float v = c ? w.coat_correlation_length_v_nm : w.correlation_length_v_nm;
+  return vec2(l, v > 0.0 ? v : l);
 }
 // Probability of the wave proposal; a coat leaves half of the samples to the EXT-004 sampler.
 float lbs_wave_pick(LbsParams p, float t) { return p.base_metalness == 0.0 ? 0.5 * t : t; }
@@ -113,7 +168,7 @@ float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 w
   bool c = lbs_wave_is_coat(p);
   float cw = c ? lb_clamp01(s.p.coat_weight) : 1.0;
   float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
-  float l = c ? w.coat_correlation_length_nm : w.correlation_length_nm;
+  vec2 l = lbs_wave_lengths(w, c);
   vec3 a = s.v + wi, halfv = lb_normalize(a);
   float vh = lb_clamp01(lb_dot(s.v, halfv)), old = 0.0, q2 = a.x * a.x + a.y * a.y;
   if (c && vh > 0.0)
@@ -124,23 +179,25 @@ float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 w
   lbs_wave_coherent(p, w, s, s.v.z, nm, ro);
   lbs_wave_coherent(p, w, s, wi.z, nm, ri);
   for (int i = 0; i < 3; ++i) {
-    float k = 2.0 * LB_PI * h / nm[i], r = l / nm[i], z = k * a.z;
+    float k = 2.0 * LB_PI * h / nm[i], z = k * a.z;
+    vec2 r = l / nm[i];
     float raw = cw * lb_schlick(c ? s.f0c : lb_clamp01(s.p.base_color[i]), vh) * lbs_wave_mass(z * z);
     if (w.all_orders != 0.0) {
       float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], f, sum = 0.0, pl = 0.0;
-      lbs_wl_budget(wi.z, k, r, bn, disc);
-      float total = lbs_wl_budget(s.v.z, k, r, bo, disc);
+      lbs_wl_budgets(wi, k, r, bn, disc);
+      float total = lbs_wl_budgets(s.v, k, r, bo, disc);
       int row = lbs_wl_row(z * z, f);
       for (int j = 0; j < LBS_WL_N; ++j) {
         if (!(bo[j] > 0.0)) continue;
-        float pj = lbs_wl_density(j, r, q2) * wi.z;
+        float pj = (r.x == r.y ? lbs_wl_density(j, r.x, q2) : lbs_wl_density2(j, r, a.xy)) * wi.z;
         pl += bo[j] * pj;
         sum += pj * min(raw * lbs_wl_share(row, f, j), min(ro[i] * bo[j], ri[i] * bn[j]));
       }
       if (pl > 0.0) pdf += tp * pl / (6.0 * total);
       wave[i] = sum;
     } else {
-      float den = 1.0 + r * r * q2, density = r * r * wi.z / (LB_PI * den * den);
+      float den = 1.0 + (r.x == r.y ? r.x * r.x * q2 : r.x * r.x * a.x * a.x + r.y * r.y * a.y * a.y);
+      float density = r.x * r.y * wi.z / (LB_PI * den * den);
       pdf += tp * density / 6.0;
       wave[i] = density * min(raw, min(ro[i], ri[i]));
     }
@@ -163,11 +220,11 @@ bool lbs_wave_draw(LbsParams p, LbsWave w, vec3 v, float x, float y, float z, ve
   bool c = lbs_wave_is_coat(p);
   int lane = min(int(3.0 * z), 2);
   float n = lbs_dispersive(p) ? nm.x : nm[lane], r;
-  float s = (c ? w.coat_correlation_length_nm : w.correlation_length_nm) / n;
+  vec2 l = lbs_wave_lengths(w, c), s = l / n;
   wi = vec3(0.0);
   if (w.all_orders != 0.0) {
     float beta[LBS_WL_N], disc[LBS_WL_N], e = 3.0 * z - float(lane);
-    e *= lbs_wl_budget(v.z, 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n, s, beta, disc);
+    e *= lbs_wl_budgets(v, 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n, s, beta, disc);
     int last = -1;
     for (int j = 0; j < LBS_WL_N; ++j) {
       if (!(beta[j] > 0.0)) continue;
@@ -176,11 +233,11 @@ bool lbs_wave_draw(LbsParams p, LbsWave w, vec3 v, float x, float y, float z, ve
       e -= beta[j] * disc[j];
     }
     if (last < 0) return false;
-    r = lbs_wl_radius(last, s, disc[last], x);
-  } else r = sqrt(x / (1.0 - x)) / s;
+    r = lbs_wl_radius(last, s.x, disc[last], x);
+  } else r = sqrt(x / (1.0 - x)) / s.x;
   float sn, cs;
   lb_sincos_turn(y, sn, cs); // GLSL sin and cos may be off by 2^-11
-  float wx = -v.x + r * cs, wy = -v.y + r * sn, zz = 1.0 - wx * wx - wy * wy;
+  float wx = -v.x + r * cs, wy = -v.y + r * sn * (l.x / l.y), zz = 1.0 - wx * wx - wy * wy;
   if (!(zz > 0.0)) return false;
   wi = vec3(wx, wy, sqrt(zz));
   return true;

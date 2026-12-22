@@ -719,7 +719,10 @@ static const LbCase lb_cases[] = {
     {"wave metal, all orders", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 1,100,2000, 0,20,1000, 1}, .9f},
     {"half wave metal", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, .5f,60,1500, 0,20,1000, 1}, .9f},
     {"wave coat", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,30,2000, 0}, .6f},
-    {"wave coat, all orders", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,100,2000, 1}, .6f}};
+    {"wave coat, all orders", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,100,2000, 1}, .6f},
+    {"brushed metal", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 1,27,4000, 0,20,1000, 0, 800}, .9f},
+    {"brushed metal, all orders", {1, .3f, 1, 1.5f, 0,0,0, 0,0,0, 0, 0, 1.6f, 0,0,0, 0,0,0, 1,100,4000, 0,20,1000, 1, 800}, .9f},
+    {"brushed coat, all orders", {0, .5f, 1, 1.5f, 0,0,0, 0,0,0, 1, .2f, 1.6f, 0,0,0, 0,0,0, 0,27,1000, 1,100,4000, 1, 0, 800}, .6f}};
 
 static int check_lb(void) {
     enum { N = 1 << 20, EW = 8, EH = 4, OFF_ENV = 2 * SPT_NB, NR = 900, NA = 360, NQ = NR * NA };
@@ -763,7 +766,7 @@ static int check_lb(void) {
             float l3[3] = {lam[0], disp ? lam[0] : lam[1], disp ? lam[0] : lam[2]}, k3[3] = {c->kd, c->kd, c->kd};
             const float ns[3] = {0, 1, 0};
             SptLb lb0;
-            spt_lb_init(c->p, NULL, disp, k3, l3, ns, dir, &lb0);
+            spt_lb_init(c->p, NULL, disp, k3, l3, ns, dir, NULL, &lb0);
             /* quadrature in the tangent plane, polar around the mirror direction */
             double q[2][3] = {{0}}, alb[3] = {0};
             const double x0 = -lb0.v.x, y0 = -lb0.v.y;

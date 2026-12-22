@@ -11,7 +11,7 @@ typedef struct {
     float nm[3], r[4];
     uint32_t seed;
     LbsWave w;
-} WaveRow;                      /* 102 words */
+} WaveRow;                      /* 104 words */
 static void wave_row(int i, WaveRow *o) {
     memset(o, 0, sizeof *o);
     LbsParams *p = &o->p;
@@ -35,7 +35,9 @@ static void wave_row(int i, WaveRow *o) {
     }
     lbs_prepare(p);
     float h = powf(10.0f, 3.0f * rnd()), l = 300.0f * powf(300.0f, rnd()), t = i % 3 ? 1.0f : 0.1f + 0.8f * rnd();
-    LbsWave w = {t, h, l, t, h, l, (float)orders};
+    LbsWave w = {t, h, l, t, h, l, (float)orders, 0.0f, 0.0f};
+    if (i >> 5 & 1)             /* brushed; not from rnd(), to keep the other columns */
+        w.correlation_length_v_nm = w.coat_correlation_length_v_nm = 300.0f * powf(300.0f, (float)(i * 40503u >> 4 & 4095) / 4096.0f);
     o->w = w;
     for (int k = 0; k < 3; ++k) o->nm[k] = 380.0f + 400.0f * rnd();
     for (int k = 0; k < 4; ++k) o->r[k] = rnd();
