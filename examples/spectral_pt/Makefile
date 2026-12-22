@@ -32,6 +32,8 @@ TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(TINYOBJ)/src/tiny_obj_c.c $(TINYOBJ)/src/tobj_tess.c $(TINYOBJ)/src/tobj_spectral.c \
       $(wildcard $(TINYEXR)/src/*.c) \
       $(if $(VK),$(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_subd.c,)
+# the BSDF that spt_kernel.h includes
+LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) ../mtlxrender/spectral.h
 # MaterialX documents, geometry and images are read by mtlxrender's sources
 MTLX = $(addprefix ../mtlxrender/,mtlx_doc.c mtlx_xml.c mtlx_eval.c texture.c color.c gltf_load.c mesh_build.c \
          obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c third_party_impl.c \
@@ -49,7 +51,7 @@ vpath %.c $(sort $(dir $(TP)))
 $(BUILD)/spectral_pt: $(APP_O) $(TP_O) $(CU_O)
 	$(LINK) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/%.o: %.c spt.h spt_kernel.h spt_graph.h spt_graph_ops.h spt_graph_build.h | $(BUILD)/tp
+$(BUILD)/%.o: %.c spt.h spt_kernel.h spt_graph.h spt_graph_ops.h spt_graph_build.h $(LB_H) | $(BUILD)/tp
 	$(CC) $(CFLAGS) $(WARN) -c $< -o $@
 
 $(BUILD)/tp/%.o: %.c | $(BUILD)/tp
@@ -58,7 +60,7 @@ $(BUILD)/tp/%.o: %.c | $(BUILD)/tp
 $(BUILD)/lightrt_c_cuda.o: $(LIGHTRT)/lightrt_c_cuda.cu | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -I$(LIGHTRT) -c $< -o $@
 
-$(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt_graph.h spt_graph_ops.h spt.h | $(BUILD)/tp
+$(BUILD)/spt_cuda.o: spt_cuda.cu spt_kernel.h spt_graph.h spt_graph_ops.h spt.h $(LB_H) | $(BUILD)/tp
 	$(NVCC) -O2 -arch=$(CUDA_ARCH) --fmad=false -DSPT_HAVE_CUDA $(INC) -c $< -o $@
 
 $(BUILD)/spt_vk.o: spt_vk.c spt.h spt_kernel.h vk/spt_shade.spv.h vk/spt_shade_lb.spv.h vk/spt_graph.spv.h | $(BUILD)/tp

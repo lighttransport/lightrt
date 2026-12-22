@@ -3,12 +3,13 @@
  * The continuous part of the scattering, mass 1 - exp(-g), is a mix of fixed
  * lobes over the tangent offset q from the mirror, x = (s |q| / c)^2, s = L / lambda:
  *     p_j(q) = n s^2 / (pi c^2 (1 + x)^(n+1)),   unit mass on the whole plane.
- * Accepted offsets have |q| <= R = 1 + sin(theta_o), where lobe j has mass at most
- *     D_j = 1 - (1 + (s R / c)^2)^-n.
+ * Directions above the horizon are the offsets in the unit disc at distance sin(theta_o)
+ * from the mirror, where lobe j has mass M_j (lbs_wl_visible).
  * Each direction spreads its residual budget over the lobes: beta_j >= 0 with
- * sum_j beta_j D_j = 1. Lobe j then gets min(raw_j, r_o beta_j(o), r_i beta_j(i)),
+ * sum_j beta_j M_j = 1. Lobe j then gets min(raw_j, r_o beta_j(o), r_i beta_j(i)),
  * which is symmetric and integrates to at most r_o whatever the table says; the
- * table only decides the accuracy. Proofs: Lean LightBsdfWaveLobes. */
+ * table only decides the accuracy. Sampling draws offsets with |q| <= R = 1 + sin(theta_o),
+ * where lobe j has mass D_j = 1 - (1 + (s R / c)^2)^-n, and drops those below the horizon. Proofs: Lean LightBsdfWaveLobes. */
 #pragma once
 #include "lightbsdf_spectral.h"
 #ifdef __CUDACC__        /* a __constant__ and a host copy of each table */
@@ -61,6 +62,18 @@ SP_FN float lbs_wl_disc(int j, float s, float mu) {
     return lbs_wl_n[j] > 1 ? d*(2-d)*(1+y*y) : d;
 }
 
+/* M_j, the mass of lobe j above the horizon of the direction with cosine mu. With
+ * A = (c/s)^2, S^2 = (A - mu^2)^2 + 4A, x = (A - mu^2)/S, y = (A + mu^2)/S, w = 1 - x^2
+ * it is (1 - x)/2 for n = 1 and follows from M_(n+1) = M_n - (A/n) dM_n/dA for n = 4.
+ * No term cancels. A is bounded to keep S finite; M decreases in A, so M stays an upper bound. */
+SP_FN float lbs_wl_visible(int j, float s, float mu) {
+    float a = lbs_wl_c[j]/s, m = mu*mu;
+    a = lbs_wl_min(a,1e6f)*lbs_wl_min(a,1e6f);
+    float b = a-m, si = 1/sqrtf(b*b+4*a), x = b*si, y = (a+m)*si, w = 4*a*si*si;
+    float h = .5f*(x > 0 ? w/(1+x) : 1-x);
+    return lbs_wl_n[j] > 1 ? h+w*(.5f*y+.25f*x-w*(.0625f*y+(1-m)*(.375f*x+.125f*y-.15625f*w*y))) : h;
+}
+
 /* Row of the budget table lbs_wl_need below g = 2^-7 ... 2^12, the fraction to the
  * next row, and the factor below the table, where the need is proportional to g.
  * Four rows per octave: the row number is the float's exponent and top two mantissa
@@ -79,8 +92,9 @@ SP_FN float lbs_wl_need_at(int i, float f, float scale, int j) {
 
 /* beta_j for the direction with cosine mu; k = 2 pi sigma / lambda. The shares
  * are the largest that lobe j needs for partners up to half its width from the
- * mirror. disc gets D_j; the return value of beta D sums to 1. */
-SP_FN void lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
+ * mirror. disc gets D_j; beta M sums to 1. Returns the sum of beta D, at least 1: the
+ * sampler picks lobe j with probability beta_j D_j over it. */
+SP_FN float lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
                          float disc[LBS_WL_N]) {
     float st = sqrtf(lbs_wl_max(0,1-mu*mu)), sum = 0, g = 2*k*mu, f, scale;
     int i = lbs_wl_need_row(g*g,&f,&scale);
@@ -91,15 +105,20 @@ SP_FN void lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
         i = lbs_wl_need_row(g*g,&f,&scale);
         beta[j] = lbs_wl_max(beta[j],lbs_wl_need_at(i,f,scale,j));
     }
-    for (int j=0;j<LBS_WL_N;j++) sum += beta[j]*(disc[j] = lbs_wl_disc(j,s,mu));
-    for (int j=0;j<LBS_WL_N;j++) beta[j] = sum > 0 ? beta[j]/sum : 0;
+    for (int j=0;j<LBS_WL_N;j++) sum += beta[j]*lbs_wl_visible(j,s,mu);
+    f = 0;
+    for (int j=0;j<LBS_WL_N;j++) {
+        beta[j] = sum > 0 ? beta[j]/sum : 0;
+        f += beta[j]*(disc[j] = lbs_wl_disc(j,s,mu));
+    }
+    return f;
 }
 
 /* Budgets of recent directions. They depend only on (mu, k, s), not on the
  * material, so the lanes of a collapsed hero set and repeated evaluations at a
  * path vertex share them. An entry with s = 0 is empty: zero-initialize. */
 typedef struct {
-    float mu, k, s, beta[LBS_WL_N], disc[LBS_WL_N];
+    float mu, k, s, total, beta[LBS_WL_N], disc[LBS_WL_N];
 } LbsWlBudget;
 /* three lanes under two shading normals */
 #ifndef LBS_WL_WAYS
@@ -114,7 +133,7 @@ SP_FN const LbsWlBudget *lbs_wl_cached(LbsWlSet *c, float mu, float k, float s) 
     LbsWlBudget *b = &c->e[c->next];
     c->next = (c->next+1)%LBS_WL_WAYS;
     b->mu = mu; b->k = k; b->s = s;
-    lbs_wl_budget(mu,k,s,b->beta,b->disc);
+    b->total = lbs_wl_budget(mu,k,s,b->beta,b->disc);
     return b;
 }
 

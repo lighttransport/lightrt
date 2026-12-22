@@ -29,6 +29,14 @@ float lbs_wl_disc(int j, float s, float mu) {
   float r = s * (1.0 + sqrt(max(0.0, 1.0 - mu * mu))) / lbs_wl_c[j], d = r * r / (1.0 + r * r), y = 1.0 - d;
   return lbs_wl_n[j] > 1.0 ? d * (2.0 - d) * (1.0 + y * y) : d;
 }
+float lbs_wl_visible(int j, float s, float mu) {
+  float a = min(lbs_wl_c[j] / s, 1e6), m = mu * mu;
+  a *= a;
+  float b = a - m, si = 1.0 / sqrt(b * b + 4.0 * a), x = b * si, y = (a + m) * si, w = 4.0 * a * si * si;
+  float h = 0.5 * (x > 0.0 ? w / (1.0 + x) : 1.0 - x);
+  return lbs_wl_n[j] > 1.0
+    ? h + w * (0.5 * y + 0.25 * x - w * (0.0625 * y + (1.0 - m) * (0.375 * x + 0.125 * y - 0.15625 * w * y))) : h;
+}
 float lbs_wl_need_g(float g, int j) {
   float scale = g < 0.0078125 ? g * 128.0 : 1.0;
   uint b = floatBitsToUint(min(max(g, 0.0078125), 4096.0)) - 0x3C000000u;
@@ -37,7 +45,7 @@ float lbs_wl_need_g(float g, int j) {
   float lo = lbs_wl_need[i * LBS_WL_N + j], hi = lbs_wl_need[(i + 1) * LBS_WL_N + j];
   return scale * (lo + f * (hi - lo));
 }
-void lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
+float lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
   float st = sqrt(max(0.0, 1.0 - mu * mu)), sum = 0.0, g0 = 2.0 * k * mu;
   for (int j = 0; j < LBS_WL_N; ++j) {
     float b = lbs_wl_need_g(g0 * g0, j);
@@ -47,10 +55,15 @@ void lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out flo
       b = max(b, lbs_wl_need_g(g * g, j));
     }
     beta[j] = b;
-    disc[j] = lbs_wl_disc(j, s, mu);
-    sum += b * disc[j];
+    sum += b * lbs_wl_visible(j, s, mu);
   }
-  for (int j = 0; j < LBS_WL_N; ++j) beta[j] = sum > 0.0 ? beta[j] / sum : 0.0;
+  float total = 0.0;
+  for (int j = 0; j < LBS_WL_N; ++j) {
+    beta[j] = sum > 0.0 ? beta[j] / sum : 0.0;
+    disc[j] = lbs_wl_disc(j, s, mu);
+    total += beta[j] * disc[j];
+  }
+  return total;
 }
 float lbs_wl_density(int j, float s, float q2) {
   float a = s / lbs_wl_c[j], x = 1.0 + a * a * q2, d = x * x;
@@ -116,7 +129,7 @@ float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 w
     if (w.all_orders != 0.0) {
       float bo[LBS_WL_N], bn[LBS_WL_N], disc[LBS_WL_N], f, sum = 0.0, pl = 0.0;
       lbs_wl_budget(wi.z, k, r, bn, disc);
-      lbs_wl_budget(s.v.z, k, r, bo, disc);
+      float total = lbs_wl_budget(s.v.z, k, r, bo, disc);
       int row = lbs_wl_row(z * z, f);
       for (int j = 0; j < LBS_WL_N; ++j) {
         if (!(bo[j] > 0.0)) continue;
@@ -124,7 +137,7 @@ float lbs_wave_terms_prepared(LbsParams p, LbsWave w, LbParams q, vec3 v, vec3 w
         pl += bo[j] * pj;
         sum += pj * min(raw * lbs_wl_share(row, f, j), min(ro[i] * bo[j], ri[i] * bn[j]));
       }
-      pdf += tp * pl / 6.0;
+      if (pl > 0.0) pdf += tp * pl / (6.0 * total);
       wave[i] = sum;
     } else {
       float den = 1.0 + r * r * q2, density = r * r * wi.z / (LB_PI * den * den);
@@ -154,7 +167,7 @@ bool lbs_wave_draw(LbsParams p, LbsWave w, vec3 v, float x, float y, float z, ve
   wi = vec3(0.0);
   if (w.all_orders != 0.0) {
     float beta[LBS_WL_N], disc[LBS_WL_N], e = 3.0 * z - float(lane);
-    lbs_wl_budget(v.z, 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n, s, beta, disc);
+    e *= lbs_wl_budget(v.z, 2.0 * LB_PI * (c ? w.coat_height_rms_nm : w.height_rms_nm) / n, s, beta, disc);
     int last = -1;
     for (int j = 0; j < LBS_WL_N; ++j) {
       if (!(beta[j] > 0.0)) continue;

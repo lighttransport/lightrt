@@ -70,7 +70,8 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
         if (w.all_orders) {
             float share[LBS_WL_N], sum = 0, pl = 0;
             float q2 = a.x*a.x+a.y*a.y;
-            const float *bo = lbs_wl_cached(&cache->out,s.v.z,k,r)->beta;
+            const LbsWlBudget *o = lbs_wl_cached(&cache->out,s.v.z,k,r);
+            const float *bo = o->beta;
             const float *bn = lbs_wl_cached(&cache->in,wi.z,k,r)->beta;
             lbs_wl_shares(z*z,share);
             for (int j=0;j<LBS_WL_N;j++) {
@@ -79,7 +80,7 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
                 pl += bo[j]*pj;
                 sum += pj*lbs_wl_min(raw*share[j],lbs_wl_min((b-d)*bo[j],(bi-di)*bn[j]));
             }
-            pdf += tp*pl/6;
+            if (pl > 0) pdf += tp*pl/(6*o->total);
             out[i] = c ? fmaxf(0,out[i]-old)+(1-t)*old+t*sum : (1-t)*out[i]+t*sum;
             continue;
         }
@@ -120,7 +121,7 @@ SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, 
         float h = c ? w.coat_height_rms_nm : w.height_rms_nm;
         const LbsWlBudget *b = lbs_wl_cached(&cache->out,v.z,2*LB_PI*h/n,l/n);
         const float *beta = b->beta, *disc = b->disc;
-        float e = 3*z-lane;
+        float e = (3*z-lane)*b->total;
         int j = 0, last = -1;
         for (;j<LBS_WL_N;j++) {
             if (!(beta[j] > 0)) continue;
