@@ -1736,7 +1736,7 @@ static int vk_build_accel(lrt_vk_engine *e, VkAccelerationStructureTypeKHR type,
     VkAccelerationStructureKHR full_as = 0;
     if (!vk_buffer_create_ex(e, sizes.accelerationStructureSize,
                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                             0, 0, &full_store))
+                             0, 1, &full_store))
         return 0;
 
     VkAccelerationStructureCreateInfoKHR ci;
@@ -1823,7 +1823,7 @@ static int vk_build_accel(lrt_vk_engine *e, VkAccelerationStructureTypeKHR type,
             VkAccelerationStructureKHR cas = 0;
             if (vk_buffer_create_ex(
                     e, csize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                    0, 0, &cstore)) {
+                    0, 1, &cstore)) {
                 ci.buffer = cstore.buf;
                 ci.size = csize;
                 if (vkCreateAccelerationStructureKHR(e->device, &ci, NULL, &cas) ==
@@ -2374,7 +2374,7 @@ static int build_protos_pooled_compact(lrt_vk_engine *e, const lrt_vk_proto *pro
         /*host_visible=*/1, /*device_addr=*/1, BLOCK);
     vk_subpool_init(s->blas_store_pool,
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                    /*host_visible=*/0, /*device_addr=*/0, BLOCK);
+                    /*host_visible=*/0, /*device_addr=*/1, BLOCK);
 
     VkAccelerationStructureGeometryKHR *geoms =
         (VkAccelerationStructureGeometryKHR *)calloc(WAVE_MAX, sizeof(*geoms));
@@ -2495,7 +2495,7 @@ static int build_protos_pooled_compact(lrt_vk_engine *e, const lrt_vk_proto *pro
             vk_buffer_destroy(e, &full_store);
             if (!vk_buffer_create_ex(
                     e, full_top,
-                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0, 0,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0, 1,
                     &full_store)) {
                 ok = 0;
                 break;
@@ -2666,7 +2666,7 @@ static int build_protos_pooled(lrt_vk_engine *e, const lrt_vk_proto *protos,
         /*host_visible=*/1, /*device_addr=*/1, BLOCK);
     vk_subpool_init(s->blas_store_pool,
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                    /*host_visible=*/0, /*device_addr=*/0, BLOCK);
+                    /*host_visible=*/0, /*device_addr=*/1, BLOCK);
 
     vk_buffer scratch = {0};  // reused across builds, grown on demand
     int ok = 1;
