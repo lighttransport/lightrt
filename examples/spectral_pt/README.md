@@ -47,9 +47,12 @@ own Vulkan tests do, to use its buffer and pipeline helpers and its
 `trace_bvh` pipeline. Each submit holds at most 64 iterations (four dispatches
 each, separated by compute barriers), and fewer for large images with LightBSDF
 surfaces, to stay clear of the driver's watchdog.
-The SPIR-V is committed (`vk/spt_shade.spv.h`, and `vk/spt_shade_lb.spv.h` for
-scenes with LightBSDF surfaces); after editing the shader run `vk/compile.sh`
-(needs `glslc`).
+The SPIR-V is committed; after editing a shader run `vk/compile.sh` (needs
+`glslc`). `vk/spt_shade.comp` is compiled into three shaders, and each hit is
+shaded by one of them: `spt_shade` (starting and ending paths, sky, skin and
+Lambertian surfaces), `spt_shade_lb` (opaque LightBSDF surfaces) and
+`spt_shade_glass` (glass, hair and the other lobes). A scene runs only those it
+needs.
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`

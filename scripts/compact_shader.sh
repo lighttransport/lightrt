@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
 "${SPIRV_OPT:-spirv-opt}" --target-env="$env" --strip-debug --eliminate-dead-functions --eliminate-local-single-block \
     --eliminate-local-single-store --ssa-rewrite --ccp --eliminate-dead-code-aggressive \
     --simplify-instructions --redundancy-elimination --merge-blocks --eliminate-dead-branches \
-    --merge-return --eliminate-dead-code-aggressive --cfg-cleanup --eliminate-dead-const --compact-ids \
+    --merge-return --eliminate-dead-code-aggressive --cfg-cleanup --eliminate-dead-functions --eliminate-dead-const --compact-ids \
     "$tmp/a.spv" -o "$tmp/b.spv"
 "${SPIRV_VAL:-spirv-val}" --target-env "$env" "$tmp/b.spv"
 python3 "$(dirname "$0")/spv_header.py" "$tmp/b.spv" "$sym" "$out" "scripts/compact_shader.sh from $(basename "$src")"

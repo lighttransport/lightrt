@@ -1,12 +1,16 @@
 #version 460
-#ifdef SPT_LB // LightBSDF surfaces (SptMatK.lb): spt_shade_lb.spv.h, for scenes that have them
+// Compiled three times; each hit belongs to one of them (owner()):
+//   spt_shade.spv.h                 paths' start and end, sky, skin, Lambertian surfaces
+//   spt_shade_lb.spv.h    SPT_LB=1  opaque LightBSDF surfaces (SptMatK.lb)
+//   spt_shade_glass.spv.h SPT_LB=2  glass, and the lobes of SPT_GR_LOBE
 #extension GL_GOOGLE_include_directive : require
+#ifdef SPT_LB
 #extension GL_EXT_control_flow_attributes : require
 #include "../../../vk/shaders/lightbsdf.glsl"
 #include "../../../vk/shaders/lightbsdf_spectral.glsl"
 #include "../../../vk/shaders/lightbsdf_wave.glsl"
-#include "../spt_graph_ops.h"
 #endif
+#include "../spt_graph_ops.h"
 //
 // spt_shade.comp - spectral_pt shading on Vulkan: a line-for-line GLSL port of
 // spt_kernel.h (keep the two in step). pc.mode selects the kernel:
@@ -78,10 +82,13 @@ layout(std430, binding = 9) buffer Bands { float bands[]; };
 layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
 layout(std430, binding = 11) buffer Count { uint count_alive; };
 
-#ifdef SPT_LB
 layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program, 2: and one is glass
 #define GLASS (GRAPH == 2u)
 layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
+#ifdef SPT_LB
+const uint LB = 1u;
+#else
+layout(constant_id = 1) const uint LB = 0u; // the scene has LightBSDF surfaces: three wavelengths a path
 #endif
 
 layout(push_constant) uniform PC {
@@ -257,19 +264,19 @@ void start_path(uint i) {
         float x = hero + float(j) / float(NL);
         P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
     }
-#ifdef SPT_LB // lanes 0-2 a third of the range apart, scaled by 4/3 for the sums over 4
-    for (uint j = 0u; j < 3u; j++) {
-        float x = hero + float(j) / 3.0;
-        P[i].T[j] = float(NL) / 3.0;
-        P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+    if (LB != 0u) { // lanes 0-2 a third of the range apart, scaled by 4/3 for the sums over 4
+        for (uint j = 0u; j < 3u; j++) {
+            float x = hero + float(j) / 3.0;
+            P[i].T[j] = float(NL) / 3.0;
+            P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+        }
+        P[i].T.w = 0.0;
+        P[i].lam.w = P[i].lam.x;
+        P[i].mirror = 0u;
+        P[i].mono = 0u;
+        P[i].sigma = vec4(0.0);
+        P[i].cone = 0.0;
     }
-    P[i].T.w = 0.0;
-    P[i].lam.w = P[i].lam.x;
-    P[i].mirror = 0u;
-    P[i].mono = 0u;
-    P[i].sigma = vec4(0.0);
-    P[i].cone = 0.0;
-#endif
     float sx = (float(px) + rnd(i, pass_, 0u, 1u)) / float(pc.w);
     float sy = (float(py) + rnd(i, pass_, 0u, 2u)) / float(pc.h);
     float a = (2.0 * sx - 1.0) * pc.tan_w, b = (1.0 - 2.0 * sy) * pc.tan_h;
@@ -719,7 +726,22 @@ uint lb_draw(Lb b, float u, float x, float y, float z, out vec3 l, out vec3 weig
 
 void kill(uint i, vec4 T) { P[i].T = T; P[i].alive = 0u; inert_ray(i); }
 
+// The variant that shades pixel i's hit. It reads only what the LightBSDF variants leave
+// alone, so they may run in any order; the base runs last, since it ends the skin walk.
+uint owner(uint i) {
+    uint prim = hits[i * 4u + 3u];
+    if (LB == 0u || prim == NO_HIT || P[i].medium != 0u) return 0u;
+    uint mb = mat(prim) * 24u;
+    if (mats(mb + 19u) == 0u || mats(mb + 7u) != 0u) return 0u;
+    return GLASS && (mats(mb + 23u) & (SPT_GF_GLASS | SPT_GF_LOBE)) != 0u ? 2u : 1u;
+}
+
 void shade(uint i) {
+#ifdef SPT_LB
+    if (owner(i) != uint(SPT_LB)) return;
+#else
+    if (owner(i) != 0u) return;
+#endif
     S[i].valid = 0u;
     S[i].light = 0u;
     float sr[8];
@@ -733,29 +755,28 @@ void shade(uint i) {
     vec3 rdir = vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
     float rtmax = rays[i * 8u + 7u];
     uint d1 = depth + 1u;
-#ifdef SPT_LB
-    uint mirror = P[i].mirror;
-    P[i].mirror = 0u;
-#endif
+    uint mirror = LB != 0u ? P[i].mirror : 0u;
+    if (LB != 0u) P[i].mirror = 0u;
     vec4 T = P[i].T, lam = P[i].lam;
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
-#ifdef SPT_LB
-#ifdef SPT_LB
-    if (CONE_PX > 0.0 && P[i].medium == 0u && prim != NO_HIT) { // spt_cone
+    if (LB != 0u && CONE_PX > 0.0 && P[i].medium == 0u && prim != NO_HIT) { // spt_cone
         float pb = P[i].pdf_bsdf;
         P[i].cone += (pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX) * ht;
     }
-#endif
     if (GLASS && P[i].medium == 0u && prim != NO_HIT) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
-#endif
 
+#ifdef SPT_LB
+    const bool exiting = false, ggx = false;
+#else
     bool exiting = false, ggx = false;
+#endif
     uint mx = 0u; // exiting: the medium's material offset
     vec3 wv = vec3(0.0);
     float g_alpha = 0.0, g_eta = 1.0;
     vec3 n_ex = vec3(0.0), ns_ex = vec3(0.0);
     vec4 bt = vec4(0.0);
+#ifndef SPT_LB
     if (P[i].medium != 0u) {
         uint mm = (P[i].medium - 1u) * 24u;
         bool scatter = prim == NO_HIT;
@@ -826,7 +847,6 @@ void shade(uint i) {
                 for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
             accum(i, lam, L);
         }
-#ifdef SPT_LB
         if (mirror != 0u && HAS_SUN != 0u) { // the sun in a mirror: light sampling cannot find it
             vec3 ds = rdir - SUN_DIR;
             if (dot(ds, ds) < 2.0 * SUN_OMC) {
@@ -838,11 +858,11 @@ void shade(uint i) {
                 accum(i, lam, L);
             }
         }
-#endif
         P[i].alive = 0u;
         inert_ray(i);
         return;
     }
+#endif
     uint tri = prim;
     uint mi = mat(tri), mb = mi * 24u;
     if (depth == 0u && pass_ == 0u && pc.write_pm != 0u) prim_mat[i] = int(mi);
@@ -850,6 +870,7 @@ void shade(uint i) {
     vec3 ng = safe_normalize(sp.ng);
     float cos_front = -dot(ng, rdir);
 
+#ifndef SPT_LB
     if (!exiting && mats(mb + 7u) != 0u) {
         vec3 no = cos_front < 0.0 ? -ng : ng;
         vec3 ns = shading_normal(tri, hu, hv, no);
@@ -936,11 +957,8 @@ void shade(uint i) {
         }
     }
 
-#ifdef SPT_LB
-    const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph
-#else
-    const bool varying_ke = false;
 #endif
+    const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph
     if (!exiting && (mats(mb + 6u) != 0u || varying_ke) && cos_front > 0.0) {
         float w = 1.0;
         float pb = P[i].pdf_bsdf;
@@ -952,22 +970,18 @@ void shade(uint i) {
         vec4 L;
         for (uint j = 0u; j < NL; j++)
             L[j] = w * T[j] * tex_eval(mats(mb + 3u), mats(mb + 4u), mats(mb + 5u), sp.uv.x, sp.uv.y, lam[j]);
-#ifdef SPT_LB
         if (varying_ke) {
             const uint g = i * SPT_GR_N;
             L *= vec4(vec3(REC[g + SPT_GR_EMIT], REC[g + SPT_GR_EMIT + 1u], REC[g + SPT_GR_EMIT + 2u]) * REC[g + SPT_GR_EMITS], 0.0);
         }
-#endif
         if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
             for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
         accum(i, lam, L);
     }
-#ifdef SPT_LB
     if (GRAPH != 0u && !exiting && (mats(mb + 23u) & SPT_GF_SCALE) != 0u) { // weight of the BSDF graph
         const uint g = i * SPT_GR_N;
         T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
     }
-#endif
 
     vec3 n = cos_front < 0.0 ? -ng : ng;
     vec3 ns = exiting || ggx ? ns_ex : shading_normal(tri, hu, hv, n);
@@ -980,17 +994,19 @@ void shade(uint i) {
         kmax = max(kmax, kd[j]);
     }
 #ifdef SPT_LB
-    bool is_lb = !exiting && !ggx && mats(mb + 19u) != 0u;
-    if (kmax <= 0.0 && !is_lb) { kill(i, T); return; }
+    const bool is_lb = true;
     Lb lbs;
     float nee_pdf = 0.0; // is_lb: the light's density, 0 = no MIS
     const uint gf = mats(mb + 23u);
-    const bool glass = GLASS && is_lb && (gf & (SPT_GF_GLASS | SPT_GF_LOBE)) != 0u;
-    const float kind = glass && (gf & SPT_GF_LOBE) != 0u ? REC[i * SPT_GR_N + SPT_GR_LOBE] : 0.0;
+#if SPT_LB == 2
+    const float kind = (gf & SPT_GF_LOBE) != 0u ? REC[i * SPT_GR_N + SPT_GR_LOBE] : 0.0;
     const bool lobe = kind > 0.0; // thin: light reaches the surface from both sides
-    const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : glass && (gf & SPT_GF_THIN) != 0u;
-    const bool inside = glass && !lobe && !thin && (gf & SPT_GF_GLASS) != 0u && cos_front < 0.0;
-    if (is_lb) {
+    const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : (gf & SPT_GF_THIN) != 0u;
+    const bool inside = !lobe && !thin && (gf & SPT_GF_GLASS) != 0u && cos_front < 0.0;
+#else
+    const bool thin = false;
+#endif
+    {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
             g_rec = i * SPT_GR_N;
             if ((mats(mb + 23u) & SPT_GF_NORMAL) != 0u) ns = rec3(SPT_GR_NORMAL);
@@ -1003,12 +1019,14 @@ void shade(uint i) {
         }
         bool mono = P[i].mono != 0u;
         lbs = lb_init(mb, mono, mono ? kd.xxx : kd.xyz, mono ? lam.xxx : lam.xyz, ns, rdir, tri);
-        if (glass) lb_glass(lbs, mono, thin);
         g_alb = mats(mb + 17u);
+#if SPT_LB == 2
+        lb_glass(lbs, mono, thin);
         if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
             lbs.v = lb_normalize(-vec3(dot(rdir, lbs.tx), dot(rdir, lbs.ty), dot(rdir, ns)));
         }
+#endif
         // the light branches fill in a white Lambertian without MIS; the BSDF and the MIS weight follow
         kd = vec4(1.0);
     }
@@ -1099,19 +1117,17 @@ void shade(uint i) {
                        cos_s / pl;
             S[i].L = L;
             S[i].valid = 1u;
-#ifdef SPT_LB
             if (GRAPH != 0u && (mats(lb + 23u) & SPT_GF_EMIT) != 0u) { // spt_graph.comp, mode 1
                 S[i].light = lt + 1u;
                 S[i].b1 = floatBitsToUint(u2 * su);
                 S[i].b2 = floatBitsToUint(1.0 - su);
             }
-#endif
             set_ray(sr, org, wi, 0.0, dist * (1.0 - 1e-4));
             store_sray(i, sr);
         }
     }
 
-#ifdef SPT_LB
+#if defined(SPT_LB) && SPT_LB == 2
     if (thin && S[i].valid != 0u) {
         vec3 wl = vec3(sr[4], sr[5], sr[6]);
         float sg = dot(n, wl);
@@ -1122,10 +1138,11 @@ void shade(uint i) {
             store_sray(i, sr);
         }
     }
+#endif
     if (GLASS && S[i].valid != 0u)
         for (int j = 0; j < 3; j++) if (P[i].sigma[j] > 0.0) S[i].L[j] *= exp(-P[i].sigma[j] * sr[7]);
-#endif
 
+#ifndef SPT_LB
     if (ggx) { // the reflected ray is already stored
         T *= bt;
         uint galive = P[i].pdf_bsdf > 0.0 ? 1u : 0u;
@@ -1136,8 +1153,8 @@ void shade(uint i) {
         return;
     }
 
-#ifdef SPT_LB
-    if (glass) {
+#elif SPT_LB == 2
+    {
         if (S[i].valid != 0u) {
             vec3 f, wl = vec3(sr[4], sr[5], sr[6]);
             float cos_s = dot(ns, wl);
@@ -1174,9 +1191,9 @@ void shade(uint i) {
         P[i].T = T;
         P[i].alive = la;
         if (la == 0u) inert_ray(i);
-        return;
     }
-    if (is_lb) {
+#else
+    {
         vec3 l, weight, wl = vec3(sr[4], sr[5], sr[6]);
         float x0 = rnd(i, pass_, d1, 13u), x1 = rnd(i, pass_, d1, 3u);
         float x2 = rnd(i, pass_, d1, 4u), x3 = rnd(i, pass_, d1, 14u);
@@ -1209,10 +1226,10 @@ void shade(uint i) {
         P[i].T = T;
         P[i].alive = la;
         if (la == 0u) inert_ray(i);
-        return;
     }
 #endif
 
+#ifndef SPT_LB
     float r1 = rnd(i, pass_, d1, 3u), r2 = rnd(i, pass_, d1, 4u);
     vec3 tx, ty;
     frame(ns, tx, ty);
@@ -1232,6 +1249,7 @@ void shade(uint i) {
     P[i].T = T;
     P[i].alive = alive;
     if (alive == 0u) inert_ray(i);
+#endif
 }
 
 void resolve(uint i) {
@@ -1248,7 +1266,11 @@ void resolve(uint i) {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.w * pc.h) return;
+#ifdef SPT_LB
+    shade(i);
+#else
     if (pc.mode == 0u) raygen(i);
     else if (pc.mode == 1u) shade(i);
     else resolve(i);
+#endif
 }

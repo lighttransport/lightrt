@@ -12,6 +12,7 @@
 #include "spt.h"
 #include "vk/spt_shade.spv.h"
 #include "vk/spt_shade_lb.spv.h"
+#include "vk/spt_shade_glass.spv.h"
 #include "vk/spt_graph.spv.h"
 
 #define SHADE_BINDINGS 13
@@ -30,7 +31,7 @@ typedef struct {
     SptRenderer base;
     lrt_vk_engine *e;
     const SptScene *s;
-    vk_pipeline shade, graph; /* graph.valid: the scene has programs */
+    vk_pipeline shade, lb, glass, graph; /* the last three are valid if the scene needs them */
     char name[160];
 } VkRenderer;
 
@@ -294,7 +295,11 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
+            /* Each LightBSDF shader takes its own hits, so the two need no barrier between
+             * them; v->shade takes the rest and writes what they test, so it waits for both. */
             sp.mode = 1;
+            if (v->lb.valid) record(cb, &v->lb, set_shade, &sp, sizeof sp, G, 1);
+            if (v->glass.valid) record(cb, &v->glass, set_shade, &sp, sizeof sp, G, !v->lb.valid);
             record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
             if (kh->k.emit) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
@@ -358,7 +363,9 @@ static int vk_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPa
 
 static void vk_rdestroy(SptRenderer *rr) {
     VkRenderer *v = (VkRenderer *)rr;
-    vk_pipeline_destroy(v->e, &v->shade);
+    if (v->shade.valid) vk_pipeline_destroy(v->e, &v->shade);
+    if (v->lb.valid) vk_pipeline_destroy(v->e, &v->lb);
+    if (v->glass.valid) vk_pipeline_destroy(v->e, &v->glass);
     if (v->graph.valid) vk_pipeline_destroy(v->e, &v->graph);
     lrt_vk_engine_destroy(v->e);
     free(v);
@@ -373,41 +380,43 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
     if (!e) return NULL;
     VkRenderer *v = (VkRenderer *)calloc(1, sizeof *v);
-    int lb = 0, graph = 0; /* LightBSDF surfaces need the larger shader */
-    for (size_t i = 0; i < s->nmats; i++) {
-        lb |= s->mats[i].has_lb;
-        if (s->mats[i].code) graph |= s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE) ? 3 : 1;
+    /* LightBSDF surfaces have shaders of their own, one for the opaque ones (lb & 1) and one
+     * for glass and the lobes of SPT_GR_LOBE (lb & 2). GRAPH and LB are constants, so that a
+     * scene without programs or LightBSDF runs a shader without that code. */
+    int lb = 0;
+    uint32_t spec_data[2] = {0, 0};
+    for (size_t i = 0; v && i < s->nmats; i++) {
+        const int special = s->mats[i].code && (s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
+        if (s->mats[i].has_lb) lb |= special ? 2 : 1;
+        if (s->mats[i].code && spec_data[0] < 2) spec_data[0] = special ? 2 : 1;
     }
-    /* a constant, so that the shader of a scene without programs is the one without the graph code */
-    const uint32_t with_graph = graph == 3 ? 2u : (uint32_t)graph; /* 2: with glass */
-    const VkSpecializationMapEntry entry = {0, 0, sizeof with_graph};
-    const VkSpecializationInfo spec = {1, &entry, sizeof with_graph, &with_graph};
-    if (!v || !vk_pipeline_build(e, lb ? spt_shade_lb_spv : spt_shade_spv,
-                                 lb ? sizeof spt_shade_lb_spv : sizeof spt_shade_spv, SHADE_BINDINGS, NULL,
-                                 (uint32_t)sizeof(ShadePush), lb ? &spec : NULL, &v->shade)) {
-        if (v) fprintf(stderr, "vk: shade pipeline: %s\n", lrt_vk_engine_last_error(e));
-        free(v);
-        lrt_vk_engine_destroy(e);
+    spec_data[1] = lb != 0;
+    const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+    const VkSpecializationInfo spec = {2, entries, sizeof spec_data, spec_data};
+    int ok = v != NULL;
+    if (ok) {
+        v->e = e;
+        const struct { vk_pipeline *p; const uint32_t *code; size_t bytes; int use; uint32_t nb, push; } pipe[4] = {
+            {&v->shade, spt_shade_spv, sizeof spt_shade_spv, 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+            {&v->lb, spt_shade_lb_spv, sizeof spt_shade_lb_spv, lb & 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+            {&v->glass, spt_shade_glass_spv, sizeof spt_shade_glass_spv, lb & 2, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+            {&v->graph, spt_graph_spv, sizeof spt_graph_spv, spec_data[0] != 0, GRAPH_BINDINGS, 12u}};
+        for (int i = 0; ok && i < 4; i++)
+            if (pipe[i].use)
+                ok = pipe[i].p->valid = vk_pipeline_build(e, pipe[i].code, pipe[i].bytes, pipe[i].nb, NULL,
+                                                          pipe[i].push, i < 3 ? &spec : NULL, pipe[i].p);
+        if (!ok) fprintf(stderr, "vk: pipeline: %s\n", lrt_vk_engine_last_error(e));
+    }
+    if (!ok) {
+        if (v) vk_rdestroy(&v->base);
+        else lrt_vk_engine_destroy(e);
         return NULL;
-    }
-    v->shade.valid = 1;
-    if (graph) {
-        v->graph.valid = vk_pipeline_build(e, spt_graph_spv, sizeof spt_graph_spv, GRAPH_BINDINGS, NULL,
-                                           12u, NULL, &v->graph);
-        if (!v->graph.valid) {
-            fprintf(stderr, "vk: graph pipeline: %s\n", lrt_vk_engine_last_error(e));
-            vk_pipeline_destroy(e, &v->shade);
-            free(v);
-            lrt_vk_engine_destroy(e);
-            return NULL;
-        }
     }
     v->base.render = vk_render;
     v->base.destroy = vk_rdestroy;
     v->base.graph = vk_graph;
     snprintf(v->name, sizeof v->name, "%s, Vulkan shading", lrt_vk_engine_device_name(e));
     v->base.name = v->name;
-    v->e = e;
     v->s = s;
     return &v->base;
 }
