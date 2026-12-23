@@ -36,7 +36,7 @@ TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
 LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) $(addprefix ../mtlxrender/,spectral.h light_volume.h vdb_volume.h) spt_volume.h
 # MaterialX documents, geometry and images are read by mtlxrender's sources
 MTLX = $(addprefix ../mtlxrender/,mtlx_doc.c mtlx_xml.c mtlx_eval.c texture.c color.c gltf_load.c mesh_build.c \
-         obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c vdb_volume.c third_party_impl.c \
+         obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c vdb_volume.c vdb_material.c third_party_impl.c \
          deps/tiny_gltf_v3.c)
 # with VK, spt_vk.c includes lightrt_c_vk.c (for its internal helpers), which
 # calls into lightrt_c_subd.c

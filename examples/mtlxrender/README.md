@@ -157,13 +157,41 @@ and **`.exr`** lat-long environment maps (importance-sampled). Run
 ./mtlxrender --vdb fire.vdb --vdb-fire 0.5 --vdb-kelvin 2200 --spectral --out fire.exr
 ```
 
-`--vdb` adds a volume (up to four, with or without a mesh) and the `--vdb-*` options after it
+`--vdb` adds a volume (up to eight, with or without a mesh) and the `--vdb-*` options after it
 describe it; `--help` lists them. `--volume-mode` is `path` (default: any number of
 scatterings), `single` (one scattering), or `march` (single scattering by fixed steps of
 `--volume-step`, slower and slightly biased, kept as a reference). `--volume-mb` limits the
 memory of the grids, which are then stored in 16 or 8 bits or at half the resolution. The
 kernel is `light_volume.h`, the loader `vdb_volume.c`; both are shared with `../spectral_pt`,
 which also runs them on CUDA. tinyvdb reads the files (`vendor_deps.sh` fetches it).
+
+### Volume materials
+
+`--vdb-mtlx fire.mtlx` takes the volume from a MaterialX document instead of the options:
+
+```xml
+<geompropvalue name="d" type="float"><input name="geomprop" type="string" value="density"/></geompropvalue>
+<geompropvalue name="t" type="float"><input name="geomprop" type="string" value="temperature"/></geompropvalue>
+<multiply name="soot" type="float"><input name="in1" type="float" nodename="t"/><input name="in2" type="float" value="0.022"/></multiply>
+<multiply name="kelvin" type="float"><input name="in1" type="float" nodename="t"/><input name="in2" type="float" value="48"/></multiply>
+<light_volume name="fire" type="volumeshader">
+  <input name="density" type="float" nodename="d"/>
+  <input name="soot" type="float" nodename="soot"/>
+  <input name="temperature" type="float" nodename="kelvin"/>
+</light_volume>
+```
+
+- `light_volume` and `light_volume_spectral` (with `spectrum8` or `spectrum_curve` inputs) are
+  defined in materialx-conformance, `materialx/lighttransport/1.0/light_volume.mtlx`.
+- The standard `volume` works with `absorption_vdf` and `anisotropic_vdf`, and their `add`,
+  `mix`, `multiply` and `layer`, plus an EDF.
+- `geompropvalue` reads a scalar grid of the file by its name.
+
+`vdb_material.c` evaluates the graph at every active voxel when the file is loaded. A density,
+soot or temperature that is only a multiple of a grid uses that grid; any other is stored as a
+new sparse grid, so clamps, ramps and noise cost memory but no render time. `position` is in
+the file's own space. Coefficients of a `volume` that vary differently, for example per colour
+channel, are split into several densities, at most eight. Textures and surface nodes are refused.
 
 Volumes do not reach into glass, and need the CPU's own tracing loop, not the Vulkan one.
 
@@ -219,6 +247,17 @@ compensation; the coat uses the matching dielectric response. OpenPBR without
 thin film mixes this dielectric base with the weighted generalized-Schlick metal
 closure, including weighted, tinted, and mixed-metal materials. Thin-film base,
 transmission, and full layered behavior remain approximate.
+
+### Volumes
+
+`make test` checks the tracking kernel against closed forms (`tests/light_volume.c`). Two
+scripts need [OpenVDB's sample files](https://www.openvdb.org/download/):
+
+```bash
+export LRT_VDB_SAMPLES=~/openvdb-samples        # smoke, smoke2, fire and explosion.vdb
+python3 tests/volume_render.py                  # white furnace, against marching, 16 and 8 bits
+LIGHT_VOLUME_MTLX=.../light_volume.mtlx python3 tests/volume_material.py   # volume shaders
+```
 
 ### Golden reference renders
 

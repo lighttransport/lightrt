@@ -342,10 +342,11 @@ material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
 
 ### Volumes
 
-`--vdb file.vdb` puts an OpenVDB volume into the scene, up to four of them; an OBJ is then
+`--vdb file.vdb` puts an OpenVDB volume into the scene, up to eight of them; an OBJ is then
 optional. CPU and CUDA only. The options are those of `../mtlxrender` (`--vdb-density`,
 `--vdb-color`, `--vdb-albedo`, `--vdb-g`, `--vdb-fire`, `--vdb-kelvin`, `--vdb-scale`,
-`--vdb-center`, ...) and belong to the last `--vdb`.
+`--vdb-center`, ...) and belong to the last `--vdb`; `--vdb-mtlx` takes a MaterialX volume
+shader such as `light_volume` or `light_volume_spectral` (see "Volume materials" there).
 
 ```bash
 build/spectral_pt --vdb fire.vdb --vdb-fire 0.5 --vdb-kelvin 2200 --env sky.env \
@@ -830,7 +831,9 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     sample files). A cloud that only scatters is invisible under a constant sky, in a
     glowing box and around a glass ball (mean within 0.5 %). Smoke, coloured smoke and
     fire agree with `mtlxrender --spectral` (16×16 blocks within 1 %), CUDA with the CPU
-    (rel RMSE < 1e-2), and grids in 16 and 8 bits with those in 32.
+    (rel RMSE < 1e-2), grids in 16 and 8 bits
+    with those in 32, and a `light_volume_spectral` whose extinction steps between
+    wavelengths with grey volumes, band by band (within 1 %).
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

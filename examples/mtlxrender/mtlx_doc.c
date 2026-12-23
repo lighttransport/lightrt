@@ -534,6 +534,7 @@ static void expand_custom_nodes(Builder *b, const XmlNode *document, const XmlNo
     for (int i = 0; i < b->d.nnode && b->d.nnode < MAX_NODES; i++) {
         const MtlxNode *n = &b->d.nodes[i];
         if (!strcmp(n->category, "input")) continue;
+        if (!strncmp(n->category, "light_volume", 12)) continue; /* native; its library graph is a fallback */
         if (!strcmp(n->category, "UsdPrimvarReader")) { usd_primvar(&b->d.nodes[i]); continue; }
         const XmlNode *mx = document, *def = custom_nodedef(mx, n);
         if (!def && library) def = custom_nodedef(mx = library, n);

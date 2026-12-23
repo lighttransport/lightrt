@@ -54,7 +54,7 @@ if(NOT EXISTS ${SPT_MTLXRENDER}/deps/tiny_gltf_v3.c OR NOT EXISTS ${SPT_MTLXREND
     message(FATAL_ERROR "spectral_pt: run ../mtlxrender/vendor_deps.sh first")
 endif()
 foreach(f mtlx_doc mtlx_xml mtlx_eval texture color gltf_load mesh_build obj_load material_bind
-          spectrum_parse spectrum_fit spectral_texture vdb_volume third_party_impl deps/tiny_gltf_v3)
+          spectrum_parse spectrum_fit spectral_texture vdb_volume vdb_material third_party_impl deps/tiny_gltf_v3)
     list(APPEND SPT_TP_SRC ${SPT_MTLXRENDER}/${f}.c)
 endforeach()
 file(GLOB SPT_TINYVDB_SRC ${SPT_MTLXRENDER}/deps/tinyvdb/*.c)

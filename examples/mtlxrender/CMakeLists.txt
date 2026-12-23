@@ -20,7 +20,7 @@ file(GLOB TINYVDB_SRC ${DEPS}/tinyvdb/*.c)
 set(APP_SRC
     main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c bsdf.c env.c framebuffer.c color.c
     gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c
-    material_bind.c texture.c vdb_volume.c)
+    material_bind.c texture.c vdb_volume.c vdb_material.c)
 # Third-party sources (compiled quietly).
 set(TP_SRC
     third_party_impl.c

@@ -32,7 +32,7 @@
 #endif
 #endif
 
-#define LV_MAX 4          /* volumes */
+#define LV_MAX 8          /* volumes */
 #define LV_BB_REF 2000.0f /* K: a black body at this temperature has luminance 1 at emission 1 */
 
 typedef struct {
@@ -45,6 +45,7 @@ typedef struct {
     int temp_is_soot;        /* the temperature is read from the soot field's grid */
     float t_scale, t_off;    /* kelvin = t_off + t_scale * value */
     float g0, g1, gw;        /* phase: (1 - gw) HG(g0) + gw HG(g1) */
+    float bb;                /* factor on the black body's radiance */
     float soot_max;          /* soot grid's value of full soot: soot = min(value / soot_max, 1) */
 } LvVolume;
 
@@ -258,7 +259,7 @@ LV_FN int lv_track(const LvScene *s, const LvLanes *L, const float nm[3], const 
                 lv_blackbody(s, nm, v->t_off + v->t_scale * k, B);
                 for (int j = 0; j < 3; j++) {
                     st[j] += b * L[i].ks[j];
-                    add[j] += T[j] * b * L[i].ks[j] * B[j] / M;
+                    add[j] += T[j] * b * L[i].ks[j] * v->bb * B[j] / M;
                 }
             }
         }

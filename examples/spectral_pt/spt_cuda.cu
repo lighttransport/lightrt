@@ -103,7 +103,7 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
 /* The volumes' grids and their description, for the device. */
 struct VolumeCopy {
     VdbVolumes *dev = 0;
-    void *arrays[12 * LV_MAX];
+    void *arrays[18 * LV_MAX];
     int n = 0;
     template <class T> bool add(const T **p, size_t count) {
         T *d = 0;

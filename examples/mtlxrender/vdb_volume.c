@@ -7,9 +7,10 @@
 
 #include "spectral.h"
 #include "tinyvdb_bricks.h"
+#include "vdb_material.h"
 
 const char vdb_usage[] =
-    "  --vdb <file.vdb>       add a volume (up to 4); the options below change the last one:\n"
+    "  --vdb <file.vdb>       add a volume (up to 8); the options below change the last one:\n"
     "  --vdb-density <s>      extinction per world unit where the density grid is 1 (default 1)\n"
     "  --vdb-color r,g,b      relative extinction (default 1,1,1)\n"
     "  --vdb-albedo r,g,b     scattering albedo (default 0.9,0.9,0.9)\n"
@@ -20,6 +21,8 @@ const char vdb_usage[] =
     "  --vdb-soot-exponent a  soot absorption ~ wavelength^-a (default 1)\n"
     "  --vdb-emission <s>     factor on the emission (default 1; 2000 K has luminance 1)\n"
     "  --vdb-grid <name>      density grid; --vdb-temperature-grid <name>\n"
+    "  --vdb-mtlx <file.mtlx>  its light_volume or volume shader instead of the options above, but\n"
+    "                         --vdb-density scales it; --vdb-material <name> if there are several\n"
     "  --vdb-scale <s>, --vdb-rotate-x <deg>, then --vdb-move x,y,z, or --vdb-center x,y,z: where\n"
     "                         the middle of the volume goes\n";
 
@@ -48,6 +51,11 @@ int vdb_option(int argc, char **argv, int i, VdbSpec *specs, int *n) {
     float x[3] = {0, 0, 0};
     if (!strcmp(a, "--vdb-grid") || !strcmp(a, "--vdb-temperature-grid")) {
         snprintf(a[6] == 'g' ? s->density : s->temperature, sizeof s->density, "%s", v);
+        return 2;
+    }
+    if (!strcmp(a, "--vdb-mtlx") || !strcmp(a, "--vdb-material")) {
+        const size_t cap = a[7] == 't' ? sizeof s->mtlx : sizeof s->material;
+        if ((size_t)snprintf(a[7] == 't' ? s->mtlx : s->material, cap, "%s", v) >= cap) { fprintf(stderr, "%s: too long\n", a); return -1; }
         return 2;
     }
     if (!strcmp(a, "--vdb-density")) f = &s->density_scale;
@@ -79,15 +87,7 @@ int vdb_option(int argc, char **argv, int i, VdbSpec *specs, int *n) {
 
 #define VDB_BB_N 481
 #define VDB_BB_STEP 25.0f
-typedef struct { tvdb_bricks b[2 * LV_MAX]; int n; float bb[3 * VDB_BB_N]; } Own;
-
-static void colour(const float rgb[3], float scale, float *m, float c[8], float out[3]) {
-    const float x = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2]));
-    const float in[3] = {x > 0 ? rgb[0] / x : 0, x > 0 ? rgb[1] / x : 0, x > 0 ? rgb[2] / x : 0};
-    *m = x * scale;
-    sp_s8_from_rgb(in, c);
-    for (int k = 0; k < 3; k++) out[k] = rgb[k] * scale;
-}
+typedef struct { tvdb_bricks b[3 * LV_MAX]; int n; float bb[3 * VDB_BB_N]; } Own;
 
 static int find_grid(const tvdb_file_t *f, const char *name, const char *standard, int any) {
     for (int pass = 0; pass < (name[0] ? 1 : any ? 2 : 1); pass++)
@@ -100,11 +100,21 @@ static int find_grid(const tvdb_file_t *f, const char *name, const char *standar
     return -1;
 }
 
-static int load_field(Own *own, tvdb_file_t *f, int gi, VdbSpec *sp, size_t limit, LvField *out, float *top, VdbVolumes *v) {
+/* A field of a part as a brick tree in out; top: its largest value, before the field's scale. */
+static int load_field(Own *own, tvdb_file_t *f, const VdbField *in, const VdbMaterial *mat, const char *use, VdbSpec *sp, size_t limit,
+                      LvField *out, float *top, VdbVolumes *v) {
     tvdb_error_t err = {0};
-    const char *name = f->grids[gi].descriptor.grid_name;
+    const tvdb_grid_t *more[TVDB_BRICKS_FIELDS];
+    int nmore = 0, gi = in->grid;
+    if (in->kind == VDB_FIELD_MAP) {
+        const int *g = vdb_material_grids(mat, &nmore);
+        gi = g[0];
+        nmore--;
+        for (int k = 0; k < nmore; k++) more[k] = &f->grids[g[k + 1]];
+    }
+    const char *name = in->kind == VDB_FIELD_MAP ? use : f->grids[gi].descriptor.grid_name;
     tvdb_bricks *b = &own->b[own->n];
-    if (tvdb_read_grid(f, (size_t)gi, &err) != TVDB_OK) {
+    if (!f->grids[gi].tree.nodes && tvdb_read_grid(f, (size_t)gi, &err) != TVDB_OK) {
         fprintf(stderr, "vdb: %s: grid '%s': %s\n", sp->path, name, err.message);
         return 1;
     }
@@ -112,7 +122,8 @@ static int load_field(Own *own, tvdb_file_t *f, int gi, VdbSpec *sp, size_t limi
     tvdb_status_t st = TVDB_ERROR_OUT_OF_MEMORY;
     int k;
     for (k = 0; k < 6; k++) {
-        const tvdb_bricks_options opt = {steps[k].bits, steps[k].stride, 0, limit};
+        const tvdb_bricks_options opt = {.bits = steps[k].bits, .stride = steps[k].stride, .max_bytes = limit,
+                                         .map = in->map, .map_user = in->user, .more = more, .num_more = nmore};
         st = tvdb_bricks_create(&f->grids[gi], &opt, b, &err);
         if (st != TVDB_ERROR_OUT_OF_MEMORY) break;
     }
@@ -162,69 +173,131 @@ static int load_field(Own *own, tvdb_file_t *f, int gi, VdbSpec *sp, size_t limi
             v->bmin[r] = fminf(v->bmin[r], (float)p);
             v->bmax[r] = fmaxf(v->bmax[r], (float)p);
         }
-    fprintf(stderr, "vdb: %s: '%s' %zu bricks, %.1f MB, largest value %.4g\n", sp->path, name, b->bricks, (double)b->bytes / 1048576, b->max_value);
+    fprintf(stderr, "vdb: %s: %s'%s' %zu bricks, %.1f MB, largest value %.4g\n", sp->path, in->kind == VDB_FIELD_MAP ? "computed " : "", name,
+            b->bricks, (double)b->bytes / 1048576, b->max_value);
     return 0;
 }
+
+/* What the options describe, without a material. */
+static int option_part(const VdbSpec *sp, const tvdb_file_t *f, VdbPart *p) {
+    const int fire = sp->fire > 0.0f;
+    const int gd = find_grid(f, sp->density, "density", !fire), gt = fire ? find_grid(f, sp->temperature, "temperature", 0) : -1;
+    if ((gd < 0 && (!fire || sp->density[0])) || (fire && gt < 0)) {
+        fprintf(stderr, "vdb: %s has no %s grid '%s'; it has:", sp->path, fire && gt < 0 ? "temperature" : "density",
+                fire && gt < 0 ? sp->temperature : sp->density);
+        for (size_t g = 0; g < f->num_grids; g++) fprintf(stderr, " %s", f->grids[g].descriptor.grid_name);
+        fprintf(stderr, "\n");
+        return -1;
+    }
+    float c[2][3], sum[VDB_NB];
+    memset(p, 0, sizeof *p);
+    for (int j = 0; j < 3; j++) { c[0][j] = sp->color[j]; c[1][j] = fminf(sp->albedo[j], 1.0f); }
+    vdb_part_rgb(p, 0, c[0]);
+    memcpy(sum, p->table[0], sizeof sum);
+    vdb_part_rgb(p, 1, c[1]);
+    for (int j = 0; j < VDB_NB; j++) {
+        p->table[1][j] *= sp->density_scale * sum[j];
+        p->table[0][j] = fmaxf(sp->density_scale * sum[j] - p->table[1][j], 0.0f);
+    }
+    for (int j = 0; j < 3; j++) {
+        p->rgb[1][j] = sp->density_scale * c[0][j] * c[1][j];
+        p->rgb[0][j] = sp->density_scale * c[0][j] - p->rgb[1][j];
+    }
+    p->g0 = sp->g0; p->g1 = sp->g1; p->gw = sp->gw;
+    if (gd >= 0) { p->rho.kind = VDB_FIELD_GRID; p->rho.grid = gd; p->rho.scale = 1.0f; }
+    if (fire) {
+        p->soot.kind = p->temp.kind = VDB_FIELD_GRID;
+        p->soot.grid = p->temp.grid = gt;
+        p->soot.scale = p->temp.scale = 1.0f;
+        p->ks = sp->fire;
+        p->ks_exponent = sp->soot_exponent;
+        p->bb = sp->emission;
+        p->normalize = 1;
+        p->kelvin = sp->kelvin;
+    }
+    return 1;
+}
+
+static int same_grid(const VdbField *a, const VdbField *b) { return a->kind == VDB_FIELD_GRID && b->kind == VDB_FIELD_GRID && a->grid == b->grid; }
 
 int vdb_volumes_load(VdbVolumes *v, const VdbSpec *specs, int n, size_t budget) {
     memset(v, 0, sizeof *v);
     Own *own = (Own *)calloc(1, sizeof *own);
-    if (!own) return 1;
+    tvdb_file_t *files = (tvdb_file_t *)calloc(LV_MAX, sizeof *files);
+    VdbMaterial *mats[LV_MAX] = {0};
+    VdbPart *part = (VdbPart *)calloc(LV_MAX, sizeof *part);
+    if (!own || !files || !part) { free(own); free(files); free(part); return 1; }
     v->own = own;
-    v->emission = n ? specs[0].emission : 1.0f;
     for (int r = 0; r < 3; r++) { v->bmin[r] = 1e30f; v->bmax[r] = -1e30f; }
-    int grids = 0;
-    for (int i = 0; i < n; i++) grids += specs[i].fire > 0.0f ? 2 : 1;
-    int bad = 0;
+    int count[LV_MAX] = {0}, first[LV_MAX] = {0}, total = 0, grids = 0, bad = 0, opened = 0;
     for (int i = 0; i < n && !bad; i++) {
-        VdbSpec one = specs[i], *sp = &one;
-        LvVolume *lv = &v->lv.v[i];
-        tvdb_file_t f;
         tvdb_error_t err = {0};
-        memset(&f, 0, sizeof f);
-        if (tvdb_file_open(&f, sp->path, NULL, &err) != TVDB_OK) {
-            fprintf(stderr, "vdb: cannot open %s: %s\n", sp->path, err.message);
+        if (tvdb_file_open(&files[i], specs[i].path, NULL, &err) != TVDB_OK) {
+            fprintf(stderr, "vdb: cannot open %s: %s\n", specs[i].path, err.message);
             bad = 1;
             break;
         }
-        const int fire = sp->fire > 0.0f;
-        const int gd = find_grid(&f, sp->density, "density", !fire), gt = fire ? find_grid(&f, sp->temperature, "temperature", 0) : -1;
-        if ((gd < 0 && (!fire || sp->density[0])) || (fire && gt < 0)) {
-            fprintf(stderr, "vdb: %s has no %s grid '%s'; it has:", sp->path, fire && gt < 0 ? "temperature" : "density",
-                    fire && gt < 0 ? sp->temperature : sp->density);
-            for (size_t g = 0; g < f.num_grids; g++) fprintf(stderr, " %s", f.grids[g].descriptor.grid_name);
-            fprintf(stderr, "\n");
-            bad = 1;
+        opened = i + 1;
+        first[i] = total;
+        count[i] = specs[i].mtlx[0] ? vdb_material_load(&specs[i], &files[i], part + total, LV_MAX - total, &mats[i])
+                   : total < LV_MAX ? option_part(&specs[i], &files[i], part + total) : -1;
+        if (count[i] < 0) { bad = 1; break; }
+        for (int k = total; k < total + count[i]; k++) {
+            const VdbPart *p = &part[k];
+            grids += p->rho.kind != VDB_FIELD_NONE;
+            grids += p->soot.kind != VDB_FIELD_NONE;
+            grids += p->temp.kind > VDB_FIELD_NONE && p->temp.kind != VDB_FIELD_CONSTANT && !same_grid(&p->soot, &p->temp);
         }
-        float top = 0.0f;
-        if (!bad && gd >= 0) {
-            bad = load_field(own, &f, gd, sp, budget ? (budget > v->bytes ? budget - v->bytes : 1) / (size_t)grids + 1 : 0, &lv->rho, &top, v);
-            grids--;
-        }
-        if (!bad && fire) {
-            bad = load_field(own, &f, gt, sp, budget ? (budget > v->bytes ? budget - v->bytes : 1) / (size_t)grids + 1 : 0, &lv->soot, &top, v);
-            grids--;
-            lv->temp_is_soot = 1;
-            lv->soot_max = top;
-            const float k = sp->kelvin > 0.0f ? sp->kelvin : top >= 500.0f ? 0.0f : 2200.0f;
-            lv->t_scale = k > 0.0f && top > 0.0f ? k / top : 1.0f;
-            fprintf(stderr, "vdb: the largest temperature is %.0f K\n", lv->t_scale * top);
-        }
-        tvdb_file_close(&f);
-        if (lv->soot_max <= 0.0f) lv->soot_max = 1.0f;
-        lv->g0 = sp->g0; lv->g1 = sp->g1; lv->gw = sp->gw;
-        colour(sp->color, sp->density_scale, &v->ext_max[i], v->ext_c[i], v->ext_rgb[i]);
-        colour(sp->albedo, 1.0f, &v->alb_max[i], v->alb_c[i], v->alb_rgb[i]);
-        v->fire[i] = sp->fire;
-        v->soot_exponent[i] = sp->soot_exponent;
-        v->lv.n = i + 1;
-        if (sp->emission != v->emission) fprintf(stderr, "vdb: --vdb-emission of the first volume is used for all\n");
+        total += count[i];
     }
+    for (int i = 0; i < n && !bad; i++) {
+        VdbSpec one = specs[i], *sp = &one;
+        for (int k = first[i]; k < first[i] + count[i] && !bad; k++) {
+            const VdbPart *p = &part[k];
+            LvVolume *lv = &v->lv.v[k];
+            float top = 0.0f;
+#define LIMIT (budget ? (budget > v->bytes ? budget - v->bytes : 1) / (size_t)(grids > 0 ? grids-- : 1) + 1 : 0)
+            lv->soot_max = 1.0f;
+            if (p->rho.kind != VDB_FIELD_NONE) {
+                bad |= load_field(own, &files[i], &p->rho, mats[i], "density", sp, LIMIT, &lv->rho, &top, v);
+                memcpy(v->table[k], p->table, sizeof p->table);
+                memcpy(v->rgb[k], p->rgb, sizeof p->rgb);
+                for (int q = 0; q < 3; q++) {
+                    for (int j = 0; j < VDB_NB; j++) v->table[k][q][j] *= p->rho.scale;
+                    for (int j = 0; j < 3; j++) v->rgb[k][q][j] *= p->rho.scale;
+                }
+            }
+            if (!bad && p->soot.kind != VDB_FIELD_NONE) {
+                bad |= load_field(own, &files[i], &p->soot, mats[i], "soot", sp, LIMIT, &lv->soot, &top, v);
+                lv->temp_is_soot = same_grid(&p->soot, &p->temp);
+                lv->soot_max = p->normalize ? top : 1.0f / p->soot.scale;
+                lv->t_scale = p->temp.scale;
+                lv->t_off = p->temp.offset;
+                if (p->normalize) {
+                    const float kelvin = p->kelvin > 0.0f ? p->kelvin : top >= 500.0f ? 0.0f : 2200.0f;
+                    lv->t_scale = kelvin > 0.0f && top > 0.0f ? kelvin / top : 1.0f;
+                    fprintf(stderr, "vdb: the largest temperature is %.0f K\n", lv->t_scale * top);
+                } else if (!bad && !lv->temp_is_soot && p->temp.kind != VDB_FIELD_CONSTANT && p->temp.kind != VDB_FIELD_NONE)
+                    bad |= load_field(own, &files[i], &p->temp, mats[i], "temperature", sp, LIMIT, &lv->temp, &top, v);
+                v->ks[k] = p->ks;
+                v->ks_exponent[k] = p->ks_exponent;
+            }
+#undef LIMIT
+            if (lv->soot_max <= 0.0f) lv->soot_max = 1.0f;
+            lv->bb = p->bb;
+            lv->g0 = p->g0; lv->g1 = p->g1; lv->gw = p->gw;
+            v->lv.n = k + 1;
+        }
+    }
+    for (int i = 0; i < LV_MAX; i++) vdb_material_free(mats[i]);
+    for (int i = 0; i < opened; i++) tvdb_file_close(&files[i]);
+    free(files);
+    free(part);
     if (bad) { vdb_volumes_free(v); return 1; }
     /* black body: luminance 1 at LV_BB_REF; in RGB, the colour of the spectrum, negative parts cut */
     double y = 0;
     for (int j = 0; j <= 80; j++) y += SP_CMF[j][1] * lv_planck(SP_LAMBDA_MIN + 5.0f * (float)j, LV_BB_REF);
-    v->lv.bb_norm = (float)(v->emission * SP_YBAR_INTEGRAL / (5.0 * y));
+    v->lv.bb_norm = (float)(SP_YBAR_INTEGRAL / (5.0 * y));
     for (int t = 1; t < VDB_BB_N; t++) {
         float xyz[3] = {0, 0, 0}, rgb[3];
         for (int j = 0; j <= 80; j++)

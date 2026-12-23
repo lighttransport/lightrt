@@ -29,7 +29,7 @@ BUILD = build$(if $(VK),-vk,)
 APP_SRC = main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c pathtrace_wf.c raytracer.c raytracer_vk.c \
           bsdf.c env.c framebuffer.c color.c \
           gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c \
-          material_bind.c texture.c vdb_volume.c verified_float.c verified_math.c verified_eval.c verified_bounds.c verified_ranges.c verified_fixed.c verified_normal.c verified_direction.c verified_single_power.c verified_local_geometry.c verified_vndf.c passive_film.c
+          material_bind.c texture.c vdb_volume.c vdb_material.c verified_float.c verified_math.c verified_eval.c verified_bounds.c verified_ranges.c verified_fixed.c verified_normal.c verified_direction.c verified_single_power.c verified_local_geometry.c verified_vndf.c passive_film.c
 # third-party sources (compiled quietly with -w)
 TP_SRC  = third_party_impl.c \
           $(LIGHTRT)/lightrt_c_tri.c \
@@ -65,7 +65,7 @@ $(BUILD)/passive_film.o: passive_film.h
 
 # The shading parameter layout is shared by the app and node tests.
 $(APP_OBJ) $(BUILD)/node_truth.o: mtlx_eval.h
-$(BUILD)/main.o $(BUILD)/pathtrace.o $(BUILD)/pathtrace_spec.o $(BUILD)/pathtrace_wf.o $(BUILD)/vdb_volume.o: pathtrace.h vdb_volume.h light_volume.h volume_path.h pathtrace_internal.h
+$(BUILD)/main.o $(BUILD)/pathtrace.o $(BUILD)/pathtrace_spec.o $(BUILD)/pathtrace_wf.o $(BUILD)/vdb_volume.o $(BUILD)/vdb_material.o: pathtrace.h vdb_volume.h vdb_material.h light_volume.h volume_path.h pathtrace_internal.h
 
 # Per-node numeric ground-truth tests (reuses the app object files).
 TEST_DEPS = $(BUILD)/node_truth.o $(BUILD)/mtlx_doc.o $(BUILD)/mtlx_xml.o \

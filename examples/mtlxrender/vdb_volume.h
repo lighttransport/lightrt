@@ -8,8 +8,11 @@
 #include "light_volume.h"
 #include "spectral.h"
 
+#define VDB_NB 81 /* 380 to 780 nm in steps of 5 */
+
 typedef struct {
     char path[1024];
+    char mtlx[1024], material[128]; /* a MaterialX volume shader (vdb_material.h); of the rest, only density_scale and the placement then apply */
     char density[128], temperature[128]; /* grid names; "": density / temperature, or the first scalar grid */
     float density_scale;  /* extinction per world unit where the grid is 1 */
     float color[3];       /* relative extinction per channel or, spectral, as a smooth spectrum */
@@ -26,30 +29,32 @@ typedef struct {
 
 typedef struct VdbVolumes {
     LvScene lv;
-    float ext_max[LV_MAX], ext_c[LV_MAX][8], ext_rgb[LV_MAX][3]; /* spectra as sp_s8 coefficients */
-    float alb_max[LV_MAX], alb_c[LV_MAX][8], alb_rgb[LV_MAX][3];
-    float fire[LV_MAX], soot_exponent[LV_MAX];
-    float emission; /* of the scene: applied to bb_norm and bb */
+    float table[LV_MAX][3][VDB_NB], rgb[LV_MAX][3][3]; /* absorption, scattering, emission at density 1 */
+    float ks[LV_MAX], ks_exponent[LV_MAX];             /* soot absorption at 560 nm */
     float bmin[3], bmax[3];
     float voxel; /* smallest voxel size, world units */
     size_t bytes;
-    struct { LvField *f; size_t tops, nodes, bricks; } field[2 * LV_MAX]; /* the grids in lv, for copying them to a GPU */
+    struct { LvField *f; size_t tops, nodes, bricks; } field[3 * LV_MAX]; /* the grids in lv, for copying them to a GPU */
     int nfield;
     void *own;
 } VdbVolumes;
 
 /* The coefficients one path sees: at three wavelengths, or in R, G and B (nm = NULL). */
 LV_FN void vdb_lanes(const VdbVolumes *v, const float *nm, LvLanes L[LV_MAX]) {
-    for (int i = 0; i < v->lv.n; i++)
-        for (int j = 0; j < 3; j++) {
-            const float st = nm ? v->ext_max[i] * sp_s8_eval(v->ext_c[i], nm[j], 0.0f, 1.0f) : v->ext_rgb[i][j];
-            const float al = nm ? v->alb_max[i] * sp_s8_eval(v->alb_c[i], nm[j], 0.0f, 1.0f) : v->alb_rgb[i][j];
-            const float l = nm ? nm[j] : j == 0 ? 610.0f : j == 1 ? 550.0f : 465.0f;
-            L[i].st[j] = st;
-            L[i].ss[j] = st * fminf(al, 1.0f);
-            L[i].em[j] = 0.0f;
-            L[i].ks[j] = v->fire[i] > 0.0f ? v->fire[i] * powf(560.0f / l, v->soot_exponent[i]) : 0.0f;
+    for (int j = 0; j < 3; j++) {
+        const float l = nm ? nm[j] : j == 0 ? 610.0f : j == 1 ? 550.0f : 465.0f;
+        const float x = fminf(fmaxf((l - 380.0f) * 0.2f, 0.0f), (float)(VDB_NB - 1) - 1e-3f);
+        const int k = (int)x;
+        const float f = x - (float)k;
+        for (int i = 0; i < v->lv.n; i++) {
+            float c[3];
+            for (int q = 0; q < 3; q++) c[q] = nm ? v->table[i][q][k] * (1.0f - f) + v->table[i][q][k + 1] * f : v->rgb[i][q][j];
+            L[i].st[j] = c[0] + c[1];
+            L[i].ss[j] = c[1];
+            L[i].em[j] = c[2];
+            L[i].ks[j] = v->ks[i] > 0.0f ? v->ks[i] * powf(560.0f / l, v->ks_exponent[i]) : 0.0f;
         }
+    }
 }
 
 #ifdef __cplusplus

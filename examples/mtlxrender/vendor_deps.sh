@@ -57,7 +57,7 @@ rm -f "$TINYEXR_DST"/src/exr_gpu_cuda.c \
 echo "vendored tinyexr v3 @ $TINYEXR_REF -> deps/tinyexr/"
 
 # ---- tinyvdb (OpenVDB files and brick trees, for --vdb) --------------------
-TINYVDB_REF="${TINYVDB_REF:-f7dcb93}"
+TINYVDB_REF="${TINYVDB_REF:-f432063}"
 VDB_REPO="${TINYVDB_DIR:-$HOME/work/tinyvdb}"
 if [ ! -d "$VDB_REPO/.git" ] || ! git -C "$VDB_REPO" cat-file -e "$TINYVDB_REF^{commit}" 2>/dev/null; then
     echo "cloning tinyvdb..."

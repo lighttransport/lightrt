@@ -8,6 +8,9 @@
   ref      single sources against mtlxrender --spectral, which shares the tracking but no other code:
            sky, sun, coloured smoke, fire. 16x16 blocks within 1 % (--check-rgb)
   scene    a cloud between a lamp, a sun, a sky and surfaces: cuda against the CPU (rel RMSE < 1e-2)
+  spectrum light_volume_spectral with an extinction that steps from 1 to 0 to 2: each 5 nm band,
+           and each block, is that of a grey volume within 1 %, and unchanged where the extinction is 0
+  fire     light_volume with density, soot and temperature computed from the grids: cuda against the CPU
   memory   the same image from grids in 16 and in 8 bits, chosen by --vram-mb
 
 usage: check_volumes.py --bin build/spectral_pt --samples DIR --out DIR [--mtlxrender M] [--backend B]
@@ -20,7 +23,7 @@ import pathlib
 import subprocess
 import sys
 
-from spectral_exr import blocks, compare
+from spectral_exr import blocks, compare, read
 
 ap = argparse.ArgumentParser()
 for x in ("bin", "samples", "out"):
@@ -151,13 +154,71 @@ def memory():
     return note[0][0] < 0.01 and note[1][0] < 0.01, ", ".join(f"rms {n[0]:.4f} mean {n[1]:+.5f}" for n in note)
 
 
+def material(d, *lines):
+    (d / "s.mtlx").write_text('<materialx version="1.39">' + "".join(lines) + "</materialx>")
+    return ["--vdb-mtlx", d / "s.mtlx"]
+
+
+def grid(name, field):
+    return f'<geompropvalue name="{name}" type="float"><input name="geomprop" type="string" value="{field}"/></geompropvalue>'
+
+
+def op(node, name, a, b):
+    v = lambda k, x: f'<input name="{k}" type="float" ' + (f'nodename="{x}"/>' if isinstance(x, str) else f'value="{x}"/>')
+    return f'<{node} name="{name}" type="float">{v("in1", a)}{v("in2", b)}</{node}>'
+
+
+def spectrum():
+    s, d = scene("spectrum", "", SKY1), a.out / "spectrum"
+    m = material(d, grid("d", "density"), '<light_volume_spectral name="V" type="volumeshader"><input name="density" type="float" nodename="d"/>'
+                 '<input name="extinction_color" type="spectrum_curve" value="380:1:h 500:0:h 600:2:h 780:2"/>'
+                 '<input name="scattering_albedo" type="spectrum8" value="0"/></light_volume_spectral>')
+    images = []
+    for k, v in enumerate((m, ["--vdb-albedo", "0,0,0"], ["--vdb-albedo", "0,0,0", "--vdb-color", "2,2,2"], ["--vdb-color", "0,0,0"])):
+        run([a.bin, *s, *SIZE, "--vdb", *SMOKE, *v, "--vdb-density", 2, "--spp", a.spp, "--backend", a.backend, "--out", d / f"{a.backend}{k}"])
+        images.append(read(d / f"{a.backend}{k}.exr")[2])
+    worst, clear, least, side = 0.0, 0.0, 1.0, {0: [], 1: []}
+    for j in range(len(images[0][0])):
+        nm = 380 + 5 * j
+        if nm in (495, 500, 595, 600):
+            continue  # these mix both sides of a step
+        # each band as a share of the same samples without a volume, by blocks
+        b = [[sum(sum(i[v][j][x:x + 16]) for v in range(y, y + 16)) for y in range(0, 128, 16) for x in range(0, 96, 16)] for i in images]
+        t = [[p / q for p, q in zip(k, b[3])] for k in b[:3]]
+        if 500 < nm < 600:
+            clear = max(clear, max(abs(x - 1) for x in t[0]))
+        else:
+            k = 0 if nm < 500 else 1
+            side[k].append((t[0], t[1 + k]))
+            worst = max(worst, abs(sum(t[0]) / sum(t[1 + k]) - 1))
+    for v in side.values():
+        for x in range(len(v[0][0])):
+            got, want = (sum(p[q][x] for p in v) for q in (0, 1))
+            worst, least = max(worst, abs(got / want - 1)), min(least, want / len(v))
+    return worst < 0.01 and clear < 1e-4 and least < 0.5, f"worst band or block {worst:.4f}, clear bands {clear:.1e}, darkest {least:.3f}"
+
+
+def fire():
+    s, d = scene("fire", PLATE + LAMP, "env_constant 380 400 0.1 0.1\n"), a.out / "fire"
+    m = material(d, grid("d", "density"), grid("t", "temperature"), op("max", "dd", "d", 0.02), op("multiply", "s0", "t", 0.022),
+                 op("power", "s", "s0", 1.5), op("multiply", "k0", "t", 40.0), op("min", "k", "k0", 1500.0),
+                 '<light_volume name="V" type="volumeshader"><input name="density" type="float" nodename="dd"/><input name="extinction" type="float" value="4"/>'
+                 '<input name="soot" type="float" nodename="s"/><input name="soot_absorption" type="float" value="20"/>'
+                 '<input name="temperature" type="float" nodename="k"/><input name="blackbody_intensity" type="float" value="50"/></light_volume>')
+    for be in ("cpu", a.backend):
+        r = run([a.bin, *s, *SIZE, "--vdb", a.samples / "fire.vdb", "--vdb-scale", 0.02, "--vdb-center", "0,0,0", *m, "--spp", 512, "--backend", be, "--out", d / be])
+        assert r.count("computed '") == 3, r
+    r = subprocess.run([a.bin, "--diff", d / "cpu.exr", d / f"{a.backend}.exr"], capture_output=True, text=True)
+    return r.returncode == 0, r.stdout.strip()
+
+
 SKY1 = "env_constant 380 400 1 1\n"
 jobs = [("furnace sky", lambda: furnace("sky", "", SKY1)),
         ("furnace glowing box", lambda: furnace("box", box(8, "room", "glow", True), "")),
         ("furnace glass ball", lambda: furnace("glass", ball((0, 0, 0), 0.4, "glass"), SKY1)),
-        ("memory", memory)]
+        ("spectrum", spectrum), ("memory", memory)]
 if a.backend != "cpu":
-    jobs.append(("scene", lights))
+    jobs += [("scene", lights), ("fire", fire)]
 if a.mtlxrender:
     v = [*SMOKE, "--vdb-density", 20]
     f = [a.samples / "fire.vdb", "--vdb-scale", "0.02", "--vdb-center", "0,0,0", "--vdb-density", 10, "--vdb-fire", 40, "--vdb-albedo", "0.5,0.5,0.5"]

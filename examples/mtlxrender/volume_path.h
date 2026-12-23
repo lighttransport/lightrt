@@ -54,8 +54,8 @@ static inline void volume_march(VolumePath *p, const lrt_ray *r, float tmax, flo
         if (M > 0.0f) {
             const int n = 1 + (int)((end - t) / p->step);
             const float h = (end - t) / (float)n;
-            for (int k = 0; k < n; k++) {
-                const float x = t + h * ((float)k + 0.5f);
+            for (int m = 0; m < n; m++) {
+                const float x = t + h * ((float)m + 0.5f);
                 float st[3] = {0, 0, 0}, src[3] = {0, 0, 0};
                 for (int i = 0; i < s->n; i++) {
                     const LvVolume *v = &s->v[i];
@@ -63,10 +63,15 @@ static inline void volume_march(VolumePath *p, const lrt_ray *r, float tmax, flo
                     float in[3] = {0, 0, 0}, B[3] = {0, 0, 0};
                     if (a * lv_max3(p->L[i].ss) > 0.0f) light(ctx, pt_ray_point(r, x), d, v, 0, in);
                     const float b = lv_soot(v, q);
-                    if (b > 0.0f) lv_blackbody(s, p->nm, v->t_off + v->t_scale * q, B);
+                    if (b > 0.0f) {
+                        const v3 at = pt_ray_point(r, x);
+                        const float y[3] = {at.x, at.y, at.z};
+                        const float k = v->temp_is_soot ? q : lv_present(&v->temp) ? lv_field_at(&v->temp, y) : 0.0f;
+                        lv_blackbody(s, p->nm, v->t_off + v->t_scale * k, B);
+                    }
                     for (int j = 0; j < 3; j++) {
                         st[j] += a * p->L[i].st[j] + b * p->L[i].ks[j];
-                        src[j] += a * (p->L[i].ss[j] * in[j] + p->L[i].em[j]) + b * p->L[i].ks[j] * B[j];
+                        src[j] += a * (p->L[i].ss[j] * in[j] + p->L[i].em[j]) + b * p->L[i].ks[j] * v->bb * B[j];
                     }
                 }
                 for (int j = 0; j < 3; j++) {
