@@ -13,6 +13,9 @@
 #include "vk/spt_shade.spv.h"
 #include "vk/spt_shade_lb.spv.h"
 #include "vk/spt_shade_glass.spv.h"
+#include "vk/spt_light.spv.h"
+#include "vk/spt_light_lb.spv.h"
+#include "vk/spt_light_glass.spv.h"
 #include "vk/spt_graph.spv.h"
 
 #define SHADE_BINDINGS 15
@@ -417,7 +420,7 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
      * for glass and the lobes of SPT_GR_LOBE (lb & 2). GRAPH and LB are constants, so that a
      * scene without programs or LightBSDF runs a shader without that code. */
     int lb = 0;
-    uint32_t spec_data[4] = {0, 0, 0, 0}; /* GRAPH, LB, CAUSTIC, LIGHT */
+    uint32_t spec_data[3] = {0, 0, 0}; /* GRAPH, LB, CAUSTIC */
     for (size_t i = 0; v && i < s->nmats; i++) {
         const int special = s->mats[i].code && (s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
         if (s->mats[i].has_lb) lb |= special ? 2 : 1;
@@ -425,17 +428,16 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     }
     spec_data[1] = lb != 0;
     spec_data[2] = s->caustics > 0 && lb;
-    const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
-    const VkSpecializationInfo spec = {4, entries, sizeof spec_data, spec_data};
+    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    const VkSpecializationInfo spec = {3, entries, sizeof spec_data, spec_data};
     int ok = v != NULL;
     if (ok) {
         v->e = e;
         for (int k = 0; k <= (int)spec_data[2]; k++) {
-            spec_data[3] = (uint32_t)k;
             const struct { vk_pipeline *p; const uint32_t *code; size_t bytes; int use; uint32_t nb, push; } pipe[4] = {
-                {&v->shade[k], spt_shade_spv, sizeof spt_shade_spv, 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
-                {&v->lb[k], spt_shade_lb_spv, sizeof spt_shade_lb_spv, lb & 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
-                {&v->glass[k], spt_shade_glass_spv, sizeof spt_shade_glass_spv, lb & 2, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->shade[k], k ? spt_light_spv : spt_shade_spv, k ? sizeof spt_light_spv : sizeof spt_shade_spv, 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->lb[k], k ? spt_light_lb_spv : spt_shade_lb_spv, k ? sizeof spt_light_lb_spv : sizeof spt_shade_lb_spv, lb & 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->glass[k], k ? spt_light_glass_spv : spt_shade_glass_spv, k ? sizeof spt_light_glass_spv : sizeof spt_shade_glass_spv, lb & 2, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
                 {&v->graph, spt_graph_spv, sizeof spt_graph_spv, spec_data[0] != 0 && k == 0, GRAPH_BINDINGS, 12u}};
             for (int i = 0; ok && i < 4; i++)
                 if (pipe[i].use)

@@ -1,8 +1,10 @@
 #version 460
-// Compiled three times; each hit belongs to one of them (owner()):
+// Compiled six times. Each hit belongs to one of three shaders (owner()):
 //   spt_shade.spv.h                 paths' start and end, sky, skin, Lambertian surfaces
 //   spt_shade_lb.spv.h    SPT_LB=1  opaque LightBSDF surfaces (SptMatK.lb)
 //   spt_shade_glass.spv.h SPT_LB=2  glass, and the lobes of SPT_GR_LOBE
+// and with SPT_LIGHT the same three for the particles and view paths of spt_light.h:
+// spt_light.spv.h, spt_light_lb.spv.h, spt_light_glass.spv.h.
 #extension GL_GOOGLE_include_directive : require
 #ifdef SPT_LB
 #extension GL_EXT_control_flow_attributes : require
@@ -21,7 +23,7 @@
 //              end paths at max_depth, start the pixel's next sample (path
 //              regeneration)
 //   3 resolve, and count the pixels still tracing in Count
-// With LIGHT, 0-3 are the same for the particles of spt_light.h, 4 starts its view paths
+// With SPT_LIGHT, 0-3 are the same for the particles of spt_light.h, 4 starts its view paths
 // (then 1-3) and 5 sorts their ends into a grid.
 // Traversal between the stages is LightRT's trace_bvh.comp on the same buffers.
 //
@@ -96,7 +98,6 @@ layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph p
 #define GLASS (GRAPH == 2u)
 layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
 layout(constant_id = 2) const uint CAUSTIC = 0u; // the scene may have caustics to leave to the particles
-layout(constant_id = 3) const uint LIGHT = 0u;   // 1: shade particles
 const uint VIA_MIRROR = 1u, VIA_OPEN = 2u, VIA_GLASS = 4u, VIA_CAUSTIC = 6u, VIA_PEND = 8u; // SPT_VIA_*
 #ifdef SPT_LB
 const uint LB = 1u;
@@ -1291,30 +1292,32 @@ void resolve(uint i) {
     if (pc.mode == 3u) atomicAdd(count_alive, 1u);
 }
 
+#ifdef SPT_LIGHT
 #include "spt_light.glsl"
+#endif
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.w * pc.h) return;
-#ifdef SPT_LB
-    if (LIGHT != 0u) light_shade(i);
-    else shade(i);
-#else
-    if (LIGHT != 0u) {
-        if (pc.mode == 0u) {
-            S[i].valid = 0u;
-            P[i].alive = 0u;
-            inert_ray(i);
-            if (i >= pc.extra && pc.per == 0u) return;
-            P[i].sample_ = LIGHT_PASS | pc.iter * (pc.per + 1u);
-            light_start(i);
-        }
-        else if (pc.mode == 4u) view_start(i);
-        else if (pc.mode == 5u) view_insert(i);
-        else if (pc.mode == 1u) light_shade(i);
-        else light_resolve(i);
+#if defined(SPT_LB) && defined(SPT_LIGHT)
+    light_shade(i);
+#elif defined(SPT_LB)
+    shade(i);
+#elif defined(SPT_LIGHT)
+    if (pc.mode == 0u) {
+        S[i].valid = 0u;
+        P[i].alive = 0u;
+        inert_ray(i);
+        if (i >= pc.extra && pc.per == 0u) return;
+        P[i].sample_ = LIGHT_PASS | pc.iter * (pc.per + 1u);
+        light_start(i);
     }
-    else if (pc.mode == 0u) raygen(i);
+    else if (pc.mode == 4u) view_start(i);
+    else if (pc.mode == 5u) view_insert(i);
+    else if (pc.mode == 1u) light_shade(i);
+    else light_resolve(i);
+#else
+    if (pc.mode == 0u) raygen(i);
     else if (pc.mode == 1u) shade(i);
     else resolve(i);
 #endif

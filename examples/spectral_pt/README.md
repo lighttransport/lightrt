@@ -48,11 +48,12 @@ own Vulkan tests do, to use its buffer and pipeline helpers and its
 each, separated by compute barriers), and fewer for large images with LightBSDF
 surfaces, to stay clear of the driver's watchdog.
 The SPIR-V is committed; after editing a shader run `vk/compile.sh` (needs
-`glslc`). `vk/spt_shade.comp` is compiled into three shaders, and each hit is
-shaded by one of them: `spt_shade` (starting and ending paths, sky, skin and
+`glslc`). `vk/spt_shade.comp` is compiled into six shaders: three for camera paths and
+the same three (`spt_light*`) for the particles of `--caustics`. Each hit is
+shaded by one of the three: `spt_shade` (starting and ending paths, sky, skin and
 Lambertian surfaces), `spt_shade_lb` (opaque LightBSDF surfaces) and
 `spt_shade_glass` (glass, hair and the other lobes). A scene runs only those it
-needs. They share `vk/spt_light.glsl`, the port of `spt_light.h` (caustics).
+needs. `vk/spt_light.glsl` is the port of `spt_light.h`.
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`
