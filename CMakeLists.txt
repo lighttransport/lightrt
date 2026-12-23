@@ -256,6 +256,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME lightrt_c_ribbon_test COMMAND lightrt_c_ribbon_test)
 
+    # Borrowed instance placements against copied instances.
+    add_executable(lightrt_c_tlas_placements_test lightrt_c_tri.c tests/test_lightrt_c_tlas_placements.c)
+    if(LIGHTRT_C_TRI_SIMD_FLAGS)
+        target_compile_options(lightrt_c_tlas_placements_test PRIVATE ${LIGHTRT_C_TRI_SIMD_FLAGS})
+    endif()
+    if(Threads_FOUND)
+        target_link_libraries(lightrt_c_tlas_placements_test Threads::Threads)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(lightrt_c_tlas_placements_test m)
+    endif()
+    add_test(NAME lightrt_c_tlas_placements_test COMMAND lightrt_c_tlas_placements_test)
+
     # Render-time cubic spans against the same curves stored as segments.
     add_executable(lightrt_c_cubic_curves_test lightrt_c_tri.c tests/test_lightrt_c_cubic_curves.c)
     if(LIGHTRT_C_TRI_SIMD_FLAGS)
