@@ -254,15 +254,18 @@ bool lv_roulette(inout vec3 T) {
     return true;
 }
 
-uint lv_cell(uint g, uint brick, ivec3 i) {
-    const uint n = uint(F[g].cells);
-    return F[g].dens + ((brick * n + uint(i.z)) * n + uint(i.y)) * n + uint(i.x);
+float lv_flame_density(uint g, ivec3 lo, ivec3 i) {
+    const ivec3 q = lo >> 7, c = lo >> 3 & 15;
+    const uint node = VD[F[g].top + uint(q.x + F[g].dim[0] * (q.y + F[g].dim[1] * q.z))], n = uint(F[g].cells);
+    if (node == NONE) return 0.0;
+    const uint at = uint(vdf(F[g].dens + node * 4096u + uint(c.x + 16 * (c.y + 16 * c.z))));
+    return at == 0u ? 0.0 : vdf(F[g].dens + ((at * n + uint(i.z)) * n + uint(i.y)) * n + uint(i.x));
 }
 float flame_weight(int w, float k, float pf, float r) {
     const uint g = fld(w);
-    if (!(pf > 0.0) || F[g].dens == NONE || W[w].c.brick == NONE) return 1.0;
+    if (!(pf > 0.0) || F[g].dens == NONE) return 1.0;
     const vec3 x = (W[w].o + r * W[w].d - vec3(W[w].c.lo)) * 0.125 * float(F[g].cells);
-    const float q = pf * vdf(lv_cell(g, W[w].c.brick, clamp(ivec3(x), ivec3(0), ivec3(F[g].cells - 1)))) * r * r / k;
+    const float q = pf * lv_flame_density(g, W[w].c.lo, clamp(ivec3(x), ivec3(0), ivec3(F[g].cells - 1))) * r * r / k;
     return 1.0 / (1.0 + q * q);
 }
 
@@ -379,7 +382,7 @@ bool flame_sample(vec3 nm, vec4 u, out vec3 p, out vec3 e, out float pdf) {
     }
     if (!(k > 0.0) || !(e.x + e.y + e.z > 0.0)) return false;
     e /= k;
-    pdf = vdf(lv_cell(g, c.brick, (lo & 7) * F[g].cells / 8)) / k;
+    pdf = lv_flame_density(g, lo, (lo & 7) * F[g].cells / 8) / k;
     return pdf > 0.0;
 }
 

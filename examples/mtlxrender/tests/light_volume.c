@@ -21,6 +21,7 @@ typedef float (*Fill)(int x, int y, int z, int n);
 static float flat(int x, int y, int z, int n) { (void)x; (void)y; (void)z; (void)n; return 1.0f; }
 static float ramp(int x, int y, int z, int n) { (void)y; (void)z; return (float)x / (float)n; }
 static float spots(int x, int y, int z, int n) { (void)n; return ((x * 7 + y * 13 + z * 29) % 11) == 0 ? 1.0f : 0.05f; }
+static float core(int x, int y, int z, int n) { return x >= 8 && x <= 16 && y >= 8 && y <= 16 && z >= 8 && z <= 16 ? 1.0f : 0.3f * spots(x, y, z, n); }
 static LvField field(int n, Fill f) {
     LvField r;
     memset(&r, 0, sizeof r);
@@ -33,11 +34,14 @@ static LvField field(int n, Fill f) {
         const int b[3] = {8 * (k & 15), 8 * ((k >> 4) & 15), 8 * (k >> 8)};
         if (b[0] > n || b[1] > n || b[2] > n) continue;
         float *v = data + 729 * nb, m = 0;
+        int same = 1;
         for (int i = 0; i < 729; i++) {
             const int x = b[0] + i % 9, y = b[1] + i / 9 % 9, z = b[2] + i / 81;
             v[i] = x > n || y > n || z > n ? 0.0f : f(x, y, z, n);
             m = fmaxf(m, v[i]);
+            same &= v[i] == v[0];
         }
+        if (same) { cm[k] = m; *tm = fmaxf(*tm, m); continue; } /* a constant has no brick */
         child[k] = nb++;
         cm[k] = m * (1.0f + 2e-6f);
         *tm = fmaxf(*tm, cm[k]);
@@ -152,12 +156,12 @@ int main(void) {
     /* flame samples and what rays collect, by their weights, are together the light that arrives at a
      * point, for a direction density that has little to do with the flames, inside and outside them */
     {
-        static float dens[2][4096 / 8 * 64];
+        static float dens[2][4096 + 4096 / 8 * 64];
         static LvFlame cells[2 * 4096 / 8 * 64];
         uint32_t n = 0;
         s.n = 1;
         s.v[0].rho = field(20, ramp);
-        s.v[0].soot = field(20, spots);
+        s.v[0].soot = field(20, core); /* one child is a constant */
         for (int q = 0; q < 2; q++) { /* a deliberately poor table: probability ~ 1 + index mod 5 */
             LvField *f = q ? &s.v[0].soot : &s.v[0].rho;
             for (int j = 0; j < 12; j++) f->i2w[j] = j % 5 ? 0.0f : 0.05f;
@@ -173,9 +177,10 @@ int main(void) {
         for (uint32_t i = 0; i < n; i++) {
             LvField *f = cells[i].src ? &s.v[0].soot : &s.v[0].rho;
             const int j[3] = {(cells[i].lo[0] & 7) / 2, (cells[i].lo[1] & 7) / 2, (cells[i].lo[2] & 7) / 2};
-            tvdb_bricks_cell c;
-            tvdb_bricks_find(&f->g, cells[i].lo, &c);
-            dens[cells[i].src][lv_cell(f, c.brick, j)] = (float)(cells[i].cdf / tot / (0.1 * 0.1 * 0.1));
+            float *d = dens[cells[i].src];
+            const uint32_t k = lv_group(f, cells[i].lo);
+            if (!(d[k] > 0.0f)) d[k] = (float)(64u + k % 16u + k / 16u % 16u * 3u + k / 256u * 9u); /* 27 children after 64 groups of numbers */
+            d[(((uint32_t)d[k] * 4u + (uint32_t)j[2]) * 4u + (uint32_t)j[1]) * 4u + (uint32_t)j[0]] = (float)(cells[i].cdf / tot / (0.1 * 0.1 * 0.1));
             sum += cells[i].cdf;
             cells[i].cdf = i + 1 < n ? (float)(sum / tot) : 1.0f;
         }

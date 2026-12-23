@@ -46,8 +46,9 @@ typedef struct {
     tvdb_bricks_view g;
     float w2i[12]; /* world to the grid's index space, 3x4 */
     float i2w[12];
-    const float *dens; /* cells^3 per brick, x fastest: the density per world volume of flame samples there; null: none */
-    int cells;         /* 1, 2 or 4 */
+    const float *dens; /* the density per world volume of flame samples; null: none. First, for each child of the
+                        * nodes, which group of cells^3 values is its own, 0: none; then the groups, x fastest */
+    int cells;         /* 1, 2 or 4 per axis of a child, a brick or a constant */
 } LvField;
 
 typedef struct {
@@ -245,19 +246,28 @@ LV_FN int lv_roulette(float T[3], LvRng *r) {
 #define LV_SCATTER 1 /* it scatters at *t in volume *vol */
 #define LV_END 2     /* absorbed */
 
-LV_FN uint32_t lv_cell(const LvField *f, uint32_t brick, const int i[3]) {
-    const uint32_t n = (uint32_t)f->cells;
-    return ((brick * n + (uint32_t)i[2]) * n + (uint32_t)i[1]) * n + (uint32_t)i[0];
+/* Where dens has the group number of the child that holds voxel lo; NONE in a node without children. */
+LV_FN uint32_t lv_group(const LvField *f, const int lo[3]) {
+    const uint32_t node = f->g.top[(lo[0] >> 7) + f->g.dim[0] * ((lo[1] >> 7) + f->g.dim[1] * (lo[2] >> 7))];
+    if (node == TVDB_BRICKS_NONE) return node;
+    return node * 4096u + (uint32_t)((lo[0] >> 3 & 15) + 16 * ((lo[1] >> 3 & 15) + 16 * (lo[2] >> 3 & 15)));
+}
+/* The flame samples' density in cell i of the child that holds voxel lo. */
+LV_FN float lv_flame_density(const LvField *f, const int lo[3], const int i[3]) {
+    const uint32_t k = lv_group(f, lo), n = (uint32_t)f->cells;
+    if (k == TVDB_BRICKS_NONE) return 0.0f;
+    const uint32_t g = (uint32_t)f->dens[k];
+    return g ? f->dens[((g * n + (uint32_t)i[2]) * n + (uint32_t)i[1]) * n + (uint32_t)i[0]] : 0.0f;
 }
 /* The weight of light that a ray collects where a flame sample could have found it. */
 LV_FN float lv_flame_weight(const LvField *f, const LvWalk *w, float k, float pf, float r) {
-    if (!(pf > 0.0f) || !f->dens || w->c.brick == TVDB_BRICKS_NONE) return 1.0f;
+    if (!(pf > 0.0f) || !f->dens) return 1.0f;
     int i[3];
     for (int a = 0; a < 3; a++) {
         const int x = (int)((w->o[a] + r * w->d[a] - (float)w->c.lo[a]) * 0.125f * (float)f->cells);
         i[a] = x < 0 ? 0 : x >= f->cells ? f->cells - 1 : x;
     }
-    const float q = pf * f->dens[lv_cell(f, w->c.brick, i)] * r * r / k;
+    const float q = pf * lv_flame_density(f, w->c.lo, i) * r * r / k;
     return 1.0f / (1.0f + q * q);
 }
 
@@ -384,7 +394,7 @@ LV_FN int lv_flame_sample(const LvScene *s, const LvLanes *L, const float nm[3],
     }
     if (!(k > 0.0f) || !(e[0] + e[1] + e[2] > 0.0f)) return 0;
     for (int j = 0; j < 3; j++) e[j] /= k;
-    *pdf = f->dens[lv_cell(f, w.brick, i)] * d2 / k;
+    *pdf = lv_flame_density(f, c->lo, i) * d2 / k;
     return *pdf > 0.0f;
 }
 
