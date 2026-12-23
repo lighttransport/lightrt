@@ -1084,6 +1084,7 @@ int main(int argc, char **argv) {
     }
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0, caustics = 0;
+    float gather = 2.0f;
     const char *mtlx = NULL, *envfile = NULL, *rgbref = NULL;
     Opts o = {640, 400, 16, 8, 1u, 1.0f, 0.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
@@ -1101,6 +1102,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mipmaps")) mipmaps = 1;
         else if (!strcmp(a, "--clamp") && more) o.clamp = (float)atof(argv[++i]);
         else if (!strcmp(a, "--caustics") && more) caustics = atoi(argv[++i]);
+        else if (!strcmp(a, "--caustic-blur") && more) gather = (float)atof(argv[++i]);
         else if (!strcmp(a, "--out") && more) outp = argv[++i];
         else if (!strcmp(a, "--check-uniform")) check = 1;
         else if (!strcmp(a, "--check-sunsky")) check = 2;
@@ -1118,7 +1120,7 @@ int main(int argc, char **argv) {
                 "       spectral_pt scene.glb|.gltf|.obj --mtlx materials.mtlx ...\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--clamp V] [--caustics K] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
+                "       [--clamp V] [--caustics K] [--caustic-blur PIXELS] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
                 "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb|--check-lobes\n"
@@ -1167,6 +1169,7 @@ int main(int argc, char **argv) {
                        scene.sun.data ? ", sun" : "");
     }
     scene.caustics = caustics;
+    scene.gather = gather > 0.0f ? gather : 0.0f;
     SptRenderer *rr = NULL;
     if (!strcmp(backend, "cpu")) rr = spt_renderer_host(spt_tracer_cpu(&scene));
     else if (!strcmp(backend, "cuda")) rr = spt_renderer_cuda(&scene);
@@ -1185,7 +1188,7 @@ int main(int argc, char **argv) {
         kh.k.cone_b = 1.0f / sqrtf((float)o.spp);
         kh.k.cone_px = 2.0f * kh.k.cam.tan_h / (float)o.h * kh.k.cone_b;
     }
-    if (caustics > 0 && !kh.k.caustics) printf("--caustics: no thick glass, or no lamp or sun: nothing to do\n");
+    if (caustics > 0 && !kh.k.caustics) printf("--caustics: no thick glass or mirror, or no lamp or sun: nothing to do\n");
     printf("scene: %zu triangles, %zu materials, %zu emissive triangles; backend %s (%s)\n",
            scene.ntris, scene.nmats, scene.nlights, backend, rr->name);
 

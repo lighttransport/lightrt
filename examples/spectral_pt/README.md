@@ -341,20 +341,32 @@ material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
 
 ### Caustics
 
-`--caustics K` sends K particles per pixel from the lamps and the
-sun through thick glass, and connects every surface they reach to the camera
+`--caustics K` sends K particles per pixel from the lamps and the sun at thick
+glass and mirrors, and connects every surface they reach to the camera
 (`spt_light.h`). Each light path is drawn from one end only: the camera leaves
-out exactly those that the particles draw, so the image has the same mean with
-any K. Off by default.
+out exactly those that the particles draw. Off by default.
 
-K = 1 to 4 costs about nothing in the test scene below; use K near a quarter of
-`--spp` when the caustic matters most. In a scene with a 1 cm lamp above a glass
-ball and block, 512 samples and K = 16 lower the noise of the brightest 8×8
-block from 28.7 % to 5.1 %; that would take about 30 times the samples.
+A caustic seen through thick glass or in a mirror cannot be connected to the camera.
+There the camera's path stops at the first ordinary surface, and
+collects the particles that land around that point. `--caustic-blur PIXELS` (default 2)
+is the radius of that disc at K = 16; it shrinks with K^(-1/6). This part, and only
+this, is slightly blurred, and dimmer along edges, where the disc hangs over; what the
+camera sees directly stays sharp and unbiased. `--caustic-blur 0` turns it off: then
+such caustics, and light from mirrors, stay with the camera and are noisy.
+
+A mirror is a metal of `lb_metalness` 1, or a clear thin wall, with a roughness below
+0.15, and if it has a coat, one as smooth. These values must not come from a texture.
+
+In a scene with a 1 cm lamp above a glass ball and block, 512 samples and K = 16
+lower the noise of the brightest 8×8 block from 28.7 % to 5.1 %. In a scene of 400×300
+pixels with a mirror and a pane, K = 16 adds 13 % to the time of 512 samples, and
+K = 128 adds 77 % (Vulkan). Use K near a quarter of `--spp` when the caustic matters most.
 
 These stay with the camera, as noisy as before:
 
-- a caustic seen through thick glass or in a mirror, and all light on glass itself,
+- the lamp's own reflection on glass and mirrors,
+- light from polished surfaces that are no mirrors as defined above, such as a coated or
+  plastic floor, or a mirror with a textured roughness,
 - light that meets skin on its way,
 - lamps whose emission comes from a material graph,
 - skies, which need no particles.
@@ -763,12 +775,16 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     parts (mean within 0.4 %, 8×8 blocks within 2 %). CUDA and Vulkan match the CPU on
     hair and on a mix with glass (rel RMSE < 1e-2).
 28. Caustics: `scripts/check_caustics.py` compares `--caustics` with path tracing
-    over several seeds in five scenes, three of them lit through a glass slab, so
-    that path tracing converges as well: same mean within four standard errors
-    + 0.1 %, and no 8×8 blocks that stand out. CUDA and Vulkan match the CPU. It
-    reports a missing shading-normal factor, a reflection counted at both ends, a
-    wrong density and a lamp counted at both ends. It misses a coat whose two
-    directions are swapped, which changes one scene by 0.6 %.
+    over several seeds in eight scenes, most of them built so that path tracing
+    converges as well: same mean within four standard errors + 0.1 %, and no 8×8 blocks
+    that stand out. CUDA and Vulkan match the CPU. One scene is lit through a
+    coated slab at a grazing angle, one by a mirror alone, and one shows the caustic
+    in a mirror and through a pane, with dispersive glass and a diffracting metal.
+    It reports a missing shading-normal factor, a reflection counted at both ends, a
+    wrong density, a lamp counted at both ends, a coat whose two directions are
+    swapped, a view path without its colour, and wrong weights where a wavelength or a
+    mirror lobe was drawn. It misses a grid that does not tell two cells with the same
+    slot apart, which is too rare to show.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

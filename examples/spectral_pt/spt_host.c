@@ -83,15 +83,34 @@ void spt_aniso_table(float *e) {
     }
 }
 
-/* spt_light.h: list the thick glass triangles, if a lamp or the sun can light them. 0: out of memory. */
+/* SPT_GF_MIRROR: the parameters that decide are the same all over the surface */
+static int is_mirror(const SptMaterial *m) {
+    if (!m->has_lb || m->sss || (m->g_flags & SPT_GF_LOBE)) return 0;
+    const float *t = m->code ? m->rec0 : m->lb;
+    const int thin = m->code && (m->g_flags & SPT_GF_GLASS) && (m->g_flags & SPT_GF_THIN);
+    const uint32_t slot[5] = {SPT_LB_METAL, SPT_LB_ROUGH, SPT_LB_COAT, SPT_LB_COAT_ROUGH, SPT_GR_TRANS};
+    for (size_t q = 0; m->code && q < 4 * m->ncode; q += 4) {
+        const uint32_t *c = m->code + q;
+        for (int j = 0; (c[0] & 255u) == SPT_G_OUT && j < 5; j++)
+            if (slot[j] >= c[3] && slot[j] < c[3] + (c[0] >> 16)) return 0;
+    }
+    return (t[SPT_LB_METAL] >= 1.0f || (thin && t[SPT_GR_TRANS] >= 1.0f)) && t[SPT_LB_ROUGH] < 0.15f &&
+           (!(t[SPT_LB_COAT] > 0.0f) || t[SPT_LB_COAT_ROUGH] < 0.15f);
+}
+
+/* spt_light.h: list the triangles of thick glass and of mirrors, if a lamp or the sun can light them. 0: out of memory. */
 static int host_caustics(SptKHost *o, const SptScene *s) {
     SptKScene *k = &o->k;
     size_t nc = 0;
     int lamps = s->sun.data != NULL;
     for (size_t i = 0; i < s->nlights; i++) lamps |= !(s->mats[s->mat[s->light_tris[i]]].g_flags & SPT_GF_EMIT);
-#define CASTS(t) (s->mats[s->mat[t]].code && (s->mats[s->mat[t]].g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS)
+    if (!lamps || s->caustics <= 0) return 1;
+    if (s->gather > 0.0f)
+        for (size_t i = 0; i < s->nmats; i++) if (is_mirror(&s->mats[i])) o->mats[i].g_flags |= SPT_GF_MIRROR;
+#define CASTS(t) ((o->mats[s->mat[t]].g_flags & SPT_GF_MIRROR) || \
+                  (s->mats[s->mat[t]].code && (s->mats[s->mat[t]].g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS))
     for (size_t t = 0; t < s->ntris; t++) nc += CASTS(t);
-    if (!nc || !lamps || s->caustics <= 0) return 1;
+    if (!nc) return 1;
     o->cast_tris = (uint32_t *)malloc((s->nlights + nc) * sizeof(uint32_t));
     o->cast_cdf = (float *)malloc((s->nlights + nc) * sizeof(float));
     if (!o->cast_tris || !o->cast_cdf) return 0;
@@ -125,6 +144,9 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     k->cast_area = (float)total;
     k->far = 4e5f * k->eps; /* eps is 1e-5 of the largest coordinate */
     k->caustics = (uint32_t)s->caustics;
+    /* the radius shrinks with the particles, so that the blur goes to zero */
+    k->gather = s->gather * 2.0f * k->cam.tan_h / (float)k->h * powf(16.0f / (float)k->caustics, 1.0f / 6.0f);
+    for (k->gridn = 1u; k->gridn <= k->w * k->h / 2u;) k->gridn *= 2u;
     return 1;
 }
 
@@ -409,23 +431,38 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     }
     if (ok && kk.caustics) { /* spt_light.h */
         kk.cone_px = 0.0f; /* a particle has no footprint */
-#pragma omp parallel for
-        for (long i = 0; i < (long)N; i++) spt_k_light_start(&kk, (uint32_t)i, P, rays, S);
+        spt_light_iteration(&kk, 0u);
+        if (kk.gather > 0.0f) {
+            kk.views = (SptView *)malloc((size_t)N * sizeof(SptView));
+            kk.grid = (uint32_t *)malloc(((size_t)kk.gridn + 1u) * sizeof(uint32_t));
+            ok = kk.views && kk.grid;
+        }
     }
-    for (long alive = kk.caustics != 0u; ok && alive;) {
+    /* each iteration: view paths, if any, then particles */
+    for (uint32_t step = kk.gather > 0.0f ? 0u : 1u; ok && kk.caustics && step < 2u * kk.iters; step++) {
+      spt_light_iteration(&kk, step / 2u);
+#pragma omp parallel for
+      for (long i = 0; i < (long)N; i++)
+          if (step & 1u) spt_k_light_start(&kk, (uint32_t)i, P, rays, S);
+          else spt_k_view_start(&kk, (uint32_t)i, P, rays, S);
+      for (long alive = 1; alive;) {
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
 #pragma omp parallel for schedule(dynamic, 1024)
         for (long i = 0; i < (long)N; i++) {
             if (kk.prog) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
-            spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S);
+            spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
         }
         tr->occluded(tr, (const lrt_ray *)srays, occ, N);
         alive = 0;
 #pragma omp parallel for reduction(+ : alive)
         for (long i = 0; i < (long)N; i++)
             alive += spt_k_light_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
+      }
+      if (step & 1u) continue;
+#pragma omp parallel for
+      for (long i = 0; i < (long)N; i++) spt_k_view_insert(&kk, (uint32_t)i);
     }
-    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec);
+    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(kk.grid);
     return ok;
 }
 

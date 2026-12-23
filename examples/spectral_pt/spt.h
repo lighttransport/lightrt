@@ -68,6 +68,7 @@ typedef struct SptScene {
     float sun_dir[3];       /* unit, towards the sun */
     float sun_half_angle;   /* radians */
     int caustics;           /* particles per pixel, spt_light.h; ignored without thick glass and a lamp or sun */
+    float gather;           /* with caustics: the blur in pixels of those seen in glass and mirrors, 0 = none gathered */
 } SptScene;
 
 typedef struct SptCamera {

@@ -82,8 +82,10 @@ typedef struct SptHit { float t, u, v; uint32_t prim_id; } SptHit;    /* == lrt_
 
 /* SptPath.mirror: the last bounce was a diffracting surface's delta lobe or glass that light
  * sampling cannot evaluate; with caustics also: a path from the lamps could end at the first
- * vertex (and has met no skin since), and the last vertex was thick glass */
-enum { SPT_VIA_MIRROR = 1, SPT_VIA_OPEN = 2, SPT_VIA_GLASS = 4, SPT_VIA_CAUSTIC = 6 };
+ * vertex (and has met no skin since), and the last vertex casts caustics: thick glass, and with
+ * SptKScene.gather mirrors (SPT_GF_MIRROR). PEND: no first vertex yet, only casters and mirror
+ * lobes (with gather) */
+enum { SPT_VIA_MIRROR = 1, SPT_VIA_OPEN = 2, SPT_VIA_GLASS = 4, SPT_VIA_CAUSTIC = 6, SPT_VIA_PEND = 8 };
 
 typedef struct SptPath {
     float T[SPT_NLAMBDA];
@@ -98,8 +100,17 @@ typedef struct SptPath {
     uint32_t mono;   /* 1 once a dispersive surface has left only lane 0 */
     float cone;      /* --mipmaps: width of the path's cone at the ray's origin */
     float sigma[3];  /* absorption per unit length at lanes 0-2, inside glass */
-    uint32_t pad2;
+    float dist;      /* spt_light.h: length of a view path */
 } SptPath; /* 20 words */
+
+/* spt_light.h: where a pixel's view path ended, for particles that land within r */
+typedef struct SptView {
+    float p[3], r, dir[3];
+    uint32_t next; /* in its cell of the grid */
+    float T[3];
+    uint32_t info; /* 0: none, else 2^31 | vertices before it << 1 | mono */
+    float ng[3], pad;
+} SptView; /* 16 words */
 
 typedef struct SptShadow {
     float L[SPT_NLAMBDA];
@@ -172,10 +183,17 @@ typedef struct SptKScene {
     uint32_t lb;     /* a material has lb != 0: three wavelengths per path */
     uint32_t glass;  /* a material has SPT_GF_GLASS or SPT_GF_LOBE */
     uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
-    /* spt_light.h: particles per pixel (0: off), the thick glass triangles after the lights in
+    /* spt_light.h: particles per pixel (0: off), the casters' triangles after the lights in
      * light_tris and light_cdf, their area, and a distance that leaves the scene */
     uint32_t caustics, ncast;
     float cast_area, far;
+    float gather;           /* radius of a view point per unit of path length, 0: none */
+    uint32_t iter, iters;   /* now, and in all */
+    uint32_t per, extra;    /* an iteration's particles: per for every pixel, and one more for the first extra */
+    float hero, perpix;     /* the iteration's wavelengths; particles per pixel over all iterations */
+    SptView *views;         /* one per pixel */
+    uint32_t *grid;         /* bits of the largest r, then gridn heads of lists of views; gridn: a power of 2 */
+    uint32_t gridn;
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
@@ -1313,8 +1331,13 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const int thin = lobe ? lobe[SPT_GR_LOBE] == SPT_LOBE_TRANSLUCENT || lobe[SPT_GR_LOBE] == SPT_LOBE_HAIR : glass && (m->g_flags & SPT_GF_THIN);
     const int thick = glass && !lobe && !thin && (m->g_flags & SPT_GF_GLASS);
     const int inside = thick && cos_front < 0.0f;
-    /* open: neither thick glass, skin nor (below) a mirror at the first vertex, no skin since */
-    const uint32_t open = !s->caustics || exiting || ggx || (depth == 0u ? thick : !(mirror & SPT_VIA_OPEN)) ? 0u : SPT_VIA_OPEN;
+    /* open: the path has had a vertex that is neither thick glass, a mirror, skin nor (below) left
+     * by a mirror lobe, only such ones before it (without gather: none), and no skin since */
+    const uint32_t was_open = s->caustics && !exiting && !ggx ? mirror & SPT_VIA_OPEN : 0u;
+    const uint32_t pend = s->caustics && !exiting && !ggx && !was_open && (depth == 0u || (mirror & SPT_VIA_PEND));
+    const int spec = thick || (is_lb && (m->g_flags & SPT_GF_MIRROR));
+    const uint32_t open = was_open || (pend && !spec) ? SPT_VIA_OPEN : 0u;
+    const uint32_t stay = was_open ? SPT_VIA_OPEN : pend && s->gather > 0.0f ? SPT_VIA_PEND : 0u; /* left by a mirror lobe */
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
         const float *t = g ? g : s->tex + m->lb;
@@ -1463,9 +1486,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             sr->tmax += 2.0f * s->eps * sg;
         }
     }
-    /* a lamp or the sun reflected in thick glass: spt_light.h draws it, except at the last
+    /* a lamp or the sun reflected in thick glass or a mirror: spt_light.h draws it, except at the last
      * vertex, where the path could not have gone on to the lamp */
-    if (thick && open && d1 < s->max_depth && sh->valid && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light))) sh->valid = 0u;
+    if (spec && open && d1 < s->max_depth && sh->valid && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light))) sh->valid = 0u;
     if (with_lb == 2 && sh->valid)
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * sr->tmax);
 
@@ -1509,7 +1532,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = b.delta ? 0.0f : b.pdf;
-        p->mirror = (b.delta ? SPT_VIA_MIRROR : 0u) | open | (thick ? SPT_VIA_GLASS : 0u);
+        p->mirror = (b.delta ? SPT_VIA_MIRROR : 0u) | (spec ? stay | SPT_VIA_GLASS : open);
         for (int j = 0; j < 3; j++) p->T[j] *= b.weight[j];
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
             (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {
@@ -1541,7 +1564,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (kind == 0 || !(spt_dot(wi, n) > 0.0f)) { p->alive = 0u; spt_inert(r); return; }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = pdf;
-        p->mirror = kind == 2 ? SPT_VIA_MIRROR | (depth ? open : 0u) : open;
+        p->mirror = kind == 2 ? SPT_VIA_MIRROR | stay : spec ? stay | SPT_VIA_GLASS : open;
         for (int j = 0; j < 3; j++) p->T[j] *= weight[j];
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
             (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {

@@ -15,7 +15,7 @@
 #include "vk/spt_shade_glass.spv.h"
 #include "vk/spt_graph.spv.h"
 
-#define SHADE_BINDINGS 13
+#define SHADE_BINDINGS 15
 #define GRAPH_BINDINGS 9
 #define SU_HEAD 33
 
@@ -24,8 +24,10 @@ typedef struct ShadePush {
     float eps;
     float eye[3], fwd[3], right[3], up[3];
     float tan_h, tan_w;
+    uint32_t iter, per, extra, gridn;
+    float hero, perpix, gather;
 } ShadePush;
-_Static_assert(sizeof(ShadePush) == 92, "push layout must match spt_shade.comp");
+_Static_assert(sizeof(ShadePush) == 120, "push layout must match spt_shade.comp");
 
 typedef struct {
     SptRenderer base;
@@ -178,11 +180,12 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     ok = pack_scene(kh, &sf, &nf, &su, &nu);
 
     enum { B_NODES, B_BLOCKS, B_WV, B_SF, B_SU, B_PATHS, B_RAYS, B_HITS, B_SRAYS,
-           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_REC, B_TEXELS, B_COUNT };
+           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_REC, B_TEXELS, B_VIEWS, B_GRID, B_COUNT };
     vk_buffer b[B_COUNT];
     memset(b, 0, sizeof b);
     size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
     size_t blocks_bytes = (size_t)h->block_count * h->block_stride;
+    const int gather = kh->k.caustics && kh->k.gather > 0.0f;
     VkDeviceSize sizes[B_COUNT] = {
         nodes_bytes ? nodes_bytes : 4u, blocks_bytes, nwv ? (VkDeviceSize)nwv * 36u : 4u,
         nf * sizeof(float), nu * sizeof(uint32_t),
@@ -191,7 +194,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * sizeof(SptShadow), (VkDeviceSize)N * sizeof(SptHit),
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
         (VkDeviceSize)N * sizeof(int32_t), 4u,
-        kh->nprog ? (VkDeviceSize)N * SPT_GR_N * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u};
+        kh->nprog ? (VkDeviceSize)N * SPT_GR_N * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u,
+        gather ? (VkDeviceSize)N * sizeof(SptView) : 4u, gather ? (VkDeviceSize)(1u + kh->k.gridn) * 4u : 4u};
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
      * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
@@ -234,7 +238,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         vk_buffer ob[5] = {b[B_NODES], b[B_BLOCKS], b[B_SRAYS], b[B_OCC], b[B_WV]};
         vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
                                         b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
-                                        b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC]};
+                                        b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC], b[B_VIEWS], b[B_GRID]};
         vk_buffer gb[GRAPH_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS], b[B_TEXELS], b[B_REC],
                                         b[B_SRAYS], b[B_SHADOWS]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
@@ -281,7 +285,11 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     sp.spp = (uint32_t)spp;
     sp.max_depth = (uint32_t)depth;
     sp.write_pm = prim_mat != NULL;
-    int light = 0; /* 1: the particles of spt_light.h, after the camera paths */
+    int light = 0; /* 1: spt_light.h, after the camera paths: view paths at even steps, particles at odd ones */
+    uint32_t step = 0;
+    SptKScene kl = kh->k;
+    sp.gridn = kl.gridn;
+    sp.gather = kl.caustics ? kl.gather : 0.0f;
     const vk_pipeline *shade = &v->shade[0], *lb = &v->lb[0], *glass = &v->glass[0];
     for (int chunk = 0; ok; chunk++) {
         VkCommandBuffer cb = vk_cmd_begin(e);
@@ -296,17 +304,25 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, NULL, 0, NULL);
         if (chunk == 0) {
-            sp.mode = 0;
-            record(cb, shade, set_shade, &sp, sizeof sp, G, 0);
+            if (light) {
+                if (step & 1u && kl.gather > 0.0f) {
+                    sp.mode = 5; /* the grid of the view paths just ended */
+                    record(cb, shade, set_shade, &sp, sizeof sp, G, 0);
+                }
+                spt_light_iteration(&kl, step / 2u);
+                sp.iter = kl.iter; sp.per = kl.per; sp.extra = kl.extra; sp.hero = kl.hero; sp.perpix = kl.perpix;
+            }
+            sp.mode = light && !(step & 1u) ? 4 : 0;
+            record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
         }
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
-            /* Each LightBSDF shader takes its own hits, so the two need no barrier between
-             * them; the base takes the rest and writes what they test, so it waits for both. */
+            /* Each LightBSDF shader takes its own hits, but particles of both add to the same
+             * pixels, and view paths to the grid. The base takes the rest and writes what they test. */
             sp.mode = 1;
             if (lb->valid) record(cb, lb, set_shade, &sp, sizeof sp, G, 1);
-            if (glass->valid) record(cb, glass, set_shade, &sp, sizeof sp, G, !lb->valid);
+            if (glass->valid) record(cb, glass, set_shade, &sp, sizeof sp, G, 1);
             record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
             if (kh->k.emit && !light) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
@@ -316,9 +332,13 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         uint32_t alive = 0;
         ok = vk_cmd_end_submit(e, cb) && read_device(e, &b[B_ALIVE], &alive, sizeof alive);
         if (alive || !ok) continue;
-        if (light || !kh->k.caustics || !v->shade[1].valid) break;
-        light = 1;
-        shade++, lb++, glass++;
+        if (!kh->k.caustics || !v->shade[1].valid) break;
+        if (!light) {
+            light = 1;
+            shade++, lb++, glass++;
+            step = kl.gather > 0.0f ? 0u : 1u;
+            if (!step && chunk_n > 8) chunk_n = 8; /* many short runs */
+        } else if (++step >= 2u * kl.iters) break;
         chunk = -1; /* start the particles */
     }
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
@@ -404,7 +424,7 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
         if (s->mats[i].code && spec_data[0] < 2) spec_data[0] = special ? 2 : 1;
     }
     spec_data[1] = lb != 0;
-    spec_data[2] = s->caustics > 0 && (lb & 2);
+    spec_data[2] = s->caustics > 0 && lb;
     const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
     const VkSpecializationInfo spec = {4, entries, sizeof spec_data, spec_data};
     int ok = v != NULL;

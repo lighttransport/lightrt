@@ -3,9 +3,13 @@
 
 Both draw the same paths, some of them from the other end, so the images must agree within
 their noise. The same seed gives both the same camera paths, and what is left of the
-difference is the paths that changed ends. In the scenes "lens", "wedge" and "graph" a glass
+difference is the paths that changed ends. In the scenes "lens", "wedge", "side" and "graph" a glass
 slab lies between a large lamp and everything else, so every path to the lamp changes ends
-and path tracing converges as well; "plain" has more kinds of surfaces and a sun, but is
+and path tracing converges as well. In "side" the light grazes a coated slab and leaves it
+steeply, so that what the coat passes does not cancel between the two faces. "seen" shows
+the same light in a mirror and through a glass pane only, partly on a diffracting metal, and all its
+glass is dispersive; it uses --caustic-blur 1, for two pixels of this small image are wide. In "cast" the lamp shines
+up at a mirror, which alone lights the rest. "plain" has more kinds of surfaces and a sun, but is
 noisy. For each scene:
 
   bias    per 8x8-pixel block over several seeds: mean squared t value below 2.5, with 0.5 % of
@@ -31,6 +35,7 @@ from spectral_exr import blocks
 W, H, SEEDS = 64, 48, 8
 SUN = "sun_constant 380 400 8 8\nsun_dir 0.3 1 0.2\nsun_half_angle 0.2\n"
 GLASS = "Kd 1 1 1\nlb_ior 1.5\nlb_transmission 1\n"
+BK7 = "lb_ior_sellmeier 1.03961212 0.231792344 1.01046945 0.00600069867 0.0200179144 103.560653\n"
 MTL = {
     "matte": "Kd 0.7 0.7 0.7\n",
     "metal": "Kd 0.8 0.7 0.6\nlb_metalness 1\nlb_roughness 0.5\nlb_coat 1\nlb_coat_roughness 0.4\n",
@@ -38,9 +43,15 @@ MTL = {
     "skin": "sss_sigma_a_spectral 380 200 2 1.5 1\nsss_sigma_s_spectral 380 200 30 25 20\nNi 1.4\n",
     "ball": GLASS + "lb_roughness 0.15\n",
     "block": GLASS + "lb_roughness 0.3\nlb_transmission_color 0.4 0.8 0.6\nlb_transmission_depth 0.4\nlb_coat 1\nlb_coat_roughness 0.3\n",
-    "prism": GLASS + "lb_roughness 0.1\nlb_ior_sellmeier 1.03961212 0.231792344 1.01046945 0.00600069867 0.0200179144 103.560653\n",
+    "prism": GLASS + "lb_roughness 0.1\n" + BK7,
     "lens": GLASS + "lb_roughness 0.3\n",
     "wedge": GLASS + "lb_roughness 0.2\nlb_ior 1.7\nlb_transmission_color 0.4 0.8 0.6\nlb_transmission_depth 1\nlb_coat 1\nlb_coat_roughness 0.5\nlb_coat_ior 2\n",
+    "side": GLASS + "lb_roughness 0.7\nlb_coat 1\nlb_coat_roughness 0.5\nlb_coat_ior 2.4\n",
+    "mirror": "Kd 0.9 0.8 0.7\nlb_metalness 1\nlb_roughness 0.05\n",
+    "gloss": "Kd 0.9 0.8 0.7\nlb_metalness 1\nlb_roughness 0.14\n",
+    "pane": GLASS + "lb_roughness 0.1\nlb_transmission_color 0.8 0.6 0.5\nlb_transmission_depth 0.3\n" + BK7,
+    "seen": GLASS + "lb_roughness 0.3\n" + BK7,
+    "etched": "Kd 0.8 0.7 0.6\nlb_metalness 1\nlb_roughness 0.3\nlb_wave 1\nlb_wave_height 60\nlb_wave_length 1500\n",
     "lamp": "Kd 0 0 0\nKe 6 6 6\n",
     "small": "Kd 0 0 0\nKe 1500 1500 1500\n",
 }
@@ -165,14 +176,23 @@ def build(name, d):
         s.sphere("ball", (0, .5, 0), .4)
         s.write(d, "env_constant 380 400 0.01 0.01\n", False)
     elif name != "plain":
-        floor(s, ["fur", "steel", "mixed", "bumped"] if graph else ["matte", "metal", "sheet", "matte"])
+        floor(s, ["fur", "steel", "mixed", "bumped"] if graph else ["matte", "etched" if name == "seen" else "metal", "sheet", "matte"])
         if graph:
             lamp(s, "lamp", -1.2, 1.2)
             lamp(s, "glow", 1.2, 1.2)
             s.slab("bumped", lambda x: 1.5, 0)
         else:
-            lamp(s, "lamp", 0, 2.5)
-            s.slab(name, (lambda x: 1.5) if name == "lens" else (lambda x: 1.55 + 0.12 * x), 0.2 if name == "lens" else 0)
+            if name == "cast":
+                s.quad("lamp", [(1.5, 1.2, 1.5), (3, 1.2, 1.5), (3, 1.2, -1.5), (1.5, 1.2, -1.5)])
+                s.quad("gloss", [(-3, 4.2, -3), (3, 1.8, -3), (3, 1.8, 3), (-3, 4.2, 3)])
+            elif name == "side":
+                s.quad("lamp", [(-2.9, 1.6, 2.9), (-2.9, 1.6, -2.9), (-2.9, 2.8, -2.9), (-2.9, 2.8, 2.9)])
+            else:
+                lamp(s, "lamp", 0, 2.5)
+            if name == "seen":
+                s.quad("mirror", [(-2, 0, -1), (0, 0, -1), (0, 1.1, -1), (-2, 1.1, -1)])
+                s.box("pane", (0.02, 0.02, 1.0), (1.5, 1.1, 1.2))
+            if name != "cast": s.slab(name, (lambda x: 1.5) if name != "wedge" else (lambda x: 1.55 + 0.12 * x), 0.2 if name in ("lens", "seen") else 0)
         s.write(d, "env_constant 380 400 0 0\n", graph, (0, 1.05, 2.4))
     else:
         floor(s, ["matte", "metal", "sheet", "matte"])
@@ -202,6 +222,7 @@ def main():
     def render(d, backend, k, seed, spp, tag):
         r = subprocess.run([str(a.bin), str(d / "s.obj"), *(["--mtlx", str(d / "s.mtlx")] if (d / "s.mtlx").exists() else []),
                             "--backend", backend, "--w", str(W), "--h", str(H), "--spp", str(spp), "--depth", "10", "--caustics", str(k),
+                            *(["--caustic-blur", "1"] if d.name == "seen" else []),
                             "--seed", str(seed), "--out", str(d / tag)], capture_output=True, text=True)
         if r.returncode or "nothing to do" in r.stdout:
             sys.exit(f"{d.name} {backend}: {r.stdout}{r.stderr}")
@@ -209,7 +230,7 @@ def main():
         return [sum(q[i:i + 8]) / 8 for i in range(0, len(q), 8)]
 
     bad = 0
-    for name in ("lens", "wedge", "graph", "plain", "small"):
+    for name in ("lens", "wedge", "side", "seen", "cast", "graph", "plain", "small"):
         if a.only not in (None, name):
             continue
         d = a.out / name

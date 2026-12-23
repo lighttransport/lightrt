@@ -21,7 +21,8 @@
 //              end paths at max_depth, start the pixel's next sample (path
 //              regeneration)
 //   3 resolve, and count the pixels still tracing in Count
-// With LIGHT, 0-3 are the same for the particles of spt_light.h.
+// With LIGHT, 0-3 are the same for the particles of spt_light.h, 4 starts its view paths
+// (then 1-3) and 5 sorts their ends into a grid.
 // Traversal between the stages is LightRT's trace_bvh.comp on the same buffers.
 //
 layout(local_size_x = 64) in;
@@ -36,7 +37,7 @@ const float PI = 3.14159265358979;
 const uint NO_HIT = 0xFFFFFFFFu;
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
-              uint depth; uint mirror; uint mono; float cone; vec4 sigma; };
+              uint depth; uint mirror; uint mono; float cone; vec4 sigma; }; // sigma.w: SptPath.dist
 struct Shadow { vec4 L; uint valid; uint light; uint b1; uint b2; };
 
 // Scene data, packed: SF holds every float array, SU every uint array; the
@@ -87,12 +88,16 @@ layout(std430, binding = 9) buffer Bands { float bands[]; };
 layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
 layout(std430, binding = 11) buffer Count { uint count_alive; };
 
+struct View { vec3 p; float r; vec3 dir; uint next; vec3 T; uint info; vec3 ng; float pad; }; // SptView
+layout(std430, binding = 13) buffer Views { View views[]; };
+layout(std430, binding = 14) buffer Grid { uint grid[]; };
+
 layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program, 2: and one is glass
 #define GLASS (GRAPH == 2u)
 layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
 layout(constant_id = 2) const uint CAUSTIC = 0u; // the scene may have caustics to leave to the particles
 layout(constant_id = 3) const uint LIGHT = 0u;   // 1: shade particles
-const uint VIA_MIRROR = 1u, VIA_OPEN = 2u, VIA_GLASS = 4u, VIA_CAUSTIC = 6u; // SPT_VIA_*
+const uint VIA_MIRROR = 1u, VIA_OPEN = 2u, VIA_GLASS = 4u, VIA_CAUSTIC = 6u, VIA_PEND = 8u; // SPT_VIA_*
 #ifdef SPT_LB
 const uint LB = 1u;
 #else
@@ -105,6 +110,8 @@ layout(push_constant) uniform PC {
     float eye_x, eye_y, eye_z, fwd_x, fwd_y, fwd_z;
     float right_x, right_y, right_z, up_x, up_y, up_z;
     float tan_h, tan_w;
+    uint iter, per, extra, gridn; // spt_light_iteration
+    float hero, perpix, gather;
 } pc;
 
 uint hash4(uint a, uint b, uint c, uint d) {
@@ -1017,7 +1024,11 @@ void shade(uint i) {
 #else
     const bool thin = false, thick = false;
 #endif
-    const uint open = leave && (depth == 0u ? !thick : (mirror & VIA_OPEN) != 0u) ? VIA_OPEN : 0u;
+    const bool spec = thick || (mats(mb + 23u) & SPT_GF_MIRROR) != 0u;
+    const uint was_open = leave && !exiting && !ggx ? mirror & VIA_OPEN : 0u;
+    const bool pend = leave && !exiting && !ggx && was_open == 0u && (depth == 0u || (mirror & VIA_PEND) != 0u);
+    const uint open = was_open != 0u || (pend && !spec) ? VIA_OPEN : 0u;
+    const uint stay = was_open != 0u ? VIA_OPEN : pend && pc.gather > 0.0 ? VIA_PEND : 0u;
     {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
             g_rec = i * SPT_GR_N;
@@ -1151,9 +1162,9 @@ void shade(uint i) {
         }
     }
 #endif
-#if defined(SPT_LB) && SPT_LB == 2
-    // a lamp or the sun reflected in thick glass: the particles draw it, except at the last vertex
-    if (thick && open != 0u && d1 < pc.max_depth && (nee_pdf == 0.0 || (sr[7] < 1e30 && S[i].light == 0u))) S[i].valid = 0u;
+#ifdef SPT_LB
+    // a lamp or the sun reflected in thick glass or a mirror: the particles draw it, except at the last vertex
+    if (spec && open != 0u && d1 < pc.max_depth && (nee_pdf == 0.0 || (sr[7] < 1e30 && S[i].light == 0u))) S[i].valid = 0u;
 #endif
     if (GLASS && S[i].valid != 0u)
         for (int j = 0; j < 3; j++) if (P[i].sigma[j] > 0.0) S[i].L[j] *= exp(-P[i].sigma[j] * sr[7]);
@@ -1200,7 +1211,7 @@ void shade(uint i) {
         set_ray(lr, org, wi, 0.0, 1e30);
         store_ray(i, lr);
         P[i].pdf_bsdf = delta ? 0.0 : lpdf;
-        P[i].mirror = (delta ? VIA_MIRROR : 0u) | open | (thick ? VIA_GLASS : 0u);
+        P[i].mirror = (delta ? VIA_MIRROR : 0u) | (spec ? stay | VIA_GLASS : open);
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
         if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
@@ -1235,7 +1246,7 @@ void shade(uint i) {
         set_ray(lr, org, wi, 0.0, 1e30);
         store_ray(i, lr);
         P[i].pdf_bsdf = lpdf;
-        P[i].mirror = kind == 2u ? VIA_MIRROR | (depth != 0u ? open : 0u) : open;
+        P[i].mirror = kind == 2u ? VIA_MIRROR | stay : spec ? stay | VIA_GLASS : open;
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
         if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
@@ -1257,7 +1268,7 @@ void shade(uint i) {
     store_ray(i, nr);
     float pdf = lz / PI;
     P[i].pdf_bsdf = pdf;
-    if (leave && !exiting && (depth == 0u || (mirror & VIA_OPEN) != 0u)) P[i].mirror = VIA_OPEN;
+    if (leave && !exiting && (depth == 0u || (mirror & (VIA_OPEN | VIA_PEND)) != 0u)) P[i].mirror = VIA_OPEN;
     T *= kd * (exiting ? exit_lobe(mx, lz) : 1.0);
     uint alive = 1u;
     if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) alive = 0u;
@@ -1290,7 +1301,16 @@ void main() {
     else shade(i);
 #else
     if (LIGHT != 0u) {
-        if (pc.mode == 0u) { P[i].sample_ = 0x80000000u; light_start(i); }
+        if (pc.mode == 0u) {
+            S[i].valid = 0u;
+            P[i].alive = 0u;
+            inert_ray(i);
+            if (i >= pc.extra && pc.per == 0u) return;
+            P[i].sample_ = LIGHT_PASS | pc.iter * (pc.per + 1u);
+            light_start(i);
+        }
+        else if (pc.mode == 4u) view_start(i);
+        else if (pc.mode == 5u) view_insert(i);
         else if (pc.mode == 1u) light_shade(i);
         else light_resolve(i);
     }
