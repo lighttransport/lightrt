@@ -89,7 +89,20 @@ int vdb_option(int argc, char **argv, int i, VdbSpec *specs, int *n) {
 #define VDB_BB_STEP 25.0f
 typedef struct { tvdb_bricks b[3 * LV_MAX]; int n; float bb[3 * VDB_BB_N]; } Own;
 
-static int find_grid(const tvdb_file_t *f, const char *name, const char *standard, int any) {
+int vdb_spec_grid(const VdbSpec *s, const void *file, const char *name) {
+    const tvdb_file_t *f = (const tvdb_file_t *)file;
+    int nth = 0;
+    for (int k = 0; k < s->nfield; k++)
+        if (!strcmp(s->field[k].name, name)) { name = s->field[k].grid; nth = s->field[k].index; break; }
+    for (size_t g = 0; g < f->num_grids; g++) {
+        const char *q = f->grids[g].descriptor.grid_name;
+        if (!strcmp(q ? q : "", name) && nth-- == 0) return (int)g;
+    }
+    return -1;
+}
+
+static int find_grid(const VdbSpec *sp, const tvdb_file_t *f, const char *name, const char *standard, int any) {
+    if (sp->nfield) return vdb_spec_grid(sp, f, name[0] ? name : standard); /* a host names all fields */
     for (int pass = 0; pass < (name[0] ? 1 : any ? 2 : 1); pass++)
         for (size_t g = 0; g < f->num_grids; g++) {
             const tvdb_grid_descriptor_t *d = &f->grids[g].descriptor;
@@ -157,12 +170,28 @@ static int load_field(Own *own, tvdb_file_t *f, const VdbField *in, const VdbMat
         sp->center = 0;
     }
     for (int r = 0; r < 3; r++) w[r][3] += sp->move[r];
+    double inv[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; /* of xform */
+    if (sp->placed) {
+        const double *m = sp->xform;
+        double z[3][4];
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < 4; j++) z[r][j] = m[4 * r] * w[0][j] + m[4 * r + 1] * w[1][j] + m[4 * r + 2] * w[2][j] + (j == 3 ? m[4 * r + 3] : 0.0);
+        memcpy(w, z, sizeof w);
+        const double det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+        if (!(fabs(det) > 1e-300) || !isfinite(det)) { fprintf(stderr, "vdb: %s: singular transform\n", sp->path); return 1; }
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < 3; j++) {
+                const int a = (j + 1) % 3, e = (j + 2) % 3, p = (r + 1) % 3, q = (r + 2) % 3;
+                inv[4 * r + j] = (m[4 * a + p] * m[4 * e + q] - m[4 * a + q] * m[4 * e + p]) / det;
+            }
+        for (int r = 0; r < 3; r++) inv[4 * r + 3] = -(inv[4 * r] * m[3] + inv[4 * r + 1] * m[7] + inv[4 * r + 2] * m[11]);
+    }
     /* inverse: index = file^-1 * Rx^T * (world - move) / scale */
     for (int r = 0; r < 3; r++) {
         const double *m = b->world_to_index[r];
         const double q[3] = {m[0] / sp->scale, (c * m[1] - s * m[2]) / sp->scale, (s * m[1] + c * m[2]) / sp->scale};
-        for (int j = 0; j < 3; j++) out->w2i[4 * r + j] = (float)q[j];
-        out->w2i[4 * r + 3] = (float)(m[3] - q[0] * sp->move[0] - q[1] * sp->move[1] - q[2] * sp->move[2]);
+        const double off = m[3] - q[0] * sp->move[0] - q[1] * sp->move[1] - q[2] * sp->move[2];
+        for (int j = 0; j < 4; j++) out->w2i[4 * r + j] = (float)(q[0] * inv[j] + q[1] * inv[4 + j] + q[2] * inv[8 + j] + (j == 3 ? off : 0.0));
     }
     for (int j = 0; j < 3; j++) x = fmin(x, sqrt(w[0][j] * w[0][j] + w[1][j] * w[1][j] + w[2][j] * w[2][j]));
     v->voxel = v->voxel > 0.0f ? fminf(v->voxel, (float)x) : (float)x;
@@ -181,7 +210,7 @@ static int load_field(Own *own, tvdb_file_t *f, const VdbField *in, const VdbMat
 /* What the options describe, without a material. */
 static int option_part(const VdbSpec *sp, const tvdb_file_t *f, VdbPart *p) {
     const int fire = sp->fire > 0.0f;
-    const int gd = find_grid(f, sp->density, "density", !fire), gt = fire ? find_grid(f, sp->temperature, "temperature", 0) : -1;
+    const int gd = find_grid(sp, f, sp->density, "density", !fire), gt = fire ? find_grid(sp, f, sp->temperature, "temperature", 0) : -1;
     if ((gd < 0 && (!fire || sp->density[0])) || (fire && gt < 0)) {
         fprintf(stderr, "vdb: %s has no %s grid '%s'; it has:", sp->path, fire && gt < 0 ? "temperature" : "density",
                 fire && gt < 0 ? sp->temperature : sp->density);
@@ -232,14 +261,15 @@ int vdb_volumes_load(VdbVolumes *v, const VdbSpec *specs, int n, size_t budget) 
     int count[LV_MAX] = {0}, first[LV_MAX] = {0}, total = 0, grids = 0, bad = 0, opened = 0;
     for (int i = 0; i < n && !bad; i++) {
         tvdb_error_t err = {0};
-        if (tvdb_file_open(&files[i], specs[i].path, NULL, &err) != TVDB_OK) {
+        if ((specs[i].data ? tvdb_file_open_memory(&files[i], (const uint8_t *)specs[i].data, specs[i].size, NULL, &err)
+                           : tvdb_file_open(&files[i], specs[i].path, NULL, &err)) != TVDB_OK) {
             fprintf(stderr, "vdb: cannot open %s: %s\n", specs[i].path, err.message);
             bad = 1;
             break;
         }
         opened = i + 1;
         first[i] = total;
-        count[i] = specs[i].mtlx[0] ? vdb_material_load(&specs[i], &files[i], part + total, LV_MAX - total, &mats[i])
+        count[i] = specs[i].mtlx[0] || specs[i].mtlx_xml ? vdb_material_load(&specs[i], &files[i], part + total, LV_MAX - total, &mats[i])
                    : total < LV_MAX ? option_part(&specs[i], &files[i], part + total) : -1;
         if (count[i] < 0) { bad = 1; break; }
         for (int k = total; k < total + count[i]; k++) {

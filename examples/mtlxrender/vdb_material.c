@@ -228,15 +228,15 @@ static int visit(VdbMaterial *m, const VdbSpec *sp, const tvdb_file_t *f, int id
     if (!strcmp(n->category, "geompropvalue")) {
         const MtlxInput *p = input(n, "geomprop");
         const char *name = p && p->value.s ? p->value.s : "";
-        int g = 0, k = 0;
-        while (g < (int)f->num_grids && strcmp(f->grids[g].descriptor.grid_name, name)) g++;
-        if (g == (int)f->num_grids || n->type != MV_FLOAT) {
+        const int g = vdb_spec_grid(sp, f, name);
+        int k = 0;
+        if (g < 0 || n->type != MV_FLOAT) {
             fprintf(stderr, "vdb: %s: '%s' reads the field '%s', which must be a scalar grid of %s\n", sp->mtlx, n->name, name, sp->path);
             return -1;
         }
-        while (k < m->ngrid && m->grid[k] != g) k++;
+        while (k < m->ngrid && strcmp(m->name[k], name)) k++;
         if (k == TVDB_BRICKS_FIELDS) { fprintf(stderr, "vdb: %s reads more than %d grids\n", sp->mtlx, k); return -1; }
-        if (k == m->ngrid) { m->grid[k] = g; m->name[k] = f->grids[g].descriptor.grid_name; m->ngrid++; }
+        if (k == m->ngrid) { m->grid[k] = g; m->name[k] = name; m->ngrid++; }
         varies = 1;
     }
     for (int i = 0; i < n->ninput; i++) {
@@ -397,7 +397,7 @@ int vdb_material_load(const VdbSpec *sp, tvdb_file_t *f, VdbPart *part, int cap,
     *out = m;
     if (!m) return -1;
     pthread_mutex_init(&m->lock, NULL);
-    m->doc = mtlx_load(sp->mtlx);
+    m->doc = sp->mtlx_xml ? mtlx_load_string(sp->mtlx_xml) : mtlx_load(sp->mtlx);
     if (!m->doc) { fprintf(stderr, "vdb: cannot read %s\n", sp->mtlx); return -1; }
     if (m->doc->nnode > MAX_NODES) { fprintf(stderr, "vdb: %s has more than %d nodes\n", sp->mtlx, MAX_NODES); return -1; }
     static const char *const kinds[] = {"light_volume", "light_volume_spectral", "volume", NULL};
@@ -423,9 +423,8 @@ int vdb_material_load(const VdbSpec *sp, tvdb_file_t *f, VdbPart *part, int cap,
     if (visit(m, sp, f, m->node, seen) < 0) return -1;
     tvdb_error_t err = {0};
     if (!m->ngrid) { /* fills the density grid's voxels */
-        size_t g = 0;
-        while (g < f->num_grids && strcmp(f->grids[g].descriptor.grid_name, sp->density[0] ? sp->density : "density")) g++;
-        m->grid[0] = g < f->num_grids ? (int)g : 0;
+        const int g = vdb_spec_grid(sp, f, sp->density[0] ? sp->density : "density");
+        m->grid[0] = g > 0 ? g : 0;
         if (!f->num_grids) return -1;
         m->name[0] = f->grids[m->grid[0]].descriptor.grid_name;
         m->ngrid = 1;

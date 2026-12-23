@@ -25,6 +25,14 @@ typedef struct {
     float scale, move[3]; /* world = move + scale * (the file's world) */
     int center;           /* move is where the middle of the volume goes */
     float rotate_x;       /* degrees, first: -90 turns z up into y up */
+    /* for a host with a scene of its own (usdVol): */
+    int placed;           /* xform (rows, 3x4), after the placement above, leads to the world */
+    double xform[12];
+    const void *data;     /* the file's bytes, borrowed; path then only names it */
+    size_t size;
+    const char *mtlx_xml; /* the document, borrowed; mtlx then only names it */
+    int nfield;           /* fields by other names than their grids', the index-th grid called grid */
+    struct { char name[64], grid[128]; int index; } field[8];
 } VdbSpec;
 
 typedef struct VdbVolumes {
@@ -61,6 +69,7 @@ LV_FN void vdb_lanes(const VdbVolumes *v, const float *nm, LvLanes L[LV_MAX]) {
 extern "C" {
 #endif
 void vdb_spec_defaults(VdbSpec *s);
+int vdb_spec_grid(const VdbSpec *s, const void *tvdb_file, const char *name); /* the grid a field is, or -1 */
 /* 0 on success. budget: bytes for all grids, 0 = no limit; above it values are stored in 16 or 8
  * bits, then at half the resolution, each with a message. */
 int vdb_volumes_load(VdbVolumes *v, const VdbSpec *specs, int n, size_t budget);
