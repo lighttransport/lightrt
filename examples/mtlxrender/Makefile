@@ -5,13 +5,13 @@ CC      ?= cc
 CSTD     = -std=c11
 WARN     = -Wall -Wextra
 OPT     ?= -O3
-DEFS     = -D_POSIX_C_SOURCE=200809L -DTINYGLTF3_ENABLE_FS -DEXR_NO_ZSTD -DEXR_USE_THREADS
+DEFS     = -D_POSIX_C_SOURCE=200809L -DTINYGLTF3_ENABLE_FS -DEXR_NO_ZSTD -DEXR_USE_THREADS -DTINYVDB_NO_ZSTD
 
 LIGHTRT  = ../..
 DEPS     = deps
 TINYEXR  = $(DEPS)/tinyexr
 
-INCLUDES = -I. -I$(LIGHTRT) -I$(DEPS) -I$(TINYEXR)/include -I$(LIGHTRT)/viewer/third_party
+INCLUDES = -I. -I$(LIGHTRT) -I$(DEPS) -I$(DEPS)/tinyvdb -I$(TINYEXR)/include -I$(LIGHTRT)/viewer/third_party
 
 UNAME_M := $(shell uname -m)
 ifneq (,$(filter x86_64 amd64,$(UNAME_M)))
@@ -29,12 +29,13 @@ BUILD = build$(if $(VK),-vk,)
 APP_SRC = main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c pathtrace_wf.c raytracer.c raytracer_vk.c \
           bsdf.c env.c framebuffer.c color.c \
           gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c \
-          material_bind.c texture.c verified_float.c verified_math.c verified_eval.c verified_bounds.c verified_ranges.c verified_fixed.c verified_normal.c verified_direction.c verified_single_power.c verified_local_geometry.c verified_vndf.c passive_film.c
+          material_bind.c texture.c vdb_volume.c verified_float.c verified_math.c verified_eval.c verified_bounds.c verified_ranges.c verified_fixed.c verified_normal.c verified_direction.c verified_single_power.c verified_local_geometry.c verified_vndf.c passive_film.c
 # third-party sources (compiled quietly with -w)
 TP_SRC  = third_party_impl.c \
           $(LIGHTRT)/lightrt_c_tri.c \
           $(DEPS)/tiny_gltf_v3.c \
-          $(wildcard $(TINYEXR)/src/*.c)
+          $(wildcard $(TINYEXR)/src/*.c) \
+          $(wildcard $(DEPS)/tinyvdb/*.c)
 
 LDFLAGS = -lm -lpthread
 
@@ -64,6 +65,7 @@ $(BUILD)/passive_film.o: passive_film.h
 
 # The shading parameter layout is shared by the app and node tests.
 $(APP_OBJ) $(BUILD)/node_truth.o: mtlx_eval.h
+$(BUILD)/main.o $(BUILD)/pathtrace.o $(BUILD)/pathtrace_spec.o $(BUILD)/pathtrace_wf.o $(BUILD)/vdb_volume.o: pathtrace.h vdb_volume.h light_volume.h volume_path.h pathtrace_internal.h
 
 # Per-node numeric ground-truth tests (reuses the app object files).
 TEST_DEPS = $(BUILD)/node_truth.o $(BUILD)/mtlx_doc.o $(BUILD)/mtlx_xml.o \
@@ -73,7 +75,7 @@ $(BUILD)/node_truth.o: tests/node_truth.c | $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) -c $< -o $@
 node_truth: $(TEST_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-test: cert_energy film_energy pixel_filter mtlxrender conductor_mixture conductor_response node_truth white_furnace bsdf_response eon_response rough_diffuse diffuse_mixture sheen_mixture texture_sampling volume_lobes
+test: cert_energy film_energy pixel_filter mtlxrender conductor_mixture conductor_response node_truth white_furnace bsdf_response eon_response rough_diffuse diffuse_mixture sheen_mixture texture_sampling volume_lobes light_volume
 	./pixel_filter
 	./node_truth
 	./white_furnace
@@ -88,6 +90,7 @@ test: cert_energy film_energy pixel_filter mtlxrender conductor_mixture conducto
 	./sheen_mixture
 	./texture_sampling texture-sampling.ppm
 	./volume_lobes
+	./light_volume
 	python3 tests/viewdirection_render.py
 	python3 tests/conductor_anisotropic_render.py
 
@@ -98,6 +101,9 @@ test-viewdirection: mtlxrender
 # the materialx-conformance repository). Links only the document loader and
 # the evaluator, with a neutral texture stub, so it needs no deps/.
 LEAN_SRC = tests/lean_vectors.c tests/texture_stub.c mtlx_doc.c mtlx_xml.c mtlx_eval.c color.c
+light_volume: tests/light_volume.c light_volume.h
+	$(CC) $(CSTD) -O2 $(INCLUDES) -o $@ tests/light_volume.c -lm
+
 pixel_filter: tests/pixel_filter.c pathtrace.h
 	$(CC) $(CSTD) -O2 $(INCLUDES) -o $@ tests/pixel_filter.c -lm
 
@@ -175,6 +181,8 @@ $(BUILD)/tp_%.o: $(LIGHTRT)/%.c | $(BUILD)
 $(BUILD)/tp_%.o: $(DEPS)/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -w -c $< -o $@
 $(BUILD)/tp_%.o: $(TINYEXR)/src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -w -c $< -o $@
+$(BUILD)/tp_%.o: $(DEPS)/tinyvdb/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -w -c $< -o $@
 
 $(BUILD):

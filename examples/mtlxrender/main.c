@@ -25,6 +25,7 @@
 #include "pathtrace.h"
 #include "pathtrace_wf.h"
 #include "raytracer.h"
+#include "vdb_volume.h"
 #include "vecmath.h"
 #include "exr.h"
 #include "stb_image.h"
@@ -108,6 +109,7 @@ static long cpu_count(void) {
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s (--gltf <file.glb> | --obj <file.obj>) --mtlx <file.mtlx> [options]\n"
+        "       %s --vdb <file.vdb> [options]   (geometry and materials optional)\n"
         "  --obj <file.obj>       load a Wavefront OBJ instead of glTF\n"
         "  --out <file.exr>       output EXR (default chess.exr)\n"
         "  --png <file.png>       also write a tonemapped (ACES) sRGB PNG\n"
@@ -149,8 +151,16 @@ static void usage(const char *prog) {
         "  --backend <cpu|cpu-wavefront|vk>  tiled CPU, wavefront CPU, or GPU rays\n"
         "                         wavefront (needs a VK build + device)\n"
         "  --gpu-validate         render the wavefront on CPU and GPU, report RMSE\n",
-        prog);
+        prog, prog);
+    fputs(vdb_usage, stderr);
+    fputs("  --volume-mode M        path (default) | single: one scattering event | march: ray tracing in\n"
+          "                         fixed steps with single scattering\n"
+          "  --volume-step <v>      step of march, in voxels (default 1)\n"
+          "  --volume-mb <MB>       memory limit for the grids; above it 16 or 8 bits, then half resolution\n", stderr);
 }
+
+/* A scene without geometry or materials. */
+static MtlxDoc *empty_doc(void) { return mtlx_load_string("<materialx version=\"1.39\"/>"); }
 
 int main(int argc, char **argv) {
     /* diff mode: mtlxrender --diff a.exr b.exr [tol] */
@@ -180,6 +190,9 @@ int main(int argc, char **argv) {
     float spectral_budget = 0.0f;
     int spectral_stats = 0;
     int ms_dielectric_on = 0;
+    VdbSpec vdb[LV_MAX];
+    int nvdb = 0, volume_mode = VOLUME_PATH, bounces_set = 0;
+    float volume_step = 1.0f, vdb_budget = 0.0f;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -198,7 +211,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(filter, "box")) pixel_filter_tent = 0;
             else { fprintf(stderr, "invalid pixel filter: %s\n", filter); return 1; }
         }
-        else if (!strcmp(a, "--bounces")) bounces = atoi(NEXT);
+        else if (!strcmp(a, "--bounces")) { bounces = atoi(NEXT); bounces_set = 1; }
         else if (!strcmp(a, "--threads")) threads = atoi(NEXT);
         else if (!strcmp(a, "--env")) env_path = NEXT;
         else if (!strcmp(a, "--env-intensity")) env_intensity = (float)atof(NEXT);
@@ -260,6 +273,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--hide-env")) hide_env_bg = 1;
         else if (!strcmp(a, "--backend")) backend = NEXT;
         else if (!strcmp(a, "--gpu-validate")) gpu_validate = 1;
+        else if (!strcmp(a, "--volume-mode")) {
+            const char *m = NEXT;
+            if (!strcmp(m, "path")) volume_mode = VOLUME_PATH;
+            else if (!strcmp(m, "single")) volume_mode = VOLUME_SINGLE;
+            else if (!strcmp(m, "march")) volume_mode = VOLUME_MARCH;
+            else { fprintf(stderr, "--volume-mode: path, single or march\n"); return 1; }
+        }
+        else if (!strcmp(a, "--volume-step")) volume_step = (float)atof(NEXT);
+        else if (!strcmp(a, "--volume-mb")) vdb_budget = (float)atof(NEXT);
+        else if (!strncmp(a, "--vdb", 5)) {
+            const int k = vdb_option(argc, argv, i, vdb, &nvdb);
+            if (k <= 0) { if (!k) fprintf(stderr, "unknown option '%s'\n", a); return 1; }
+            i += k - 1;
+        }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown option '%s'\n", a); usage(argv[0]); return 1; }
         #undef NEXT
@@ -273,23 +300,35 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--layering graph (diagnostic) cannot be combined with --energy-mode conservative\n");
         return 1;
     }
-    if ((!gltf_path && !obj_path) || !mtlx_path) { usage(argv[0]); return 1; }
+    const int has_geom = gltf_path || obj_path;
+    if ((!has_geom && !nvdb) || (has_geom && !mtlx_path)) { usage(argv[0]); return 1; }
+    if (nvdb && (strcmp(backend, "cpu") || gpu_validate)) { fprintf(stderr, "--vdb runs on the tiled CPU backend only\n"); return 1; }
+    if (nvdb && !bounces_set) bounces = 64;
+    VdbVolumes vols;
+    if (nvdb && vdb_volumes_load(&vols, vdb, nvdb, (size_t)(vdb_budget * 1048576.0f))) return 1;
 
     /* ---- load geometry (glTF or Wavefront OBJ) ---- */
     Scene scene;
-    if (obj_path) {
+    if (!has_geom) {
+        memset(&scene, 0, sizeof scene);
+        for (int c = 0; c < 3; c++) { scene.bmin[c] = 1e30f; scene.bmax[c] = -1e30f; }
+    } else if (obj_path) {
         if (scene_load_obj(obj_path, &scene, hq)) return 1;
     } else {
         if (scene_load_gltf(gltf_path, &scene, hq)) return 1;
     }
 
     /* ---- load + bind materials ---- */
-    MtlxDoc *doc = mtlx_load(mtlx_path);
+    if (nvdb) for (int c = 0; c < 3; c++) {
+        scene.bmin[c] = fminf(scene.bmin[c], vols.bmin[c]);
+        scene.bmax[c] = fmaxf(scene.bmax[c], vols.bmax[c]);
+    }
+    MtlxDoc *doc = mtlx_path ? mtlx_load(mtlx_path) : empty_doc();
     if (!doc) { fprintf(stderr, "failed to load mtlx\n"); scene_free(&scene); return 1; }
     MaterialBinding bind = material_bind(&scene, doc);
 
     char base_dir[1024];
-    dirname_of(mtlx_path, base_dir, sizeof(base_dir));
+    dirname_of(mtlx_path ? mtlx_path : ".", base_dir, sizeof(base_dir));
     TextureCache *tex = texcache_create(base_dir);
     texcache_preload(tex, doc); /* load + freeze: render-time access is read-only */
 
@@ -328,6 +367,10 @@ int main(int argc, char **argv) {
     cfg.width = W; cfg.height = H; cfg.spp = spp; cfg.max_bounces = bounces;
     cfg.nthreads = threads > 0 ? threads : (int)cpu_count();
     cfg.sss_walk = sss_walk; cfg.seed = 12345u;
+    if (nvdb) {
+        if (spectral_on) vols.lv.bb = NULL; /* the spectrum itself, not its colour */
+        cfg.volumes = &vols; cfg.volume_mode = volume_mode; cfg.volume_step = volume_step;
+    }
     cfg.hair_tube_radius = hair_tube_radius;
     cfg.hide_env_bg = hide_env_bg;
     cfg.pixel_filter_tent = pixel_filter_tent;
@@ -431,5 +474,6 @@ teardown:
     material_binding_free(&bind);
     mtlx_free(doc);
     scene_free(&scene);
+    if (nvdb) vdb_volumes_free(&vols);
     return 0;
 }

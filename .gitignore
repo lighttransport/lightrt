@@ -79,6 +79,7 @@ dep/
 /eon_response
 /examples/mtlxrender/eon_response
 /pixel_filter
+/examples/mtlxrender/light_volume
 /examples/mtlxrender/pixel_filter
 /rough_diffuse
 /examples/mtlxrender/rough_diffuse

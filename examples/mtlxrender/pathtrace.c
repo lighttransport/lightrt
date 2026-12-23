@@ -2,6 +2,7 @@
 #include "pathtrace_internal.h"
 #include "bsdf.h"
 #include "mtlx_eval.h"
+#include "volume_path.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -76,7 +77,7 @@ static int sss_walk(const Scene *s, v3 *P, v3 N, const OpenPBRParams *p, pcg32 *
         float dist = -logf(1.0f - pcg32_f(rng)) / sigma_t;
         lrt_ray r = pt_make_ray(cur, dir, v3_neg(dir), dist);
         lrt_hit h;
-        if (lrt_tri_intersect1(s->bvh, &r, &h)) {
+        if (pt_intersect(s, &r, &h)) {
             float tsurf = h.t;
             if (dist < tsurf) {
                 cur = pt_ray_point(&r, dist);
@@ -93,10 +94,38 @@ static int sss_walk(const Scene *s, v3 *P, v3 N, const OpenPBRParams *p, pcg32 *
     return 1; /* step cap: exit where we are (approx) */
 }
 
+typedef struct { const Scene *s; const Env *env; const SunLight *sun; pcg32 *rng; VolumePath *vol; } LightCtx;
+static void volume_light(void *c, v3 P, v3 d, const LvVolume *phase, int mis, float out[3]) {
+    const LightCtx *k = (const LightCtx *)c;
+    v3 wi; float pdf;
+    v3 L = env_sample(k->env, pcg32_f(k->rng), pcg32_f(k->rng), &wi, &pdf);
+    if (pdf > 0.0f && luminance(L) > 0.0f) {
+        const lrt_ray r = {{P.x, P.y, P.z}, 0.0f, {wi.x, wi.y, wi.z}, 1e30f};
+        if (!pt_occluded(k->s, &r)) {
+            const float f = lv_phase(phase, v3_dot(d, wi));
+            L = v3_scale(L, f * (mis ? pt_mis_power(pdf, f) : 1.0f) / pdf);
+            float x[3] = {L.x, L.y, L.z};
+            volume_shadow(k->vol, &r, x);
+            for (int j = 0; j < 3; j++) out[j] += x[j];
+        }
+    }
+    if (k->sun && k->sun->enabled) {
+        wi = k->sun->dir;
+        const lrt_ray r = {{P.x, P.y, P.z}, 0.0f, {wi.x, wi.y, wi.z}, 1e30f};
+        if (!pt_occluded(k->s, &r)) {
+            L = v3_scale(k->sun->radiance, lv_phase(phase, v3_dot(d, wi)));
+            float x[3] = {L.x, L.y, L.z};
+            volume_shadow(k->vol, &r, x);
+            for (int j = 0; j < 3; j++) out[j] += x[j];
+        }
+    }
+}
+
 static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *bind,
                      TextureCache *tex, const Env *env, const SunLight *sun, lrt_ray ray,
-                     int max_bounces, int sss_walk_enabled, int hide_env_bg, pcg32 *rng,
+                     const RenderConfig *cfg, pcg32 *rng,
                      MtlxValue *memo, char *memo_done) {
+    const int max_bounces = cfg->max_bounces, sss_walk_enabled = cfg->sss_walk, hide_env_bg = cfg->hide_env_bg;
     v3 radiance = v3_splat(0.0f);
     v3 throughput = v3_splat(1.0f);
     int specular_bounce = 1;
@@ -108,10 +137,23 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
     memset(&ctx, 0, sizeof(ctx));
     ctx.doc = doc; ctx.tex = tex; ctx.memo = memo; ctx.memo_done = memo_done;
 
+    VolumePath vol;
+    volume_begin(&vol, cfg, NULL, rng);
+    LightCtx lctx = {s, env, sun, rng, &vol};
+
     for (int depth = 0; depth < max_bounces; depth++) {
         lrt_hit hit;
         v3 dir = v3_make(ray.dir[0], ray.dir[1], ray.dir[2]);
-        if (!lrt_tri_intersect1(s->bvh, &ray, &hit)) {
+        const int any = pt_intersect(s, &ray, &hit);
+        if (vol.v && !in_medium) {
+            float T[3] = {throughput.x, throughput.y, throughput.z}, R[3] = {radiance.x, radiance.y, radiance.z}, pdf;
+            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, T, R, &pdf, volume_light, &lctx);
+            throughput = v3_make(T[0], T[1], T[2]);
+            radiance = v3_make(R[0], R[1], R[2]);
+            if (e == LV_END) break;
+            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; continue; }
+        }
+        if (!any) {
             /* Hide the env in the background (primary miss) but keep it as a
              * light for indirect rays -- matches MaterialXView's black bg. */
             if (!(depth == 0 && hide_env_bg)) {
@@ -169,8 +211,9 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
                 float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_l));
                 if (pdf_b > 0.0f && (f.x + f.y + f.z) > 0.0f) {
                     lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
-                    if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                    if (!pt_occluded(s, &sr)) {
                         float w = pt_mis_power(pdf_l, pdf_b);
+                        if (vol.v) { float x[3] = {L.x, L.y, L.z}; volume_shadow(&vol, &sr, x); L = v3_make(x[0], x[1], x[2]); }
                         radiance = v3_add(radiance, v3_mul(v3_mul(throughput, f),
                                                            v3_scale(L, ndl * w / pdf_l)));
                     }
@@ -186,9 +229,11 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
             float ndl = fabsf(v3_dot(v3_normalize(Nsh), wi_s));
             if ((f.x + f.y + f.z) > 0.0f && ndl > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
-                if (!lrt_tri_occluded1(s->bvh, &sr))
+                if (!pt_occluded(s, &sr)) {
+                    if (vol.v) { float x[3] = {f.x, f.y, f.z}; volume_shadow(&vol, &sr, x); f = v3_make(x[0], x[1], x[2]); }
                     radiance = v3_add(radiance, v3_mul(v3_mul(throughput, f),
                                                        v3_scale(sun->radiance, ndl)));
+                }
             }
         }
 
@@ -261,8 +306,7 @@ static void *worker(void *arg) {
                     float py = (y + mtlx_pixel_offset(pcg32_f(&rng), j->cfg->pixel_filter_tent)) / H;
                     lrt_ray r = camera_ray(j->cam, px, py);
                     v3 L = trace_path(j->s, j->doc, j->bind, j->tex, j->env, &j->cfg->sun, r,
-                                      j->cfg->max_bounces, j->cfg->sss_walk,
-                                      j->cfg->hide_env_bg, &rng, memo, memo_done);
+                                      j->cfg, &rng, memo, memo_done);
                     if (v3_is_finite(L)) sum = v3_add(sum, L);
                 }
                 int i = y * W + x;

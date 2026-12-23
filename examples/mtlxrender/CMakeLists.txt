@@ -14,18 +14,20 @@ set(DEPS ${CMAKE_CURRENT_SOURCE_DIR}/deps)
 set(TINYEXR ${DEPS}/tinyexr)
 
 file(GLOB TINYEXR_SRC ${TINYEXR}/src/*.c)
+file(GLOB TINYVDB_SRC ${DEPS}/tinyvdb/*.c)
 
 # First-party sources (full warnings).
 set(APP_SRC
     main.c pathtrace.c pathtrace_spec.c bsdf_spec.c wavelength_sampler.c spectrum_fit.c spectrum_parse.c spectral_texture.c bsdf.c env.c framebuffer.c color.c
     gltf_load.c mesh_build.c obj_load.c mtlx_xml.c mtlx_doc.c mtlx_eval.c
-    material_bind.c texture.c)
+    material_bind.c texture.c vdb_volume.c)
 # Third-party sources (compiled quietly).
 set(TP_SRC
     third_party_impl.c
     ${LIGHTRT_ROOT}/lightrt_c_tri.c
     ${DEPS}/tiny_gltf_v3.c
-    ${TINYEXR_SRC})
+    ${TINYEXR_SRC}
+    ${TINYVDB_SRC})
 
 # Keep the standalone CMake product in sync with the verified backend used by
 # the Makefile and the LightUSD integration. These schedules require strict FP.
@@ -39,9 +41,9 @@ else()
         COMPILE_OPTIONS "-fno-fast-math;-frounding-math;-ffp-contract=off")
 endif()
 target_include_directories(mtlxrender PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${TINYEXR}/include)
+    ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${DEPS}/tinyvdb ${TINYEXR}/include)
 target_compile_definitions(mtlxrender PRIVATE
-    _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS)
+    _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS TINYVDB_NO_ZSTD)
 
 # SIMD for the C triangle BVH (optional; scalar fallback otherwise).
 include(CheckCCompilerFlag)
@@ -129,7 +131,7 @@ target_link_libraries(volume_lobes PRIVATE m)
 add_test(NAME volume_lobes COMMAND volume_lobes)
 
 add_executable(pixel_filter tests/pixel_filter.c)
-target_include_directories(pixel_filter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${TINYEXR}/include)
+target_include_directories(pixel_filter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${DEPS}/tinyvdb ${TINYEXR}/include)
 target_link_libraries(pixel_filter PRIVATE m)
 add_test(NAME pixel_filter COMMAND pixel_filter)
 
@@ -148,8 +150,8 @@ target_link_libraries(spectral_checker PRIVATE m)
 set(APP_LIB_SRC ${APP_SRC} ${APP_VK_SRC})
 list(REMOVE_ITEM APP_LIB_SRC main.c)
 add_executable(spectral_render_test tests/spectral_render_test.c ${APP_LIB_SRC} ${TP_SRC} ${VERIFIED_SRC})
-target_include_directories(spectral_render_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${TINYEXR}/include ${TINYEXR}/src)
-target_compile_definitions(spectral_render_test PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS)
+target_include_directories(spectral_render_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${DEPS}/tinyvdb ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectral_render_test PRIVATE _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS TINYVDB_NO_ZSTD)
 target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse4.1> $<$<BOOL:${HAS_AVX2}>:-mavx2> $<$<BOOL:${HAS_AVX2}>:-mfma>)
 target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
 add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)

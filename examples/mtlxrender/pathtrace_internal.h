@@ -21,4 +21,8 @@ void pt_fill_hit(const Scene *s, const MaterialBinding *bind, const lrt_ray *ray
 lrt_ray pt_make_ray(v3 org, v3 dir, v3 ng, float tmax);
 float pt_mis_power(float a, float b);
 
+/* A scene may hold volumes only. */
+static inline int pt_intersect(const Scene *s, const lrt_ray *r, lrt_hit *h) { return s->bvh && lrt_tri_intersect1(s->bvh, r, h); }
+static inline int pt_occluded(const Scene *s, const lrt_ray *r) { return s->bvh && lrt_tri_occluded1(s->bvh, r); }
+
 #endif

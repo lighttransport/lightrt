@@ -32,6 +32,7 @@
 #include "spectral_color.h"
 #include "spectral_texture.h"
 #include "spectrum_parse.h"
+#include "volume_path.h"
 #include "wavelength_sampler.h"
 
 #define TILE 16
@@ -535,7 +536,7 @@ static int skin_entry(const Job *j, const HitInfo *hi, const SpecNode *sn, const
     pr_ray.dir[0] = -N.x; pr_ray.dir[1] = -N.y; pr_ray.dir[2] = -N.z;
     pr_ray.tmin = 0.0f; pr_ray.tmax = 2.0f * r + 2e-4f;
     lrt_hit h;
-    if (!lrt_tri_intersect1(j->s->bvh, &pr_ray, &h)) return 0;
+    if (!pt_intersect(j->s, &pr_ray, &h)) return 0;
     HitInfo hp;
     pt_fill_hit(j->s, j->bind, &pr_ray, &h, &hp);
     if (hp.surface_node != hi->surface_node) return 0;
@@ -567,6 +568,40 @@ static lrt_ray hair_ray(v3 P, v3 Ns, v3 Ng, v3 T, v3 d, float r, float tmax) {
     return pt_make_ray(v3_add(P, v3_scale(d, t * 1.02f)), d, Ng, tmax);
 }
 
+typedef struct { const Job *j; const float *nm; pcg32 *rng; VolumePath *vol; } LightCtx;
+static void volume_light(void *c, v3 P, v3 d, const LvVolume *phase, int mis, float out[3]) {
+    const LightCtx *k = (const LightCtx *)c;
+    const Job *j = k->j;
+    v3 wi; float pdf, x[3];
+    v3 L = env_sample(j->env, pcg32_f(k->rng), pcg32_f(k->rng), &wi, &pdf);
+    if (pdf > 0.0f && luminance(L) > 0.0f) {
+        const lrt_ray r = {{P.x, P.y, P.z}, 0.0f, {wi.x, wi.y, wi.z}, 1e30f};
+        if (!pt_occluded(j->s, &r)) {
+            const float f = lv_phase(phase, v3_dot(d, wi)), w = f * (mis ? pt_mis_power(pdf, f) : 1.0f) / pdf;
+            lift(j->sh->env_tab, L, k->nm, x);
+            volume_shadow(k->vol, &r, x);
+            for (int i = 0; i < 3; i++) out[i] += w * x[i];
+        }
+    }
+    if (j->cfg->sun.enabled) {
+        wi = j->cfg->sun.dir;
+        const lrt_ray r = {{P.x, P.y, P.z}, 0.0f, {wi.x, wi.y, wi.z}, 1e30f};
+        if (!pt_occluded(j->s, &r)) {
+            const float f = lv_phase(phase, v3_dot(d, wi));
+            lift(j->sh->env_tab, j->cfg->sun.radiance, k->nm, x);
+            volume_shadow(k->vol, &r, x);
+            for (int i = 0; i < 3; i++) out[i] += f * x[i];
+        }
+    }
+}
+/* For excitation light, whose wavelengths the path does not carry: the mean over the path's own
+ * wavelengths, exact in a grey volume. */
+static float volume_shadow_mean(VolumePath *p, const lrt_ray *r) {
+    float T[3] = {1.0f, 1.0f, 1.0f};
+    volume_shadow(p, r, T);
+    return (T[0] + T[1] + T[2]) * (1.0f / 3.0f);
+}
+
 static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float pdfw[3], pcg32 *rng,
                      MtlxValue *memo, char *memo_done, int *collapsed_out) {
     const RenderConfig *cfg = j->cfg;
@@ -583,10 +618,25 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
     memset(&ctx, 0, sizeof ctx);
     ctx.doc = j->doc; ctx.tex = j->tex; ctx.memo = memo; ctx.memo_done = memo_done;
 
+    VolumePath vol;
+    volume_begin(&vol, cfg, path_nm, rng);
+    LightCtx lctx = {j, path_nm, rng, &vol};
+
     for (int depth = 0; depth < cfg->max_bounces; depth++) {
         lrt_hit hit;
         v3 dir = v3_make(ray.dir[0], ray.dir[1], ray.dir[2]);
-        if (!lrt_tri_intersect1(s->bvh, &ray, &hit)) {
+        const int any = pt_intersect(s, &ray, &hit);
+        if (vol.v && !in_medium) {
+            float pdf;
+            if (vol.nm[0] != path_nm[0]) { /* fluorescence changed the wavelengths */
+                vdb_lanes(vol.v, path_nm, vol.L);
+                for (int i = 0; i < 3; i++) vol.nm[i] = path_nm[i];
+            }
+            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, thr, radiance, &pdf, volume_light, &lctx);
+            if (e == LV_END) break;
+            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; suppress_env = 0; continue; }
+        }
+        if (!any) {
             if (!suppress_env && !(depth == 0 && cfg->hide_env_bg)) {
                 float L[3], w = 1.0f;
                 lift(sh->env_tab, env_eval(j->env, dir), path_nm, L);
@@ -623,9 +673,10 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                     float pdf_b = (float)lh_eval(hp, &G, i3, path_nm, 3, f);
                     if (pdf_b > 0.0f && f[0] + f[1] + f[2] > 0.0f) {
                         lrt_ray sr = HAIR_RAY(wi_l, 1e30f);
-                        if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                        if (!pt_occluded(s, &sr)) {
                             float L[3], w = pt_mis_power(pdf_l, pdf_b);
                             lift(sh->env_tab, Lrgb, path_nm, L);
+                            volume_shadow(&vol, &sr, L);
                             for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i] * w / pdf_l;
                         }
                     }
@@ -638,9 +689,10 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 lh_eval(hp, &G, i3, path_nm, 3, f);
                 if (f[0] + f[1] + f[2] > 0.0f) {
                     lrt_ray sr = HAIR_RAY(wi_s, 1e30f);
-                    if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                    if (!pt_occluded(s, &sr)) {
                         float L[3];
                         lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
+                        volume_shadow(&vol, &sr, L);
                         for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * L[i];
                     }
                 }
@@ -761,15 +813,20 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                             spec_eval(&noss, se.Ns, wo, wi_l, path_nm, fe0);
                             float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_l));
                             lrt_ray er = pt_make_ray(se.P, wi_l, se.Ng, 1e30f);
-                            if (!lrt_tri_occluded1(s->bvh, &er))
+                            if (!pt_occluded(s, &er)) {
+                                float Le[3] = {L[0], L[1], L[2]};
+                                volume_shadow(&vol, &er, Le);
                                 for (int i = 0; i < 3; ++i)
-                                    radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle * w / pdf_l;
+                                    radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * Le[i] * ndle * w / pdf_l;
+                            }
                             for (int i = 0; i < 3; ++i) fp[i] = f0[i];
                         }
                     }
                     lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, 1e30f);
-                    if (!lrt_tri_occluded1(s->bvh, &sr))
+                    if (!pt_occluded(s, &sr)) {
+                        volume_shadow(&vol, &sr, L);
                         for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * fp[i] * L[i] * ndl * w / pdf_l;
+                    }
                 }
             }
         }
@@ -779,17 +836,19 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             v3 Lf = env_sample(j->env, pcg32_f(rng), pcg32_f(rng), &wi_f, &pdf_f);
             if (pdf_f > 0.0f && luminance(Lf) > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_f, hi.Ng, 1e30f);
-                if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                if (!pt_occluded(s, &sr)) {
                     RgbLight rl = {sh->env_tab, Lf};
                     float phi = fluor_phi(sf, Nsh, wo, wi_f, rgb_light, &rl) / pdf_f;
+                    phi *= volume_shadow_mean(&vol, &sr);
                     for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, path_nm[i]) * phi;
                 }
             }
             if (cfg->sun.enabled) {
                 lrt_ray sr = pt_make_ray(hi.P, cfg->sun.dir, hi.Ng, 1e30f);
-                if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                if (!pt_occluded(s, &sr)) {
                     RgbLight rl = {sh->env_tab, cfg->sun.radiance};
                     float phi = fluor_phi(sf, Nsh, wo, cfg->sun.dir, rgb_light, &rl);
+                    phi *= volume_shadow_mean(&vol, &sr);
                     for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * lbs_fluor_emission(&sf->lp, path_nm[i]) * phi;
                 }
             }
@@ -811,9 +870,10 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                     spec_eval(&noss, se.Ns, wo, wi_s, path_nm, fe0);
                     float ndle = fabsf(v3_dot(v3_normalize(se.Ns), wi_s));
                     lrt_ray er = pt_make_ray(se.P, wi_s, se.Ng, 1e30f);
-                    if (!lrt_tri_occluded1(s->bvh, &er)) {
+                    if (!pt_occluded(s, &er)) {
                         float L[3];
                         lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
+                        volume_shadow(&vol, &er, L);
                         for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * se.w[i] * fmaxf(0.0f, fe[i] - fe0[i]) * L[i] * ndle;
                     }
                     for (int i = 0; i < 3; ++i) fp[i] = f0[i];
@@ -821,9 +881,10 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             }
             if ((fp[0] + fp[1] + fp[2]) > 0.0f && ndl > 0.0f) {
                 lrt_ray sr = pt_make_ray(hi.P, wi_s, hi.Ng, 1e30f);
-                if (!lrt_tri_occluded1(s->bvh, &sr)) {
+                if (!pt_occluded(s, &sr)) {
                     float L[3];
                     lift(sh->env_tab, cfg->sun.radiance, path_nm, L);
+                    volume_shadow(&vol, &sr, L);
                     for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * fp[i] * L[i] * ndl;
                 }
             }

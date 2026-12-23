@@ -43,6 +43,13 @@ typedef struct {
     long  collapsed_paths;
 } SpectralConfig;
 
+/* How a ray goes through the volumes of RenderConfig.volumes. */
+enum {
+    VOLUME_PATH = 0,   /* path tracing, any number of scattering events */
+    VOLUME_SINGLE = 1, /* path tracing, at most one scattering event in a volume per path */
+    VOLUME_MARCH = 2   /* ray tracing: fixed steps, single scattering, marched shadows */
+};
+
 typedef struct {
     int   width, height;
     int   spp;
@@ -55,6 +62,9 @@ typedef struct {
     int   hide_env_bg;  /* primary-ray miss returns black, not the env (env still lights) */
     SunLight sun;       /* optional directional delta light */
     SpectralConfig spectral;
+    const struct VdbVolumes *volumes; /* vdb_volume.h, or NULL */
+    int   volume_mode;
+    float volume_step;  /* VOLUME_MARCH: step in voxels */
     unsigned seed;
 } RenderConfig;
 

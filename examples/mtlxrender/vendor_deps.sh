@@ -56,4 +56,23 @@ rm -f "$TINYEXR_DST"/src/exr_gpu_cuda.c \
       "$TINYEXR_DST"/src/exr_vk_shaders.spv.inc
 echo "vendored tinyexr v3 @ $TINYEXR_REF -> deps/tinyexr/"
 
+# ---- tinyvdb (OpenVDB files and brick trees, for --vdb) --------------------
+TINYVDB_REF="${TINYVDB_REF:-f7dcb93}"
+VDB_REPO="${TINYVDB_DIR:-$HOME/work/tinyvdb}"
+if [ ! -d "$VDB_REPO/.git" ] || ! git -C "$VDB_REPO" cat-file -e "$TINYVDB_REF^{commit}" 2>/dev/null; then
+    echo "cloning tinyvdb..."
+    git clone --quiet https://github.com/syoyo/tinyvdb "$TMP/tinyvdb"
+    VDB_REPO="$TMP/tinyvdb"
+fi
+mkdir -p "$DEPS/tinyvdb"
+for f in tinyvdb_bricks.c tinyvdb_volume.c tinyvdb_io.c miniz.c lz4.c tinyvdb_thread.c tinyvdb_tree.c \
+         tinyvdb_lifecycle.c tinyvdb_sparse_tree.c tinyvdb_sparse.c tvdb_memory.c tinyvdb_sdf_tree.c \
+         lz4.h miniz.h tinyvdb_bricks.h tinyvdb_bricks_device.h tinyvdb_checked.h tinyvdb_io.h tinyvdb_mesh.h \
+         tinyvdb_ray.h tinyvdb_sdf_tree.h tinyvdb_sparse.h tinyvdb_sparse_tree.h tinyvdb_stats.h \
+         tinyvdb_thread.h tinyvdb_tree.h tinyvdb_tree_internal.h tinyvdb_volume.h tvdb_memory.h; do
+    git -C "$VDB_REPO" show "$TINYVDB_REF:src/$f" > "$DEPS/tinyvdb/$f"
+done
+git -C "$VDB_REPO" show "$TINYVDB_REF:LICENSE" > "$DEPS/tinyvdb/LICENSE" 2>/dev/null || true
+echo "vendored tinyvdb @ $TINYVDB_REF -> deps/tinyvdb/"
+
 echo "done. Now run: make    (or cmake -S . -B build && cmake --build build -j)"
