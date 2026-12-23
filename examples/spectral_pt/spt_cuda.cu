@@ -49,6 +49,21 @@ __global__ void k_resolve(SptKScene s, SptPath *P, SptRay *rays, const SptShadow
         atomicAdd(count, 1u);
 }
 
+/* spt_light.h */
+__global__ void k_light_start(SptKScene s, SptPath *P, SptRay *rays, SptShadow *S) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h) spt_k_light_start(&s, i, P, rays, S);
+}
+__global__ void k_light_shade(SptKScene s, SptPath *P, SptRay *rays, const SptHit *hits, SptRay *srays, SptShadow *S) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h) spt_k_light_shade(&s, i, P, rays, hits, srays, S);
+}
+__global__ void k_light_resolve(SptKScene s, SptPath *P, SptRay *rays, SptShadow *S, const uint8_t *occ,
+                                float *xyz, float *bands, unsigned int *count) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h && spt_k_light_resolve(&s, i, P, rays, S, occ[i], xyz, bands) && count) atomicAdd(count, 1u);
+}
+
 struct CudaRenderer {
     SptRenderer base;
     lrt_cuda_engine *e;
@@ -87,7 +102,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     unsigned int *dalive = 0;
     lrt_cuda_dbuffer *b_rays = 0, *b_srays = 0, *b_hits = 0, *b_occ = 0;
     lrt_result err = LRT_RESULT_OK;
-    size_t nl = kh->nlights ? kh->nlights : 1;
+    size_t nl = kh->nlights ? kh->nlights : 1, nc = kh->k.ncast ? kh->nlights + kh->k.ncast : nl;
     bool ok = st != 0 &&
               upload(&verts, kh->k.verts, kh->ntris * 9) &&
               upload(&uvs, kh->k.uvs, kh->ntris * 6) &&
@@ -95,8 +110,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               upload(&mat, kh->k.mat, kh->ntris) &&
               upload(&mats, kh->mats, kh->nmats) &&
               upload(&tex, kh->tex, kh->ntex) &&
-              upload(&ltris, kh->k.light_tris, nl) &&
-              upload(&cdf, kh->k.light_cdf, nl) &&
+              upload(&ltris, kh->k.light_tris, nc) &&
+              upload(&cdf, kh->k.light_cdf, nc) &&
               upload(&pmf, kh->k.light_pmf, nl) &&
               upload(&tril, kh->k.tri_light, kh->ntris) &&
               upload(&cmf, kh->cmf, (size_t)SPT_NB * 3) &&
@@ -139,26 +154,34 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     /* Iterate until every pixel has traced all its samples (path regeneration).
      * Kernels and LightRT's async device traces run in order on the engine
      * stream; every 32nd resolve counts the pixels still tracing, and only
-     * then does the host wait and read the count. */
+     * then does the host wait and read the count. The particles of spt_light.h
+     * follow in the same way. */
+    bool light = false;
     for (uint64_t it = 0; ok; it++) {
         const bool count = it % 32u == 31u;
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
         if (prog) k_graph<<<G, B, 0, st>>>(d, N, P, rays, hits);
-        if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
+        if (light) k_light_shade<<<G, B, 0, st>>>(d, P, rays, hits, srays, S);
+        else if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else if (d.lb) k_shade<1><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
         else k_shade<0><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
-        if (d.emit) k_emit<<<G, B, 0, st>>>(d, N, P, srays, S);
+        if (d.emit && !light) k_emit<<<G, B, 0, st>>>(d, N, P, srays, S);
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
              (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));
         if (!ok) break;
-        k_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
+        if (light) k_light_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
+        else k_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
         if (!count) continue;
         unsigned int n_alive = 0;
         ok = ok_(cudaMemcpyAsync(&n_alive, dalive, sizeof n_alive, cudaMemcpyDeviceToHost, st), "count") &&
              ok_(cudaStreamSynchronize(st), "count") &&
              ok_(cudaGetLastError(), "kernels");
-        if (n_alive == 0) break;
+        if (n_alive) continue;
+        if (light || !d.caustics) break;
+        light = true;
+        d.cone_px = 0.0f; /* a particle has no footprint */
+        k_light_start<<<G, B, 0, st>>>(d, P, rays, S);
     }
     ok = ok && ok_(cudaDeviceSynchronize(), "render");
     if (!ok && err != LRT_RESULT_OK)

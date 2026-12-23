@@ -352,4 +352,12 @@ for be in cpu cuda vk; do
         python3 "$HERE/scripts/check_surface_nodes.py" --bin "$BIN" --out "$OUT/surface_nodes" --backend "$be" --spp 4096
     fi
 done
+# 28. caustics: light tracing against path tracing (scripts/check_caustics.py)
+for be in cpu cuda vk; do
+    if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+        --out "$OUT/probe_$be" >/dev/null 2>&1; then
+        [ "$be" = cpu ] && n=64 || n=512
+        python3 "$HERE/scripts/check_caustics.py" --bin "$BIN" --out "$OUT/caustics" --backend "$be" --spp "$n"
+    fi
+done
 echo "all checks passed"

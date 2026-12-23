@@ -21,6 +21,7 @@
 //              end paths at max_depth, start the pixel's next sample (path
 //              regeneration)
 //   3 resolve, and count the pixels still tracing in Count
+// With LIGHT, 0-3 are the same for the particles of spt_light.h.
 // Traversal between the stages is LightRT's trace_bvh.comp on the same buffers.
 //
 layout(local_size_x = 64) in;
@@ -70,6 +71,10 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define CLAMP       uintBitsToFloat(SU[25])
 #define CONE_PX     uintBitsToFloat(SU[27])
 #define CONE_B      uintBitsToFloat(SU[28])
+#define CAUSTICS    SU[29]
+#define NCAST       SU[30]
+#define CAST_AREA   uintBitsToFloat(SU[31])
+#define FAR         uintBitsToFloat(SU[32])
 #define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
@@ -85,6 +90,9 @@ layout(std430, binding = 11) buffer Count { uint count_alive; };
 layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program, 2: and one is glass
 #define GLASS (GRAPH == 2u)
 layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
+layout(constant_id = 2) const uint CAUSTIC = 0u; // the scene may have caustics to leave to the particles
+layout(constant_id = 3) const uint LIGHT = 0u;   // 1: shade particles
+const uint VIA_MIRROR = 1u, VIA_OPEN = 2u, VIA_GLASS = 4u, VIA_CAUSTIC = 6u; // SPT_VIA_*
 #ifdef SPT_LB
 const uint LB = 1u;
 #else
@@ -425,7 +433,8 @@ bool roulette(inout vec4 T, float u, float qmax) {
 uint g_rec = 0xFFFFFFFFu;
 #define HAS_REC (GRAPH != 0u && g_rec != 0xFFFFFFFFu)
 #define rec3(k) vec3(REC[g_rec + (k)], REC[g_rec + (k) + 1u], REC[g_rec + (k) + 2u])
-#define lbf(k) (HAS_REC ? REC[g_rec + (k)] : tex(mats(mb + 19u) + (k)))
+float lb_param(uint mb, uint k) { return HAS_REC ? REC[g_rec + k] : tex(mats(mb + 19u) + k); } // a macro makes the shader 20 KB larger
+#define lbf(k) lb_param(mb, k)
 #define lbf3(k) vec3(lbf(k), lbf(k + 1u), lbf(k + 2u))
 struct Lb { LbsParams p; LbParams q; LbsWave w; vec3 nm, tx, ty, ns, v; bool one; };
 
@@ -757,6 +766,8 @@ void shade(uint i) {
     uint d1 = depth + 1u;
     uint mirror = LB != 0u ? P[i].mirror : 0u;
     if (LB != 0u) P[i].mirror = 0u;
+    const bool leave = CAUSTIC != 0u && CAUSTICS != 0u; // some paths to spt_light.h
+    const bool caustic = leave && (mirror & VIA_CAUSTIC) == VIA_CAUSTIC;
     vec4 T = P[i].T, lam = P[i].lam;
     float ht = uintBitsToFloat(hits[i * 4u]);
     float hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
@@ -847,7 +858,7 @@ void shade(uint i) {
                 for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
             accum(i, lam, L);
         }
-        if (mirror != 0u && HAS_SUN != 0u) { // the sun in a mirror: light sampling cannot find it
+        if ((mirror & VIA_MIRROR) != 0u && HAS_SUN != 0u && !caustic) { // the sun in a mirror: light sampling cannot find it
             vec3 ds = rdir - SUN_DIR;
             if (dot(ds, ds) < 2.0 * SUN_OMC) {
                 vec4 L;
@@ -959,7 +970,7 @@ void shade(uint i) {
 
 #endif
     const bool varying_ke = GRAPH != 0u && (mats(mb + 23u) & SPT_GF_EMIT) != 0u; // emission from the graph
-    if (!exiting && (mats(mb + 6u) != 0u || varying_ke) && cos_front > 0.0) {
+    if (!exiting && (mats(mb + 6u) != 0u || varying_ke) && cos_front > 0.0 && (varying_ke || !caustic)) {
         float w = 1.0;
         float pb = P[i].pdf_bsdf;
         if (pb > 0.0 && tri_light(tri) >= 0.0) {
@@ -1002,10 +1013,11 @@ void shade(uint i) {
     const float kind = (gf & SPT_GF_LOBE) != 0u ? REC[i * SPT_GR_N + SPT_GR_LOBE] : 0.0;
     const bool lobe = kind > 0.0; // thin: light reaches the surface from both sides
     const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : (gf & SPT_GF_THIN) != 0u;
-    const bool inside = !lobe && !thin && (gf & SPT_GF_GLASS) != 0u && cos_front < 0.0;
+    const bool thick = !lobe && !thin && (gf & SPT_GF_GLASS) != 0u, inside = thick && cos_front < 0.0;
 #else
-    const bool thin = false;
+    const bool thin = false, thick = false;
 #endif
+    const uint open = leave && (depth == 0u ? !thick : (mirror & VIA_OPEN) != 0u) ? VIA_OPEN : 0u;
     {
         if (GRAPH != 0u && mats(mb + 21u) != 0u) {
             g_rec = i * SPT_GR_N;
@@ -1139,6 +1151,10 @@ void shade(uint i) {
         }
     }
 #endif
+#if defined(SPT_LB) && SPT_LB == 2
+    // a lamp or the sun reflected in thick glass: the particles draw it, except at the last vertex
+    if (thick && open != 0u && d1 < pc.max_depth && (nee_pdf == 0.0 || (sr[7] < 1e30 && S[i].light == 0u))) S[i].valid = 0u;
+#endif
     if (GLASS && S[i].valid != 0u)
         for (int j = 0; j < 3; j++) if (P[i].sigma[j] > 0.0) S[i].L[j] *= exp(-P[i].sigma[j] * sr[7]);
 
@@ -1184,7 +1200,7 @@ void shade(uint i) {
         set_ray(lr, org, wi, 0.0, 1e30);
         store_ray(i, lr);
         P[i].pdf_bsdf = delta ? 0.0 : lpdf;
-        P[i].mirror = delta ? 1u : 0u;
+        P[i].mirror = (delta ? VIA_MIRROR : 0u) | open | (thick ? VIA_GLASS : 0u);
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
         if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
@@ -1219,7 +1235,7 @@ void shade(uint i) {
         set_ray(lr, org, wi, 0.0, 1e30);
         store_ray(i, lr);
         P[i].pdf_bsdf = lpdf;
-        P[i].mirror = kind == 2u ? 1u : 0u;
+        P[i].mirror = kind == 2u ? VIA_MIRROR | (depth != 0u ? open : 0u) : open;
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
         if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
@@ -1241,6 +1257,7 @@ void shade(uint i) {
     store_ray(i, nr);
     float pdf = lz / PI;
     P[i].pdf_bsdf = pdf;
+    if (leave && !exiting && (depth == 0u || (mirror & VIA_OPEN) != 0u)) P[i].mirror = VIA_OPEN;
     T *= kd * (exiting ? exit_lobe(mx, lz) : 1.0);
     uint alive = 1u;
     if (depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) alive = 0u;
@@ -1263,13 +1280,21 @@ void resolve(uint i) {
     if (pc.mode == 3u) atomicAdd(count_alive, 1u);
 }
 
+#include "spt_light.glsl"
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.w * pc.h) return;
 #ifdef SPT_LB
-    shade(i);
+    if (LIGHT != 0u) light_shade(i);
+    else shade(i);
 #else
-    if (pc.mode == 0u) raygen(i);
+    if (LIGHT != 0u) {
+        if (pc.mode == 0u) { P[i].sample_ = 0x80000000u; light_start(i); }
+        else if (pc.mode == 1u) light_shade(i);
+        else light_resolve(i);
+    }
+    else if (pc.mode == 0u) raygen(i);
     else if (pc.mode == 1u) shade(i);
     else resolve(i);
 #endif

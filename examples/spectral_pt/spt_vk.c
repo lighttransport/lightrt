@@ -17,7 +17,7 @@
 
 #define SHADE_BINDINGS 13
 #define GRAPH_BINDINGS 9
-#define SU_HEAD 29
+#define SU_HEAD 33
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -31,21 +31,23 @@ typedef struct {
     SptRenderer base;
     lrt_vk_engine *e;
     const SptScene *s;
-    vk_pipeline shade, lb, glass, graph; /* the last three are valid if the scene needs them */
+    vk_pipeline shade[2], lb[2], glass[2], graph; /* valid if the scene needs them; [1]: spt_light.h */
     char name[160];
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 29-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * 33-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
  * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
  * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light,
- * clamp, the offset of the graph programs, cone_px and cone_b. */
+ * clamp, the offset of the graph programs, cone_px, cone_b, caustics, ncast,
+ * cast_area and far. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
-    size_t nl = kh->nlights ? kh->nlights : 1;
+    const size_t nlc = kh->nlights + kh->k.ncast; /* the glass triangles follow the lights */
+    size_t nl = nlc ? nlc : 1, np = kh->nlights ? kh->nlights : 1;
     size_t env_sz = kh->env_n ? kh->env_n + 1 : 1;
     static const float zero_env = 0.0f;
-    size_t fsz[9] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, nl, kh->ntris,
+    size_t fsz[9] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, np, kh->ntris,
                      (size_t)SPT_NB * 3, kh->ntris * 9, env_sz};
     const float *fsrc[9] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
                             kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm,
@@ -63,7 +65,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     for (int i = 0; i < 9; i++) {
         int head = i == 7 ? 20 : (i == 8 ? 21 : i);
         (*pu)[head] = (uint32_t)of;
-        if (kh->nlights == 0 && (i == 3 || i == 4)) memset(*pf + of, 0, sizeof(float));
+        if ((nlc == 0 && i == 3) || (kh->nlights == 0 && i == 4)) memset(*pf + of, 0, sizeof(float));
         else memcpy(*pf + of, fsrc[i], fsz[i] * sizeof(float));
         of += fsz[i];
     }
@@ -80,9 +82,12 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[25], &k->clamp, sizeof(float));
     memcpy(&hd[27], &k->cone_px, sizeof(float));
     memcpy(&hd[28], &k->cone_b, sizeof(float));
+    hd[29] = k->caustics; hd[30] = k->ncast;
+    memcpy(&hd[31], &k->cast_area, sizeof(float));
+    memcpy(&hd[32], &k->far, sizeof(float));
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
-        if (kh->nlights == 0 && i == 2) (*pu)[ou] = 0;
+        if (nlc == 0 && i == 2) (*pu)[ou] = 0;
         else if (usz[i]) memcpy(*pu + ou, usrc[i], usz[i] * sizeof(uint32_t));
         ou += usz[i];
     }
@@ -234,7 +239,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                                         b[B_SRAYS], b[B_SHADOWS]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
              vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
-             vk_descriptors_bind(e, v->shade.dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade) &&
+             vk_descriptors_bind(e, v->shade[0].dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade) &&
              (!kh->nprog || (v->graph.valid && vk_descriptors_bind(e, v->graph.dsl, gb, GRAPH_BINDINGS, &pools[3], &set_graph)));
     }
 
@@ -276,6 +281,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     sp.spp = (uint32_t)spp;
     sp.max_depth = (uint32_t)depth;
     sp.write_pm = prim_mat != NULL;
+    int light = 0; /* 1: the particles of spt_light.h, after the camera paths */
+    const vk_pipeline *shade = &v->shade[0], *lb = &v->lb[0], *glass = &v->glass[0];
     for (int chunk = 0; ok; chunk++) {
         VkCommandBuffer cb = vk_cmd_begin(e);
         ok = cb != VK_NULL_HANDLE;
@@ -290,25 +297,29 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, NULL, 0, NULL);
         if (chunk == 0) {
             sp.mode = 0;
-            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 0);
+            record(cb, shade, set_shade, &sp, sizeof sp, G, 0);
         }
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
             if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
             /* Each LightBSDF shader takes its own hits, so the two need no barrier between
-             * them; v->shade takes the rest and writes what they test, so it waits for both. */
+             * them; the base takes the rest and writes what they test, so it waits for both. */
             sp.mode = 1;
-            if (v->lb.valid) record(cb, &v->lb, set_shade, &sp, sizeof sp, G, 1);
-            if (v->glass.valid) record(cb, &v->glass, set_shade, &sp, sizeof sp, G, !v->lb.valid);
-            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
-            if (kh->k.emit) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
+            if (lb->valid) record(cb, lb, set_shade, &sp, sizeof sp, G, 1);
+            if (glass->valid) record(cb, glass, set_shade, &sp, sizeof sp, G, !lb->valid);
+            record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
+            if (kh->k.emit && !light) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
             sp.mode = it == chunk_n - 1 ? 3 : 2;
-            record(cb, &v->shade, set_shade, &sp, sizeof sp, G, 1);
+            record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
         }
         uint32_t alive = 0;
         ok = vk_cmd_end_submit(e, cb) && read_device(e, &b[B_ALIVE], &alive, sizeof alive);
-        if (alive == 0) break;
+        if (alive || !ok) continue;
+        if (light || !kh->k.caustics || !v->shade[1].valid) break;
+        light = 1;
+        shade++, lb++, glass++;
+        chunk = -1; /* start the particles */
     }
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
     ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
@@ -363,9 +374,11 @@ static int vk_graph(SptRenderer *rr, const SptKHost *kh, uint32_t n, const SptPa
 
 static void vk_rdestroy(SptRenderer *rr) {
     VkRenderer *v = (VkRenderer *)rr;
-    if (v->shade.valid) vk_pipeline_destroy(v->e, &v->shade);
-    if (v->lb.valid) vk_pipeline_destroy(v->e, &v->lb);
-    if (v->glass.valid) vk_pipeline_destroy(v->e, &v->glass);
+    for (int i = 0; i < 2; i++) {
+        if (v->shade[i].valid) vk_pipeline_destroy(v->e, &v->shade[i]);
+        if (v->lb[i].valid) vk_pipeline_destroy(v->e, &v->lb[i]);
+        if (v->glass[i].valid) vk_pipeline_destroy(v->e, &v->glass[i]);
+    }
     if (v->graph.valid) vk_pipeline_destroy(v->e, &v->graph);
     lrt_vk_engine_destroy(v->e);
     free(v);
@@ -384,27 +397,31 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
      * for glass and the lobes of SPT_GR_LOBE (lb & 2). GRAPH and LB are constants, so that a
      * scene without programs or LightBSDF runs a shader without that code. */
     int lb = 0;
-    uint32_t spec_data[2] = {0, 0};
+    uint32_t spec_data[4] = {0, 0, 0, 0}; /* GRAPH, LB, CAUSTIC, LIGHT */
     for (size_t i = 0; v && i < s->nmats; i++) {
         const int special = s->mats[i].code && (s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
         if (s->mats[i].has_lb) lb |= special ? 2 : 1;
         if (s->mats[i].code && spec_data[0] < 2) spec_data[0] = special ? 2 : 1;
     }
     spec_data[1] = lb != 0;
-    const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
-    const VkSpecializationInfo spec = {2, entries, sizeof spec_data, spec_data};
+    spec_data[2] = s->caustics > 0 && (lb & 2);
+    const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    const VkSpecializationInfo spec = {4, entries, sizeof spec_data, spec_data};
     int ok = v != NULL;
     if (ok) {
         v->e = e;
-        const struct { vk_pipeline *p; const uint32_t *code; size_t bytes; int use; uint32_t nb, push; } pipe[4] = {
-            {&v->shade, spt_shade_spv, sizeof spt_shade_spv, 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
-            {&v->lb, spt_shade_lb_spv, sizeof spt_shade_lb_spv, lb & 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
-            {&v->glass, spt_shade_glass_spv, sizeof spt_shade_glass_spv, lb & 2, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
-            {&v->graph, spt_graph_spv, sizeof spt_graph_spv, spec_data[0] != 0, GRAPH_BINDINGS, 12u}};
-        for (int i = 0; ok && i < 4; i++)
-            if (pipe[i].use)
-                ok = pipe[i].p->valid = vk_pipeline_build(e, pipe[i].code, pipe[i].bytes, pipe[i].nb, NULL,
-                                                          pipe[i].push, i < 3 ? &spec : NULL, pipe[i].p);
+        for (int k = 0; k <= (int)spec_data[2]; k++) {
+            spec_data[3] = (uint32_t)k;
+            const struct { vk_pipeline *p; const uint32_t *code; size_t bytes; int use; uint32_t nb, push; } pipe[4] = {
+                {&v->shade[k], spt_shade_spv, sizeof spt_shade_spv, 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->lb[k], spt_shade_lb_spv, sizeof spt_shade_lb_spv, lb & 1, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->glass[k], spt_shade_glass_spv, sizeof spt_shade_glass_spv, lb & 2, SHADE_BINDINGS, (uint32_t)sizeof(ShadePush)},
+                {&v->graph, spt_graph_spv, sizeof spt_graph_spv, spec_data[0] != 0 && k == 0, GRAPH_BINDINGS, 12u}};
+            for (int i = 0; ok && i < 4; i++)
+                if (pipe[i].use)
+                    ok = pipe[i].p->valid = vk_pipeline_build(e, pipe[i].code, pipe[i].bytes, pipe[i].nb, NULL,
+                                                              pipe[i].push, i < 3 ? &spec : NULL, pipe[i].p);
+        }
         if (!ok) fprintf(stderr, "vk: pipeline: %s\n", lrt_vk_engine_last_error(e));
     }
     if (!ok) {

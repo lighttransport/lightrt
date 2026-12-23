@@ -83,6 +83,51 @@ void spt_aniso_table(float *e) {
     }
 }
 
+/* spt_light.h: list the thick glass triangles, if a lamp or the sun can light them. 0: out of memory. */
+static int host_caustics(SptKHost *o, const SptScene *s) {
+    SptKScene *k = &o->k;
+    size_t nc = 0;
+    int lamps = s->sun.data != NULL;
+    for (size_t i = 0; i < s->nlights; i++) lamps |= !(s->mats[s->mat[s->light_tris[i]]].g_flags & SPT_GF_EMIT);
+#define CASTS(t) (s->mats[s->mat[t]].code && (s->mats[s->mat[t]].g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS)
+    for (size_t t = 0; t < s->ntris; t++) nc += CASTS(t);
+    if (!nc || !lamps || s->caustics <= 0) return 1;
+    o->cast_tris = (uint32_t *)malloc((s->nlights + nc) * sizeof(uint32_t));
+    o->cast_cdf = (float *)malloc((s->nlights + nc) * sizeof(float));
+    if (!o->cast_tris || !o->cast_cdf) return 0;
+    if (s->nlights) {
+        memcpy(o->cast_tris, s->light_tris, s->nlights * sizeof(uint32_t));
+        memcpy(o->cast_cdf, s->light_cdf, s->nlights * sizeof(float));
+    }
+    uint32_t *ct = o->cast_tris + s->nlights;
+    float *cc = o->cast_cdf + s->nlights;
+    double sum = 0.0, total = 0.0;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t j = 0;
+        total = sum;
+        sum = 0.0;
+        for (size_t t = 0; t < s->ntris; t++) {
+            if (!CASTS(t)) continue;
+            SptSurf sp;
+            spt_surf(k, (uint32_t)t, 0.0f, 0.0f, &sp);
+            sum += sp.area;
+            ct[j] = (uint32_t)t;
+            if (pass) cc[j] = (float)(sum / total);
+            j++;
+        }
+    }
+#undef CASTS
+    if (!(total > 0.0)) return 1;
+    cc[nc - 1] = 1.0f;
+    k->light_tris = o->cast_tris;
+    k->light_cdf = o->cast_cdf;
+    k->ncast = (uint32_t)nc;
+    k->cast_area = (float)total;
+    k->far = 4e5f * k->eps; /* eps is 1e-5 of the largest coordinate */
+    k->caustics = (uint32_t)s->caustics;
+    return 1;
+}
+
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *o) {
     memset(o, 0, sizeof *o);
@@ -272,6 +317,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     spt_cross(c->up, c->right, c->fwd);
     c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
     c->tan_w = c->tan_h * (float)w / (float)h;
+    if (!host_caustics(o, s)) { spt_khost_free(o); return 0; }
     return 1;
 }
 
@@ -305,6 +351,8 @@ void spt_khost_free(SptKHost *k) {
     free(k->tex);
     free(k->env_cdf);
     free(k->prog);
+    free(k->cast_tris);
+    free(k->cast_cdf);
     memset(k, 0, sizeof *k);
 }
 
@@ -358,6 +406,24 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
 #pragma omp parallel for reduction(+ : alive)
         for (long i = 0; i < (long)N; i++)
             alive += spt_k_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
+    }
+    if (ok && kk.caustics) { /* spt_light.h */
+        kk.cone_px = 0.0f; /* a particle has no footprint */
+#pragma omp parallel for
+        for (long i = 0; i < (long)N; i++) spt_k_light_start(&kk, (uint32_t)i, P, rays, S);
+    }
+    for (long alive = kk.caustics != 0u; ok && alive;) {
+        tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
+#pragma omp parallel for schedule(dynamic, 1024)
+        for (long i = 0; i < (long)N; i++) {
+            if (kk.prog) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
+            spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S);
+        }
+        tr->occluded(tr, (const lrt_ray *)srays, occ, N);
+        alive = 0;
+#pragma omp parallel for reduction(+ : alive)
+        for (long i = 0; i < (long)N; i++)
+            alive += spt_k_light_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
     }
     free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec);
     return ok;

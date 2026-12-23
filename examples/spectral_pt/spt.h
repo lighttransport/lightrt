@@ -67,6 +67,7 @@ typedef struct SptScene {
     SptTexture sun;         /* 1x1 spectral radiance, data NULL if none */
     float sun_dir[3];       /* unit, towards the sun */
     float sun_half_angle;   /* radians */
+    int caustics;           /* particles per pixel, spt_light.h; ignored without thick glass and a lamp or sun */
 } SptScene;
 
 typedef struct SptCamera {
@@ -110,6 +111,8 @@ typedef struct SptKHost {
     float *tex;
     float *env_cdf;   /* env.w * env.h + 1 cumulative weights, or NULL */
     uint32_t *prog;   /* instructions of all graph programs */
+    uint32_t *cast_tris; /* with caustics: the lights and the thick glass triangles */
+    float *cast_cdf;
     float cmf[SPT_NB * 3];
     size_t nprog, ntexels; /* words */
     size_t ntris, nmats, ntex, nlights, env_n;

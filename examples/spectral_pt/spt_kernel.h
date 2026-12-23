@@ -80,6 +80,11 @@
 typedef struct SptRay { float org[3], tmin, dir[3], tmax; } SptRay;   /* == lrt_ray */
 typedef struct SptHit { float t, u, v; uint32_t prim_id; } SptHit;    /* == lrt_hit */
 
+/* SptPath.mirror: the last bounce was a diffracting surface's delta lobe or glass that light
+ * sampling cannot evaluate; with caustics also: a path from the lamps could end at the first
+ * vertex (and has met no skin since), and the last vertex was thick glass */
+enum { SPT_VIA_MIRROR = 1, SPT_VIA_OPEN = 2, SPT_VIA_GLASS = 4, SPT_VIA_CAUSTIC = 6 };
+
 typedef struct SptPath {
     float T[SPT_NLAMBDA];
     float lam[SPT_NLAMBDA];
@@ -89,7 +94,7 @@ typedef struct SptPath {
     uint32_t medium; /* 0 = outside, else 1 + material of the medium the path is in */
     uint32_t sample; /* sample index of the current path */
     uint32_t depth;  /* events so far on the current path */
-    uint32_t mirror; /* 1 if the last bounce was a diffracting surface's delta lobe */
+    uint32_t mirror; /* SPT_VIA_* */
     uint32_t mono;   /* 1 once a dispersive surface has left only lane 0 */
     float cone;      /* --mipmaps: width of the path's cone at the ray's origin */
     float sigma[3];  /* absorption per unit length at lanes 0-2, inside glass */
@@ -167,6 +172,10 @@ typedef struct SptKScene {
     uint32_t lb;     /* a material has lb != 0: three wavelengths per path */
     uint32_t glass;  /* a material has SPT_GF_GLASS or SPT_GF_LOBE */
     uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
+    /* spt_light.h: particles per pixel (0: off), the thick glass triangles after the lights in
+     * light_tris and light_cdf, their area, and a distance that leaves the scene */
+    uint32_t caustics, ncast;
+    float cast_area, far;
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
@@ -1015,6 +1024,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     uint32_t d1 = depth + 1u;
     const uint32_t mirror = p->mirror;
     p->mirror = 0u;
+    const int caustic = s->caustics && (mirror & SPT_VIA_CAUSTIC) == SPT_VIA_CAUSTIC; /* spt_light.h draws it */
     if (s->cone_px > 0.0f && !p->medium && h->prim_id != SPT_NO_HIT) p->cone += spt_cone(s, p) * h->t;
     if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT) /* a segment inside glass */
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * h->t);
@@ -1115,7 +1125,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                 for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
             spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
         }
-        if (mirror && s->has_sun) { /* the sun in a mirror: light sampling cannot find it */
+        if ((mirror & SPT_VIA_MIRROR) && s->has_sun && !caustic) { /* the sun in a mirror: light sampling cannot find it */
             float d2 = 0.0f; /* 2 (1 - cos), without cancellation */
             for (int c = 0; c < 3; c++) d2 += (r->dir[c] - s->sun_dir[c]) * (r->dir[c] - s->sun_dir[c]);
             if (d2 < 2.0f * s->sun_omc) {
@@ -1256,7 +1266,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
 
     /* emission hit by the path (front face only), MIS against NEE */
     const int varying = with_lb && (m->g_flags & SPT_GF_EMIT); /* emission from the graph */
-    if (!exiting && (m->emissive || varying) && cos_front > 0.0f) {
+    if (!exiting && (m->emissive || varying) && cos_front > 0.0f && (varying || !caustic)) {
         float w = 1.0f;
         if (p->pdf_bsdf > 0.0f && s->tri_light[tri] >= 0.0f) { /* no light: a graph that seemed dark there */
             uint32_t li = (uint32_t)s->tri_light[tri];
@@ -1301,7 +1311,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const float *lobe = glass && (m->g_flags & SPT_GF_LOBE) && s->rec[i * SPT_GR_N + SPT_GR_LOBE] > 0.0f ? s->rec + i * SPT_GR_N : 0;
     /* thin: light reaches the surface from both sides */
     const int thin = lobe ? lobe[SPT_GR_LOBE] == SPT_LOBE_TRANSLUCENT || lobe[SPT_GR_LOBE] == SPT_LOBE_HAIR : glass && (m->g_flags & SPT_GF_THIN);
-    const int inside = glass && !lobe && !thin && (m->g_flags & SPT_GF_GLASS) && cos_front < 0.0f;
+    const int thick = glass && !lobe && !thin && (m->g_flags & SPT_GF_GLASS);
+    const int inside = thick && cos_front < 0.0f;
+    /* open: neither thick glass, skin nor (below) a mirror at the first vertex, no skin since */
+    const uint32_t open = !s->caustics || exiting || ggx || (depth == 0u ? thick : !(mirror & SPT_VIA_OPEN)) ? 0u : SPT_VIA_OPEN;
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
         const float *t = g ? g : s->tex + m->lb;
@@ -1450,6 +1463,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             sr->tmax += 2.0f * s->eps * sg;
         }
     }
+    /* a lamp or the sun reflected in thick glass: spt_light.h draws it, except at the last
+     * vertex, where the path could not have gone on to the lamp */
+    if (thick && open && d1 < s->max_depth && sh->valid && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light))) sh->valid = 0u;
     if (with_lb == 2 && sh->valid)
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * sr->tmax);
 
@@ -1493,7 +1509,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = b.delta ? 0.0f : b.pdf;
-        p->mirror = b.delta != 0;
+        p->mirror = (b.delta ? SPT_VIA_MIRROR : 0u) | open | (thick ? SPT_VIA_GLASS : 0u);
         for (int j = 0; j < 3; j++) p->T[j] *= b.weight[j];
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
             (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {
@@ -1525,7 +1541,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (kind == 0 || !(spt_dot(wi, n) > 0.0f)) { p->alive = 0u; spt_inert(r); return; }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = pdf;
-        p->mirror = kind == 2;
+        p->mirror = kind == 2 ? SPT_VIA_MIRROR | (depth ? open : 0u) : open;
         for (int j = 0; j < 3; j++) p->T[j] *= weight[j];
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
             (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {
@@ -1549,6 +1565,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     r->tmin = 0.0f;
     r->tmax = 1e30f;
     p->pdf_bsdf = lz / SPT_PI;
+    p->mirror = open;
     float fb = exiting ? spt_exit_lobe(s->tex, mx, lz) : 1.0f;
     for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= kd[j] * fb; /* f cos / pdf */
     if (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))
@@ -1584,5 +1601,7 @@ SPT_FN uint32_t spt_k_resolve(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     spt_inert(&rays[i]);
     return 0u;
 }
+
+#include "spt_light.h"
 
 #endif

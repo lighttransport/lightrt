@@ -1,0 +1,333 @@
+// spt_light.glsl - ../spt_light.h for Vulkan (keep the two in step); included by spt_shade.comp.
+
+const float LIGHT_FREE = 0.25; // SPT_LIGHT_FREE
+
+#ifndef SPT_LB
+layout(std430, binding = 8) buffer XyzBits { uint xyz_bits[]; };
+layout(std430, binding = 9) buffer BandBits { uint band_bits[]; };
+
+void splat(uint i, vec4 lam, vec4 L) {
+    const float w = (LAMBDA1 - LAMBDA0) / float(NL);
+    for (uint j = 0u; j < NL; j++) {
+        if (!(L[j] > 0.0)) continue;
+        vec3 c = cmf_eval(lam[j]);
+        for (uint k = 0u; k < 3u; k++) {
+            uint a = i * 3u + k, old = xyz_bits[a], seen;
+            while ((seen = atomicCompSwap(xyz_bits[a], old, floatBitsToUint(uintBitsToFloat(old) + L[j] * c[k] * w))) != old) old = seen;
+        }
+        int b = int((lam[j] - LAMBDA0) / 5.0);
+        if (b >= 0 && b < int(NBANDS)) {
+            uint a = i * NBANDS + uint(b), old = band_bits[a], seen;
+            while ((seen = atomicCompSwap(band_bits[a], old, floatBitsToUint(uintBitsToFloat(old) + L[j] * w / 5.0))) != old) old = seen;
+        }
+    }
+}
+
+uint cdf_find(uint at, uint n, float u) {
+    uint lo = 0u, hi = n - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2u;
+        if (light_cdf(at + mid) < u) lo = mid + 1u; else hi = mid;
+    }
+    return lo;
+}
+
+void light_start(uint i) {
+    const uint pass_ = P[i].sample_;
+    P[i].alive = 1u;
+    P[i].depth = 0u;
+    P[i].medium = 0u;
+    P[i].mirror = 0u;
+    P[i].mono = 0u;
+    P[i].cone = 0.0;
+    P[i].sigma = vec4(0.0);
+    S[i].valid = 0u;
+    vec3 x = rnd(i, pass_, 0u, 0u) + vec3(0.0, 1.0, 2.0) / 3.0;
+    vec4 lam = vec4(LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)), 0.0);
+    lam.w = lam.x;
+    vec4 T = vec4(vec3(float(NL) / 3.0), 0.0);
+    const uint target = light_tris(pc.nlights + cdf_find(pc.nlights, NCAST, rnd(i, pass_, 0u, 4u)));
+    float su = sqrt(rnd(i, pass_, 0u, 5u)), sv = rnd(i, pass_, 0u, 6u), pdf = 0.0;
+    S[i].light = target;
+    Surf y = surf(target, sv * su, 1.0 - su);
+    y.ng = safe_normalize(y.ng);
+    float u1 = rnd(i, pass_, 0u, 2u), u2 = rnd(i, pass_, 0u, 3u);
+    const float ps = HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0;
+    vec3 d, o;
+    float w = CAST_AREA;
+    if (rnd(i, pass_, 0u, 1u) < ps) {
+        float t = u1 * SUN_OMC, ct = 1.0 - t, st = sqrt(t * (2.0 - t)), ph = 2.0 * PI * u2;
+        vec3 sdir = SUN_DIR, sx, sy;
+        frame(sdir, sx, sy);
+        d = -(st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir);
+        o = y.p - d * FAR;
+        w *= 2.0 * PI * SUN_OMC / ps * abs(dot(y.ng, d));
+        for (uint j = 0u; j < 3u; j++) T[j] *= w * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]);
+    } else {
+        const uint li = cdf_find(0u, pc.nlights, u1), lt = light_tris(li), lb = mat(lt) * 24u;
+        float b = sqrt(rnd(i, pass_, 0u, 7u));
+        Surf l = surf(lt, u2 * b, 1.0 - b);
+        l.ng = safe_normalize(l.ng);
+        o = l.p + l.ng * pc.eps;
+        d = y.p - o;
+        if (rnd(i, pass_, 0u, 8u) < LIGHT_FREE) {
+            vec3 tx, ty;
+            const float ph = 2.0 * PI * sv;
+            frame(l.ng, tx, ty);
+            d = su * cos(ph) * tx + su * sin(ph) * ty + sqrt(max(0.0, 1.0 - su * su)) * l.ng;
+            S[i].light = NO_HIT;
+        }
+        d = safe_normalize(d);
+        const float cx = dot(d, l.ng);
+        pdf = cx / PI;
+        w = !(cx > 0.0) || (mats(lb + 23u) & SPT_GF_EMIT) != 0u ? 0.0 : l.area / (light_pmf(li) * (1.0 - ps)) * cx;
+        for (uint j = 0u; j < 3u; j++)
+            T[j] *= w * tex_eval(mats(lb + 3u), mats(lb + 4u), mats(lb + 5u), l.uv.x, l.uv.y, lam[j]);
+    }
+    P[i].T = T;
+    P[i].lam = lam;
+    P[i].pdf_bsdf = pdf;
+    float r[8];
+    set_ray(r, o, d, 0.0, 1e30);
+    store_ray(i, r);
+    if (!(T.x + T.y + T.z > 0.0)) { P[i].alive = 0u; inert_ray(i); }
+}
+
+void light_resolve(uint i) {
+    if (S[i].valid != 0u && occ[i * 4u + 3u] == NO_HIT) splat(S[i].light, P[i].lam, S[i].L);
+    if (P[i].alive == 0u) {
+        S[i].valid = 0u;
+        if ((P[i].sample_ & 0x7FFFFFFFu) + 1u >= CAUSTICS) return;
+        P[i].sample_ += 1u;
+        light_start(i);
+    }
+    if (pc.mode == 3u) atomicAdd(count_alive, 1u);
+}
+#endif
+
+// the surface at a particle's hit; h_n and h_ns face where the particle came from
+uint h_mb, h_tri;
+vec3 h_n, h_ns;
+vec4 h_kd, h_lam;
+bool h_mono, h_thin, h_lobe;
+
+void light_normals(vec3 dir, out vec3 n, out vec3 ns) {
+    const float side = dot(h_n, dir) < 0.0 ? 1.0 : -1.0;
+    n = side * h_n;
+    ns = side * h_ns;
+    if (!(dot(ns, dir) < 0.0)) ns = n;
+}
+
+#ifdef SPT_LB
+Lb light_view(vec3 dir, vec3 ns) {
+    Lb b = lb_init(h_mb, h_mono, h_mono ? h_kd.xxx : h_kd.xyz, h_mono ? h_lam.xxx : h_lam.xyz, ns, dir, h_tri);
+#if SPT_LB == 2
+    lb_glass(b, h_mono, h_thin);
+    if (h_lobe && REC[g_rec + SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
+        lb_brush(ns, tri_du(h_tri), 0.0, b.tx, b.ty);
+        b.v = lb_normalize(-vec3(dot(dir, b.tx), dot(dir, b.ty), dot(dir, ns)));
+    }
+#endif
+    return b;
+}
+#endif
+
+// f |cos| for light from wi and a viewer along dir, exactly as a camera path evaluates it
+bool light_eval(vec3 dir, vec3 wi, out vec4 f) {
+    vec3 n, ns;
+    f = vec4(0.0);
+    light_normals(dir, n, ns);
+    const float cn = dot(n, wi), cs = dot(ns, wi);
+    if (!(cn * cs > 0.0) || (!h_thin && !(cs > 0.0))) return false;
+#ifdef SPT_LB
+    Lb b = light_view(dir, ns);
+    vec3 l = vec3(dot(wi, b.tx), dot(wi, b.ty), cs), g;
+#if SPT_LB == 2
+    float pdf = h_lobe ? lobe_eval(b, l, g) : lb_glass_eval(b, false, l, g);
+#else
+    float pdf = lb_eval_wi(b, l, g);
+#endif
+    f.xyz = g;
+    return pdf > 0.0;
+#else
+    f = h_kd / PI * cs;
+    return true;
+#endif
+}
+
+void light_shade(uint i) {
+#ifdef SPT_LB
+    if (owner(i) != uint(SPT_LB)) return;
+#else
+    if (owner(i) != 0u) return;
+#endif
+    const uint target = S[i].light, pass_ = P[i].sample_, tri = hits[i * 4u + 3u];
+    float sr[8];
+    S[i].valid = 0u;
+    set_ray(sr, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, -1.0);
+    store_sray(i, sr);
+    if (P[i].alive == 0u) return;
+    const uint depth = P[i].depth, d1 = depth + 1u;
+    P[i].depth = d1;
+    P[i].alive = 0u; // until the end
+    const vec3 wi = -vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]);
+    inert_ray(i);
+    if (tri == NO_HIT || (depth == 0u && target != NO_HIT && tri != target)) return;
+    const uint mb = mat(tri) * 24u, gf = mats(mb + 23u);
+    if (mats(mb + 7u) != 0u) return;
+    const float ht = uintBitsToFloat(hits[i * 4u]), hu = uintBitsToFloat(hits[i * 4u + 1u]), hv = uintBitsToFloat(hits[i * 4u + 2u]);
+    vec4 T = P[i].T;
+    vec3 sigma = P[i].sigma.xyz;
+    T.xyz *= exp(-sigma * ht);
+    float before = max(max(T.x, T.y), T.z);
+
+    Surf sp = surf(tri, hu, hv);
+    sp.ng = safe_normalize(sp.ng);
+    const bool back = !(dot(sp.ng, wi) > 0.0);
+    h_mb = mb;
+    h_tri = tri;
+    h_lam = P[i].lam;
+    h_n = back ? -sp.ng : sp.ng;
+    h_ns = shading_normal(tri, hu, hv, h_n);
+    for (uint j = 0u; j < NL; j++)
+        h_kd[j] = min(max(tex_eval(mats(mb), mats(mb + 1u), mats(mb + 2u), sp.uv.x, sp.uv.y, h_lam[j]), 0.0), 1.0);
+    h_mono = P[i].mono != 0u;
+    h_lobe = false;
+    h_thin = false;
+    if (GRAPH != 0u && (gf & SPT_GF_SCALE) != 0u) {
+        const uint g = i * SPT_GR_N;
+        T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
+    }
+#ifdef SPT_LB
+    if (GRAPH != 0u && mats(mb + 21u) != 0u) {
+        g_rec = i * SPT_GR_N;
+        if ((gf & SPT_GF_NORMAL) != 0u) h_ns = rec3(SPT_GR_NORMAL);
+        if ((gf & SPT_GF_KD) == 0u) h_kd.xyz = rec3(SPT_GR_BASE);
+    }
+    g_alb = mats(mb + 17u);
+#if SPT_LB == 2
+    const float kind = (gf & SPT_GF_LOBE) != 0u ? REC[g_rec + SPT_GR_LOBE] : 0.0;
+    h_lobe = kind > 0.0;
+    h_thin = h_lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : (gf & SPT_GF_THIN) != 0u;
+    const bool thick = !h_lobe && !h_thin && (gf & SPT_GF_GLASS) != 0u;
+#else
+    const bool thick = false;
+#endif
+    if (depth == 0u && !thick) return;
+    if (!h_mono && (lbf3(4u) != vec3(0.0) || lbf3(13u) != vec3(0.0))) {
+        h_mono = true;
+        P[i].mono = 1u;
+        T = vec4(3.0 * T.x, 0.0, 0.0, T.w);
+        before *= 3.0;
+    }
+#else
+    const bool thick = false;
+    if (depth == 0u) return;
+#endif
+    const float cg = abs(dot(sp.ng, wi));
+    if (!(cg > 1e-7)) return;
+    vec4 f;
+#ifdef SPT_LB
+    if (depth == 0u && P[i].pdf_bsdf > 0.0) // a lamp's particle: both densities per solid angle
+        T.xyz /= LIGHT_FREE * P[i].pdf_bsdf + (1.0 - LIGHT_FREE) * ht * ht / (cg * CAST_AREA);
+#endif
+
+    if (!thick && d1 < pc.max_depth) {
+        const vec3 eye = vec3(pc.eye_x, pc.eye_y, pc.eye_z);
+        const vec3 org = sp.p + (dot(h_n, eye - sp.p) > 0.0 ? pc.eps : -pc.eps) * h_n, e = eye - org;
+        const float d2 = dot(e, e), dist = sqrt(d2);
+        const vec3 o = -e / dist;
+        const float z = dot(o, vec3(pc.fwd_x, pc.fwd_y, pc.fwd_z));
+        const float x = 0.5 * (1.0 + dot(o, vec3(pc.right_x, pc.right_y, pc.right_z)) / (z * pc.tan_w)) * float(pc.w);
+        const float y = 0.5 * (1.0 - dot(o, vec3(pc.up_x, pc.up_y, pc.up_z)) / (z * pc.tan_h)) * float(pc.h);
+        if (z > 0.0 && x >= 0.0 && y >= 0.0 && x < float(pc.w) && y < float(pc.h) && light_eval(o, wi, f)) {
+            const float w = abs(dot(sp.ng, o)) / cg / d2 / (4.0 * pc.tan_w * pc.tan_h * z * z * z) * float(pc.spp) / float(CAUSTICS);
+            S[i].L = T * f * w * vec4(exp(-sigma * dist), 1.0);
+            S[i].valid = 1u;
+            S[i].light = uint(y) * pc.w + uint(x);
+            set_ray(sr, org, -o, 0.0, dist * (1.0 - 1e-4));
+            store_sray(i, sr);
+        }
+    }
+    if (d1 + 2u > pc.max_depth) return;
+
+    vec3 n, ns, o, l, weight = vec3(0.0);
+    float w = 1.0, pdf = 0.0, side;
+    const vec4 u = vec4(rnd(i, pass_, d1, 13u), rnd(i, pass_, d1, 3u), rnd(i, pass_, d1, 4u), rnd(i, pass_, d1, 14u));
+    uint how = 1u; // 2: weight is complete
+#if SPT_LB == 2
+    bool crossed = false, delta;
+    if (thick) {
+        const bool smooth_ = dot(h_n, h_ns) < 0.999999;
+        const bool flat_ = smooth_ && rnd(i, pass_, d1, 11u) < 0.1;
+        const vec3 h0 = h_ns;
+        if (smooth_) w = flat_ ? 10.0 : 1.0 / 0.9;
+        if (flat_) h_ns = h_n;
+        else if (!(dot(h_ns, wi) > 0.0)) return;
+        light_normals(-wi, n, ns);
+        Lb b = light_view(-wi, ns);
+        const vec3 a = back ? vec3(b.v.xy, -b.v.z) : b.v;
+        if (!lb_sample_mode(b.q, true, a, u, uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, pdf, crossed, delta)) return;
+        vec3 le = l;
+        if (back) l.z = -l.z;
+        o = safe_normalize(l.x * b.tx + l.y * b.ty + l.z * ns);
+        side = dot(o, n);
+        if (smooth_ && (side * dot(o, h0) > 0.0) == flat_) return;
+        if (!(side * l.z > 0.0)) return;
+        w *= abs(dot(ns, wi) * side) / (cg * abs(l.z));
+        if (l.z < 0.0) {
+            LbState si, so;
+            if (!lb_prepare(b.q, a, si) || !lb_prepare(b.q, le, so)) return;
+            w *= si.eta * si.eta;
+            for (int j = 0; j < 3; j++) T[j] *= si.w.coat_through[j] > 0.0 ? so.w.coat_through[j] / si.w.coat_through[j] : 0.0;
+            P[i].sigma.xyz = back ? vec3(0.0) : glass_sigma(b.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+        }
+        T.xyz *= w * weight;
+    } else
+#endif
+    {
+        light_normals(-wi, n, ns);
+#ifdef SPT_LB
+        Lb b = light_view(-wi, ns);
+#if SPT_LB == 2
+        if (h_lobe ? !lobe_draw(b, u, l, weight, pdf)
+                   : !lb_sample_mode(b.q, true, b.v, u, uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, pdf, crossed, delta)) return;
+#else
+        vec3 g;
+        how = lb_draw(b, u.x, u.y, u.z, u.w, l, weight);
+        if (how == 0u) return;
+        if (how == 1u) pdf = lb_eval_wi(b, l, g);
+#endif
+        o = safe_normalize(l.x * b.tx + l.y * b.ty + l.z * ns);
+#else
+        vec3 tx, ty;
+        frame(ns, tx, ty);
+        const float rr = sqrt(u.y), ph = 2.0 * PI * u.z;
+        l = vec3(rr * cos(ph), rr * sin(ph), sqrt(max(0.0, 1.0 - u.y)));
+        pdf = l.z / PI;
+        o = safe_normalize(l.x * tx + l.y * ty + l.z * ns);
+#endif
+        if (how == 1u && !(pdf > 0.0)) return;
+        side = dot(o, n);
+        w = abs(side) / cg;
+        if (how == 2u) {
+            if (!(side > 0.0)) return;
+            T.xyz *= w * weight;
+        } else {
+            if (!light_eval(-o, wi, f)) return;
+            T.xyz *= w * f.xyz / pdf;
+        }
+    }
+    const float after = max(max(T.x, T.y), T.z);
+    if (!(after > 0.0)) return;
+    if (depth >= 2u) {
+        const float a = min(after / before, 0.95);
+        if (rnd(i, pass_, d1, 5u) >= a) return;
+        T.xyz /= a;
+    }
+    float lr[8];
+    set_ray(lr, sp.p + (side > 0.0 ? pc.eps : -pc.eps) * n, o, 0.0, 1e30);
+    store_ray(i, lr);
+    P[i].T = T;
+    P[i].alive = 1u;
+}

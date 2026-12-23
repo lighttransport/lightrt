@@ -52,7 +52,7 @@ The SPIR-V is committed; after editing a shader run `vk/compile.sh` (needs
 shaded by one of them: `spt_shade` (starting and ending paths, sky, skin and
 Lambertian surfaces), `spt_shade_lb` (opaque LightBSDF surfaces) and
 `spt_shade_glass` (glass, hair and the other lobes). A scene runs only those it
-needs.
+needs. They share `vk/spt_light.glsl`, the port of `spt_light.h` (caustics).
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`
@@ -324,8 +324,9 @@ lb_transmission_depth 0.5
 Limits:
 
 - Light that a small lamp or the sun sends through *thick* glass is found only
-  by chance, so caustics are noisy. `--clamp` calms them but loses light. Skies
-  and large lights converge normally, and thin walls are sampled directly.
+  by chance, so caustics are noisy without `--caustics` (below). `--clamp` calms
+  them but loses light. Skies and large lights converge normally, and thin walls
+  are sampled directly.
 - Nested or overlapping glass, such as a liquid in a bottle, is not handled.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, and thin
   films (the soap bubble) lose their colours. Both print a warning.
@@ -337,6 +338,30 @@ Limits:
 A 512×512 image of a rough glass ball and block with 64 samples and
 `--depth 32` takes 3.1 s on Vulkan (RTX 3070), against 1.9 s with an opaque
 material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
+
+### Caustics
+
+`--caustics K` sends K particles per pixel from the lamps and the
+sun through thick glass, and connects every surface they reach to the camera
+(`spt_light.h`). Each light path is drawn from one end only: the camera leaves
+out exactly those that the particles draw, so the image has the same mean with
+any K. Off by default.
+
+K = 1 to 4 costs about nothing in the test scene below; use K near a quarter of
+`--spp` when the caustic matters most. In a scene with a 1 cm lamp above a glass
+ball and block, 512 samples and K = 16 lower the noise of the brightest 8×8
+block from 28.7 % to 5.1 %; that would take about 30 times the samples.
+
+These stay with the camera, as noisy as before:
+
+- a caustic seen through thick glass or in a mirror, and all light on glass itself,
+- light that meets skin on its way,
+- lamps whose emission comes from a material graph,
+- skies, which need no particles.
+
+With `--mipmaps`, particles read textures at the finest level. On CUDA and
+Vulkan the particles' sums depend on the order of the threads, so two runs can
+differ in the last bits.
 
 ## MaterialX graphs
 
@@ -737,6 +762,13 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     computed in Python (1e-7); three mixes of surfaces equal the weighted sums of their
     parts (mean within 0.4 %, 8×8 blocks within 2 %). CUDA and Vulkan match the CPU on
     hair and on a mix with glass (rel RMSE < 1e-2).
+28. Caustics: `scripts/check_caustics.py` compares `--caustics` with path tracing
+    over several seeds in five scenes, three of them lit through a glass slab, so
+    that path tracing converges as well: same mean within four standard errors
+    + 0.1 %, and no 8×8 blocks that stand out. CUDA and Vulkan match the CPU. It
+    reports a missing shading-normal factor, a reflection counted at both ends, a
+    wrong density and a lamp counted at both ends. It misses a coat whose two
+    directions are swapped, which changes one scene by 0.6 %.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the
