@@ -362,7 +362,7 @@ for be in cpu cuda vk; do
 done
 # 29. volumes: scripts/check_volumes.py on OpenVDB's sample files
 if [ -f "${LRT_VDB_SAMPLES:-}/smoke.vdb" ]; then
-    for be in cpu cuda; do
+    for be in cpu cuda vk; do
         if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
             --out "$OUT/probe_$be" >/dev/null 2>&1; then
             [ "$be" = cpu ] && n=128 || n=512

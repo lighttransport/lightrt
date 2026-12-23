@@ -302,11 +302,17 @@ static int vk_buffer_read(lrt_vk_engine *e, vk_buffer *b, void *dst,
 /* ------------------------------------------------------------------------- */
 /* Compute pipeline construction.                                            */
 /* ------------------------------------------------------------------------- */
+#define VK_MAX_BINDINGS 24 /* storage buffers of one pipeline */
+
 static int vk_pipeline_build(lrt_vk_engine *e, const uint32_t *spv,
                              size_t spv_bytes, uint32_t num_bindings,
                              const VkDescriptorType *types, uint32_t push_size,
                              const VkSpecializationInfo *spec, vk_pipeline *out) {
     VkResult r;
+    if (num_bindings > VK_MAX_BINDINGS) {
+        vk_set_errf(e, "more than VK_MAX_BINDINGS buffers", VK_ERROR_TOO_MANY_OBJECTS);
+        return 0;
+    }
     VkShaderModuleCreateInfo smi;
     memset(&smi, 0, sizeof(smi));
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -318,7 +324,7 @@ static int vk_pipeline_build(lrt_vk_engine *e, const uint32_t *spv,
         return 0;
     }
 
-    VkDescriptorSetLayoutBinding binds[16];
+    VkDescriptorSetLayoutBinding binds[VK_MAX_BINDINGS];
     memset(binds, 0, sizeof(binds));
     for (uint32_t i = 0; i < num_bindings; i++) {
         binds[i].binding = i;
@@ -395,6 +401,10 @@ static int vk_descriptors_bind(lrt_vk_engine *e, VkDescriptorSetLayout dsl,
                                const vk_buffer *buffers, uint32_t n,
                                VkDescriptorPool *out_pool,
                                VkDescriptorSet *out_set) {
+    if (n > VK_MAX_BINDINGS) {
+        vk_set_errf(e, "more than VK_MAX_BINDINGS buffers", VK_ERROR_TOO_MANY_OBJECTS);
+        return 0;
+    }
     VkDescriptorPoolSize ps;
     ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     ps.descriptorCount = n;
@@ -421,8 +431,8 @@ static int vk_descriptors_bind(lrt_vk_engine *e, VkDescriptorSetLayout dsl,
         vkDestroyDescriptorPool(e->device, *out_pool, NULL);
         return 0;
     }
-    VkDescriptorBufferInfo bi[16];
-    VkWriteDescriptorSet w[16];
+    VkDescriptorBufferInfo bi[VK_MAX_BINDINGS];
+    VkWriteDescriptorSet w[VK_MAX_BINDINGS];
     memset(w, 0, sizeof(w));
     for (uint32_t i = 0; i < n; i++) {
         bi[i].buffer = buffers[i].buf;

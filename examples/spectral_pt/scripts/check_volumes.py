@@ -11,6 +11,8 @@
   spectrum light_volume_spectral with an extinction that steps from 1 to 0 to 2: each 5 nm band,
            and each block, is that of a grey volume within 1 %, and unchanged where the extinction is 0
   fire     light_volume with density, soot and temperature computed from the grids: cuda against the CPU
+  lamp     what a fire lights (a floor, a wall, a cloud) with and without --vdb-lamp: the same light
+           within 3 %, with less than 0.6 of the noise per pixel
   memory   the same image from grids in 16 and in 8 bits, chosen by --vram-mb
 
 usage: check_volumes.py --bin build/spectral_pt --samples DIR --out DIR [--mtlxrender M] [--backend B]
@@ -212,18 +214,43 @@ def fire():
     return r.returncode == 0, r.stdout.strip()
 
 
+def lamp():
+    wall = "v -3 -1.2 -1.5\nv 3 -1.2 -1.5\nv 3 2 -1.5\nv -3 2 -1.5\no wall\nusemtl metal\nf -4 -3 -2 -1\n"
+    s, d, n = scene("lamp", PLATE + wall, "env_constant 380 400 0 0\n"), a.out / "lamp", 64
+    (d / "s.cam").write_text("eye 0 0.3 4.5\ntarget 0 -0.2 0\nup 0 1 0\nfov 40\n")
+    vol = ["--vdb", a.samples / "fire.vdb", "--vdb-scale", 0.02, "--vdb-center", "-0.6,0,0", "--vdb-density", 1,
+           "--vdb-albedo", "0.8,0.8,0.8", "--vdb-kelvin", 2200, "--vdb-fire", 20]
+    cloud = ["--vdb", a.samples / "smoke.vdb", "--vdb-scale", 0.012, "--vdb-center", "1.2,-0.3,0", "--vdb-density", 15]
+    parts = {"floor": (4, 60, 48, 62), "cloud": (49, 58, 27, 43), "wall": (20, 30, 27, 35)}
+    mean, noise = {}, {}
+    for on in (0, 1):
+        im = []
+        for seed in (1, 2):
+            out = d / f"{a.backend}{on}{seed}"
+            run([a.bin, *s, "--w", n, "--h", n, *vol, "--vdb-lamp", on, *cloud, "--spp", 4 * a.spp, "--seed", seed, "--backend", a.backend, "--out", out])
+            im.append([[sum(b[x] for b in row) for x in range(n)] for row in read(str(out) + ".exr")[2]])
+        for k, (x0, x1, y0, y1) in parts.items():
+            v = [(im[0][y][x], im[1][y][x]) for y in range(y0, y1) for x in range(x0, x1)]
+            mean[k, on] = sum(p + q for p, q in v) / 2 / len(v)
+            noise[k, on] = (sum((p - q) ** 2 for p, q in v) / 2 / len(v)) ** 0.5 / mean[k, on]
+    e = {k: mean[k, 1] / mean[k, 0] - 1 for k in parts}
+    text = ", ".join(f"{k} {e[k]:+.4f} noise {noise[k, 0]:.3f} -> {noise[k, 1]:.3f}" for k in parts)
+    # the cloud without lamp samples is too noisy for a tight limit on its mean
+    return all(abs(e[k]) < (0.1 if k == "cloud" else 0.03) and noise[k, 1] < 0.6 * noise[k, 0] for k in parts), text
+
+
 SKY1 = "env_constant 380 400 1 1\n"
 jobs = [("furnace sky", lambda: furnace("sky", "", SKY1)),
         ("furnace glowing box", lambda: furnace("box", box(8, "room", "glow", True), "")),
         ("furnace glass ball", lambda: furnace("glass", ball((0, 0, 0), 0.4, "glass"), SKY1)),
-        ("spectrum", spectrum), ("memory", memory)]
+        ("spectrum", spectrum), ("memory", memory), ("lamp", lamp)]
 if a.backend != "cpu":
     jobs += [("scene", lights), ("fire", fire)]
 if a.mtlxrender:
     v = [*SMOKE, "--vdb-density", 20]
     f = [a.samples / "fire.vdb", "--vdb-scale", "0.02", "--vdb-center", "0,0,0", "--vdb-density", 10, "--vdb-fire", 40, "--vdb-albedo", "0.5,0.5,0.5"]
     # close to the flames, for the difference is measured against the image's mean
-    dark, off = "env_constant 380 400 0 0\n", ["--env-intensity", 0]
+    dark, off = "env_constant 380 400 0 0\n", ["--env-intensity", 0, "--vdb-lamp", 0]
     jobs += [("ref sky", lambda: reference("sky", v, SKY1, [])),
              ("ref coloured", lambda: reference("coloured", v + ["--vdb-color", "1,0.6,0.3", "--vdb-albedo", "0.95,0.8,0.5"], SKY1, [])),
              ("ref fire", lambda: reference("fire", f, dark, off, "0,-0.6,1.1", "0,-0.6,0", 2048))]

@@ -68,6 +68,7 @@ typedef struct SptScene {
     float sun_dir[3];       /* unit, towards the sun */
     float sun_half_angle;   /* radians */
     int caustics;           /* particles per pixel, spt_light.h; ignored without thick glass and a lamp or sun */
+    int volumes;            /* --vdb volumes, set before the renderer is made (spt_vk.c) */
     float gather;           /* with caustics: the blur in pixels of those seen in glass and mirrors, 0 = none gathered */
 } SptScene;
 
@@ -123,6 +124,7 @@ typedef struct SptKHost {
 void spt_mat_boundary(SptMatK *d, float *tex); /* E, T tables and exit_norm of a medium */
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *out);
+void spt_khost_volumes(SptKHost *k, const VdbVolumes *v); /* borrowed */
 void spt_khost_free(SptKHost *k);
 
 /* Full renderer: all shading + traversal for spp passes. Accumulators are

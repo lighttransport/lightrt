@@ -470,7 +470,7 @@ void main() {
     // struct layouts as in spt_shade.comp: hit = t, u, v, prim
     const bool light = pc.mode != 0u;
     uint tri = light ? S[i].light - 1u : hits[i * 4u + 3u];
-    if (light ? S[i].valid == 0u || S[i].light == 0u : P[i].alive == 0u || P[i].medium != 0u || tri == 0xFFFFFFFFu) return;
+    if (light ? S[i].valid == 0u || S[i].light == 0u : P[i].alive == 0u || P[i].medium != 0u || tri >= 0xFFFFFFFEu) return; // no hit, or SPT_VOL_HIT
     uint mb = mat(tri) * 24u;
     uint n = mats(mb + 21u);
     if (n == 0u) return;

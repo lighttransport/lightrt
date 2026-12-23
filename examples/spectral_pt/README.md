@@ -343,9 +343,9 @@ material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
 ### Volumes
 
 `--vdb file.vdb` puts an OpenVDB volume into the scene, up to eight of them; an OBJ is then
-optional. CPU and CUDA only. The options are those of `../mtlxrender` (`--vdb-density`,
+optional. It works on the CPU, CUDA and Vulkan. The options are those of `../mtlxrender` (`--vdb-density`,
 `--vdb-color`, `--vdb-albedo`, `--vdb-g`, `--vdb-fire`, `--vdb-kelvin`, `--vdb-scale`,
-`--vdb-center`, ...) and belong to the last `--vdb`; `--vdb-mtlx` takes a MaterialX volume
+`--vdb-center`, `--vdb-lamp`, ...) and belong to the last `--vdb`; `--vdb-mtlx` takes a MaterialX volume
 shader such as `light_volume` or `light_volume_spectral` (see "Volume materials" there).
 
 ```bash
@@ -364,8 +364,15 @@ fit in 32 bits they are stored in 16, then in 8 bits, then at half the resolutio
 with a message. OpenVDB's `explosion.vdb` and `fire.vdb` together take 130 MB; at
 1920×1080 the whole renderer used 1.25 GB of an RTX 3070.
 
-Limits: not on Vulkan; volumes do not reach into thick glass or skin; `--caustics` is
-switched off; fire is found by the paths that hit it, not sampled as a lamp.
+Limits: volumes do not reach into thick glass or skin; `--caustics` is
+switched off.
+
+Fire lights the scene like a lamp: a table over cells of 2×2×2 voxels (coarser if memory is
+short) holds each cell's light, less what the volumes absorb around it, and surfaces and
+smoke sample it next to the other lights. Light that a path meets by itself is weighted
+against that, so the image is the same with `--vdb-lamp 0`, only noisier: around `fire.vdb`
+0.34 against 0.10 on the floor and 1.0 against 0.20 in smoke, relative and per pixel at
+1024 samples, for up to twice the time (7 % more next to other lights). The part of a flame hidden in dense soot stays noisy.
 
 ### Caustics
 
@@ -830,10 +837,11 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 29. Volumes: `scripts/check_volumes.py` (set `LRT_VDB_SAMPLES` to the folder of OpenVDB's
     sample files). A cloud that only scatters is invisible under a constant sky, in a
     glowing box and around a glass ball (mean within 0.5 %). Smoke, coloured smoke and
-    fire agree with `mtlxrender --spectral` (16×16 blocks within 1 %), CUDA with the CPU
-    (rel RMSE < 1e-2), grids in 16 and 8 bits
+    fire agree with `mtlxrender --spectral` (16×16 blocks within 1 %), CUDA and Vulkan with
+    the CPU (rel RMSE < 1e-2), grids in 16 and 8 bits
     with those in 32, and a `light_volume_spectral` whose extinction steps between
-    wavelengths with grey volumes, band by band (within 1 %).
+    wavelengths with grey volumes, band by band (within 1 %). What a fire lights is as
+    bright with lamp samples as without them (within 3 %), with less than 0.6 of the noise.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the

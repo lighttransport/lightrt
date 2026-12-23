@@ -16,11 +16,13 @@
 #include "vk/spt_light.spv.h"
 #include "vk/spt_light_lb.spv.h"
 #include "vk/spt_light_glass.spv.h"
+#include "vk/spt_volume.spv.h"
 #include "vk/spt_graph.spv.h"
 
 #define SHADE_BINDINGS 15
+#define VOLUME_BINDINGS 17 /* those of the shading shaders, VolumeInfo and VolumeData */
 #define GRAPH_BINDINGS 9
-#define SU_HEAD 34
+#define SU_HEAD 35
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -36,16 +38,16 @@ typedef struct {
     SptRenderer base;
     lrt_vk_engine *e;
     const SptScene *s;
-    vk_pipeline shade[2], lb[2], glass[2], graph; /* valid if the scene needs them; [1]: spt_light.h */
+    vk_pipeline shade[2], lb[2], glass[2], graph, volume; /* valid if the scene needs them; [1]: spt_light.h */
     char name[160];
 } VkRenderer;
 
 /* Packs the kernel scene: floats into SF, uints into SU. SU starts with a
- * 34-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
+ * 35-word header: 10 array offsets, then env_off, env_w, env_h, sun_off,
  * has_sun, sun_dir (3 float bits), sun_omc, p_sun (float bits), the vertex
  * normals' SF offset, the env CDF's SF offset, env_n, p_env, p_light,
  * clamp, the offset of the graph programs, cone_px, cone_b, caustics, ncast,
- * cast_area, far and cast_polish. */
+ * cast_area, far, cast_polish and p_fire. */
 static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
                       size_t *nu) {
     const size_t nlc = kh->nlights + kh->k.ncast; /* the glass triangles follow the lights */
@@ -91,6 +93,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[31], &k->cast_area, sizeof(float));
     memcpy(&hd[32], &k->far, sizeof(float));
     memcpy(&hd[33], &k->cast_polish, sizeof(float));
+    memcpy(&hd[34], &k->p_fire, sizeof(float));
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (nlc == 0 && i == 2) (*pu)[ou] = 0;
@@ -98,6 +101,73 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
         ou += usz[i];
     }
     return 1;
+}
+
+/* VolumeInfo of vk/spt_volume.glsl: the grids' arrays are offsets into one buffer of words. */
+typedef struct {
+    uint32_t bits, top, top_max, child, child_max, data, range, dens;
+    int32_t cells, dim[3];
+    float lo[3], hi[3], w2i[12], i2w[12];
+} VkField;
+typedef struct {
+    uint32_t temp_is_soot;
+    float t_scale, t_off, g0, g1, gw, bb, soot_max, ks, ks_exponent, table[3][VDB_NB];
+} VkVolume;
+typedef struct {
+    int32_t n;
+    uint32_t nflame, flame;
+    float bb_norm;
+    VkVolume v[LV_MAX];
+    VkField f[3 * LV_MAX];
+} VkVolumes;
+_Static_assert(sizeof(VkField) == 168 && sizeof(VkVolume) == 1012 && sizeof(LvFlame) == 20, "layout must match spt_volume.glsl");
+
+/* The next bytes of the data buffer, from a word on; d NULL: only count. */
+static uint32_t put_words(uint32_t *d, size_t *at, const void *src, size_t bytes) {
+    const size_t o = *at;
+    if (!src || !bytes) return TVDB_BRICKS_NONE;
+    if (d) memcpy(d + o, src, bytes);
+    *at += (bytes + 3) / 4;
+    return (uint32_t)o;
+}
+/* Fills h, and d if it is not NULL; returns the words of d. */
+static size_t pack_volumes(const VdbVolumes *v, VkVolumes *h, uint32_t *d) {
+    size_t at = 0;
+    memset(h, 0, sizeof *h);
+    h->n = v->lv.n;
+    h->bb_norm = v->lv.bb_norm;
+    for (int i = 0; i < v->lv.n; i++) {
+        const LvVolume *q = &v->lv.v[i];
+        VkVolume *p = &h->v[i];
+        p->temp_is_soot = (uint32_t)q->temp_is_soot;
+        p->t_scale = q->t_scale; p->t_off = q->t_off;
+        p->g0 = q->g0; p->g1 = q->g1; p->gw = q->gw;
+        p->bb = q->bb; p->soot_max = q->soot_max;
+        p->ks = v->ks[i]; p->ks_exponent = v->ks_exponent[i];
+        memcpy(p->table, v->table[i], sizeof p->table);
+        const LvField *f[3] = {&q->rho, &q->soot, &q->temp};
+        for (int k = 0; k < 3; k++) for (int j = 0; j < v->nfield; j++) {
+            if (v->field[j].f != f[k] || !lv_present(f[k])) continue;
+            const size_t tops = v->field[j].tops * 4, nodes = v->field[j].nodes * 4096 * 4, bricks = v->field[j].bricks;
+            const tvdb_bricks_view *g = &f[k]->g;
+            VkField *o = &h->f[3 * i + k];
+            o->bits = g->bits;
+            o->top = put_words(d, &at, g->top, tops);
+            o->top_max = put_words(d, &at, g->top_max, tops);
+            o->child = put_words(d, &at, g->child, nodes);
+            o->child_max = put_words(d, &at, g->child_max, nodes);
+            o->data = put_words(d, &at, g->data, bricks * TVDB_BRICKS_VALUES * (g->bits / 8));
+            o->range = put_words(d, &at, g->bits < 32 ? g->range : NULL, bricks * 8);
+            o->dens = put_words(d, &at, f[k]->dens, v->field[j].cells * 4);
+            o->cells = f[k]->cells;
+            for (int a = 0; a < 3; a++) { o->dim[a] = g->dim[a]; o->lo[a] = g->box_lo[a]; o->hi[a] = g->box_hi[a]; }
+            memcpy(o->w2i, f[k]->w2i, sizeof o->w2i);
+            memcpy(o->i2w, f[k]->i2w, sizeof o->i2w);
+        }
+    }
+    h->nflame = v->lv.nflame;
+    h->flame = put_words(d, &at, v->lv.flame, v->lv.nflame * sizeof(LvFlame));
+    return at ? at : 1;
 }
 
 /* Copies a device-local buffer back through a host-visible staging buffer. */
@@ -184,12 +254,28 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     ok = pack_scene(kh, &sf, &nf, &su, &nu);
 
     enum { B_NODES, B_BLOCKS, B_WV, B_SF, B_SU, B_PATHS, B_RAYS, B_HITS, B_SRAYS,
-           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_REC, B_TEXELS, B_VIEWS, B_GRID, B_COUNT };
+           B_SHADOWS, B_OCC, B_XYZ, B_BANDS, B_PM, B_ALIVE, B_REC, B_TEXELS, B_VIEWS, B_GRID, B_VINFO, B_VDATA, B_COUNT };
     vk_buffer b[B_COUNT];
     memset(b, 0, sizeof b);
     size_t nodes_bytes = (size_t)h->node_count * h->node_stride;
     size_t blocks_bytes = (size_t)h->block_count * h->block_stride;
     const int gather = kh->k.caustics && kh->k.gather > 0.0f;
+    const VdbVolumes *vol = kh->k.vol;
+    VkVolumes *vinfo = NULL;
+    uint32_t *vdata = NULL;
+    size_t vwords = 0;
+    if (ok && vol) {
+        vinfo = (VkVolumes *)malloc(sizeof *vinfo);
+        if (vinfo) vwords = pack_volumes(vol, vinfo, NULL);
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(e->phys, &pr);
+        if (vwords * 4u > pr.limits.maxStorageBufferRange) {
+            fprintf(stderr, "vk: %.0f MB of grids do not fit in one buffer of this device; lower --vram-mb\n", (double)vwords * 4 / 1048576);
+            ok = 0;
+        } else if (vinfo) vdata = (uint32_t *)malloc(vwords * 4u);
+        if (vdata) pack_volumes(vol, vinfo, vdata);
+        ok = ok && vinfo && vdata;
+    }
     VkDeviceSize sizes[B_COUNT] = {
         nodes_bytes ? nodes_bytes : 4u, blocks_bytes, nwv ? (VkDeviceSize)nwv * 36u : 4u,
         nf * sizeof(float), nu * sizeof(uint32_t),
@@ -199,7 +285,8 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
         (VkDeviceSize)N * sizeof(int32_t), 4u,
         kh->nprog ? (VkDeviceSize)N * SPT_GR_N * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u,
-        gather ? (VkDeviceSize)N * sizeof(SptView) : 4u, gather ? (VkDeviceSize)(1u + kh->k.gridn) * 4u : 4u};
+        gather ? (VkDeviceSize)N * sizeof(SptView) : 4u, gather ? (VkDeviceSize)(1u + kh->k.gridn) * 4u : 4u,
+        vol ? sizeof *vinfo : 4u, vol ? (VkDeviceSize)vwords * 4u : 4u};
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
      * accesses would cross PCIe (22 s instead of ~1 s for the test scene). */
@@ -207,6 +294,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                                             : (const char *)&zero, /* a one-leaf BVH has no nodes */
                                 (const char *)blob + h->block_offset,
                                 nwv ? wv : (const void *)&zero, sf, su};
+    if (vol) { src[B_VINFO] = vinfo; src[B_VDATA] = vdata; }
     src[B_TEXELS] = kh->nprog ? (const void *)kh->k.texels : (const void *)&zero;
     for (int i = 0; ok && i < B_COUNT; i++) {
         if (src[i]) ok = vk_buffer_create_device_filled(e, sizes[i], src[i], (size_t)sizes[i], &b[i]);
@@ -234,21 +322,27 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         }
     }
 
-    VkDescriptorPool pools[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    free(vinfo);
+    free(vdata);
+    vinfo = NULL;
+    vdata = NULL;
+
+    VkDescriptorPool pools[5] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet set_trace = VK_NULL_HANDLE, set_occ = VK_NULL_HANDLE, set_shade = VK_NULL_HANDLE,
-                    set_graph = VK_NULL_HANDLE;
+                    set_graph = VK_NULL_HANDLE, set_vol = VK_NULL_HANDLE;
     if (ok) {
         vk_buffer tb[5] = {b[B_NODES], b[B_BLOCKS], b[B_RAYS], b[B_HITS], b[B_WV]};
         vk_buffer ob[5] = {b[B_NODES], b[B_BLOCKS], b[B_SRAYS], b[B_OCC], b[B_WV]};
-        vk_buffer sb[SHADE_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
+        vk_buffer sb[VOLUME_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS],
                                         b[B_SRAYS], b[B_SHADOWS], b[B_OCC], b[B_XYZ],
-                                        b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC], b[B_VIEWS], b[B_GRID]};
+                                        b[B_BANDS], b[B_PM], b[B_ALIVE], b[B_REC], b[B_VIEWS], b[B_GRID], b[B_VINFO], b[B_VDATA]};
         vk_buffer gb[GRAPH_BINDINGS] = {b[B_SF], b[B_SU], b[B_PATHS], b[B_RAYS], b[B_HITS], b[B_TEXELS], b[B_REC],
                                         b[B_SRAYS], b[B_SHADOWS]};
         ok = vk_descriptors_bind(e, trace->dsl, tb, 5, &pools[0], &set_trace) &&
              vk_descriptors_bind(e, trace->dsl, ob, 5, &pools[1], &set_occ) &&
              vk_descriptors_bind(e, v->shade[0].dsl, sb, SHADE_BINDINGS, &pools[2], &set_shade) &&
-             (!kh->nprog || (v->graph.valid && vk_descriptors_bind(e, v->graph.dsl, gb, GRAPH_BINDINGS, &pools[3], &set_graph)));
+             (!kh->nprog || (v->graph.valid && vk_descriptors_bind(e, v->graph.dsl, gb, GRAPH_BINDINGS, &pools[3], &set_graph))) &&
+             (!vol || (v->volume.valid && vk_descriptors_bind(e, v->volume.dsl, sb, VOLUME_BINDINGS, &pools[4], &set_vol)));
     }
 
     trace_push tp;
@@ -286,6 +380,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     enum { CHUNK = 64 };
     int chunk_n = CHUNK;
     if (kh->k.lb && (uint64_t)N * CHUNK > 1u << 24) chunk_n = N < 1u << 24 ? (int)((1u << 24) / N) : 1;
+    if (vol) { /* a step through a volume takes far longer */
+        const uint64_t most = (1u << 23) / N + 1u;
+        if ((uint64_t)chunk_n > most) chunk_n = (int)most;
+    }
     sp.spp = (uint32_t)spp;
     sp.max_depth = (uint32_t)depth;
     sp.write_pm = prim_mat != NULL;
@@ -321,6 +419,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         }
         for (int it = 0; it < chunk_n; it++) {
             record(cb, trace, set_trace, &tp, sizeof tp, G, 1);
+            if (vol) { /* before the graphs: what scatters in a volume is not shaded */
+                sp.mode = 1;
+                record(cb, &v->volume, set_vol, &sp, sizeof sp, G, 1);
+            }
             if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
             /* Each LightBSDF shader takes its own hits, but particles of both add to the same
              * pixels, and view paths to the grid. The base takes the rest and writes what they test. */
@@ -330,6 +432,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
             record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
             if (kh->k.emit && !light) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 1u, kh->k.seed}, 12, G, 1);
             record(cb, trace, set_occ, &tp, sizeof tp, G, 1);
+            if (vol) {
+                sp.mode = 2;
+                record(cb, &v->volume, set_vol, &sp, sizeof sp, G, 1);
+            }
             sp.mode = it == chunk_n - 1 ? 3 : 2;
             record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
         }
@@ -350,7 +456,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
          read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&
          (!prim_mat || read_device(e, &b[B_PM], prim_mat, N * sizeof(int32_t)));
 
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         if (pools[i]) vkDestroyDescriptorPool(e->device, pools[i], NULL);
     for (int i = 0; i < B_COUNT; i++) vk_buffer_destroy(e, &b[i]);
     free(sf);
@@ -404,6 +510,7 @@ static void vk_rdestroy(SptRenderer *rr) {
         if (v->glass[i].valid) vk_pipeline_destroy(v->e, &v->glass[i]);
     }
     if (v->graph.valid) vk_pipeline_destroy(v->e, &v->graph);
+    if (v->volume.valid) vk_pipeline_destroy(v->e, &v->volume);
     lrt_vk_engine_destroy(v->e);
     free(v);
 }
@@ -427,7 +534,7 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
         if (s->mats[i].has_lb) lb |= special ? 2 : 1;
         if (s->mats[i].code && spec_data[0] < 2) spec_data[0] = special ? 2 : 1;
     }
-    spec_data[1] = lb != 0;
+    spec_data[1] = lb != 0 || s->volumes; /* a volume needs three wavelengths a path too */
     spec_data[2] = s->caustics > 0 && lb;
     const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
     const VkSpecializationInfo spec = {3, entries, sizeof spec_data, spec_data};
@@ -445,6 +552,9 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
                     ok = pipe[i].p->valid = vk_pipeline_build(e, pipe[i].code, pipe[i].bytes, pipe[i].nb, NULL,
                                                               pipe[i].push, i < 3 ? &spec : NULL, pipe[i].p);
         }
+        if (ok && s->volumes)
+            ok = v->volume.valid = vk_pipeline_build(e, spt_volume_spv, sizeof spt_volume_spv, VOLUME_BINDINGS, NULL,
+                                                     (uint32_t)sizeof(ShadePush), &spec, &v->volume);
         if (!ok) fprintf(stderr, "vk: pipeline: %s\n", lrt_vk_engine_last_error(e));
     }
     if (!ok) {

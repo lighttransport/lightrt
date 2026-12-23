@@ -119,6 +119,15 @@ static void volume_light(void *c, v3 P, v3 d, const LvVolume *phase, int mis, fl
             for (int j = 0; j < 3; j++) out[j] += x[j];
         }
     }
+    if (mis && volume_flames(k->vol)) {
+        lrt_ray r;
+        float e[3], pl;
+        if (volume_flame(k->vol, P, &r, e, &pl) && !pt_occluded(k->s, &r)) {
+            const float f = lv_phase(phase, d.x * r.dir[0] + d.y * r.dir[1] + d.z * r.dir[2]), w = f * pt_mis_power(pl, f) / pl;
+            volume_shadow(k->vol, &r, e);
+            for (int i = 0; i < 3; i++) out[i] += w * e[i];
+        }
+    }
 }
 
 static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *bind,
@@ -129,7 +138,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
     v3 radiance = v3_splat(0.0f);
     v3 throughput = v3_splat(1.0f);
     int specular_bounce = 1;
-    float prev_pdf = 0.0f;
+    float prev_pdf = 0.0f, flame_pdf = 0.0f; /* flame_pdf: volume_step */
     int in_medium = 0;            /* inside a transmissive volume (after refraction) */
     VolumeMedium medium = { v3_splat(0.0f), v3_splat(0.0f), 0.0f };
 
@@ -147,11 +156,11 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
         const int any = pt_intersect(s, &ray, &hit);
         if (vol.v && !in_medium) {
             float T[3] = {throughput.x, throughput.y, throughput.z}, R[3] = {radiance.x, radiance.y, radiance.z}, pdf;
-            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, T, R, &pdf, volume_light, &lctx);
+            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, flame_pdf, T, R, &pdf, volume_light, &lctx);
             throughput = v3_make(T[0], T[1], T[2]);
             radiance = v3_make(R[0], R[1], R[2]);
             if (e == LV_END) break;
-            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; continue; }
+            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; flame_pdf = volume_flames(&vol) ? pdf : 0.0f; continue; }
         }
         if (!any) {
             /* Hide the env in the background (primary miss) but keep it as a
@@ -237,6 +246,26 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
             }
         }
 
+        /* ---- NEE for the flames of the volumes, on the viewer's side ---- */
+        const int flames = volume_flames(&vol) && !in_medium && !(sss_walk_enabled && params.subsurface > 0.0f);
+        const float side = v3_dot(wo, hi.Ng);
+        if (flames) {
+            lrt_ray fr;
+            float e[3], pl, pdf_b;
+            if (volume_flame(&vol, hi.P, &fr, e, &pl)) {
+                const v3 wi_l = v3_make(fr.dir[0], fr.dir[1], fr.dir[2]);
+                const v3 f = v3_dot(wi_l, hi.Ng) * side > 0.0f ? bsdf_eval(&params, Nsh, wo, wi_l, &pdf_b) : v3_splat(0.0f);
+                if (f.x + f.y + f.z > 0.0f) {
+                    const lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, fr.tmax);
+                    if (!pt_occluded(s, &sr)) {
+                        volume_shadow(&vol, &sr, e);
+                        radiance = v3_add(radiance, v3_mul(v3_mul(throughput, f), v3_scale(v3_make(e[0], e[1], e[2]),
+                                          fabsf(v3_dot(v3_normalize(Nsh), wi_l)) * pt_mis_power(pl, pdf_b) / pl)));
+                    }
+                }
+            }
+        }
+
         /* ---- BSDF sampling ---- */
         BsdfSample bs;
         if (!bsdf_sample(&params, Nsh, wo, rng, &bs)) break;
@@ -250,6 +279,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
         throughput = v3_mul(throughput, bs.throughput);
         specular_bounce = bs.specular;
         prev_pdf = bs.pdf;
+        flame_pdf = flames && !bs.specular && v3_dot(bs.wi, hi.Ng) * side > 0.0f ? bs.pdf : 0.0f;
 
         if (!v3_is_finite(throughput)) break;
 

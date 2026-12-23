@@ -170,8 +170,9 @@ typedef struct SptKScene {
                         cos(0.27 deg) loses ~0.3 % of 1 - cos */
     const float *env_cdf; /* env_w*env_h+1 cumulative weights; env_n = 0 disables */
     uint32_t env_n;
-    float p_sun;     /* NEE probabilities: sun, environment map, area lights */
+    float p_sun;     /* NEE probabilities: sun, environment map, flames of the volumes, area lights */
     float p_env;
+    float p_fire;
     float p_light;
     /* --mipmaps: a path stands for the area between it and the pixel's other
      * samples. Spread angle of a camera or mirror segment, and 1/sqrt(spp), which over
@@ -1471,6 +1472,28 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                     sr->tmin = 0.0f;
                     sr->tmax = 1e30f;
                 }
+            }
+        }
+    } else if (s->p_fire > 0.0f && sel < s->p_sun + s->p_env + s->p_fire) {
+        const float u[4] = {(sel - s->p_sun - s->p_env) / s->p_fire, spt_rnd(i, pass, d1, 0u, s->seed),
+                            spt_rnd(i, pass, d1, 1u, s->seed), spt_rnd(i, pass, d1, 2u, s->seed)};
+        LvLanes L[LV_MAX];
+        float wi[3], dist, e[3], pl;
+        vdb_lanes(s->vol, p->lam, L);
+        if (!inside && lv_flame_sample(&s->vol->lv, L, p->lam, org, u, wi, &dist, e, &pl)) {
+            float cos_s = spt_dot(ns, wi), pg = 0.0f;
+            if (thin) cos_s = fabsf(cos_s);
+            float kg = ggx ? SPT_PI * spt_ggx_eval(g_alpha, g_eta, ns, wv, wi, &pg) / fmaxf(cos_s, 1e-12f) : 0.0f;
+            float fx = exiting ? spt_exit_lobe(s->tex, mx, cos_s) : 1.0f;
+            if (cos_s > 0.0f && (thin || spt_dot(n, wi) > 0.0f)) {
+                pl *= s->p_fire;
+                float pb = is_lb ? 0.0f : ggx ? pg : cos_s / SPT_PI;
+                nee_pdf = pl;
+                float w = pl * pl / (pl * pl + pb * pb);
+                for (int j = 0; j < 3; j++) sh->L[j] = w * p->T[j] * (ggx ? kg : kd[j] * fx) / SPT_PI * e[j] * cos_s / pl;
+                sh->L[3] = 0.0f;
+                sh->valid = 1u;
+                spt_set_ray(sr, org, wi, dist);
             }
         }
     } else if (s->nlights > 0u) {

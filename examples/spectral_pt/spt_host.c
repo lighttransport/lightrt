@@ -196,6 +196,23 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     return 1;
 }
 
+/* Each kind of light gets the same share of the light samples. */
+static void light_shares(SptKScene *k) {
+    const int ns = k->has_sun != 0, nl = k->nlights > 0, ne = k->env_n > 0, nf = k->vol && k->vol->lv.nflame > 0;
+    const int nstrat = ns + nl + ne + nf;
+    const float p = nstrat ? 1.0f / (float)nstrat : 0.0f;
+    k->p_sun = ns ? p : 0.0f;
+    k->p_env = ne ? p : 0.0f;
+    k->p_fire = nf ? p : 0.0f;
+    k->p_light = nl ? p : 0.0f;
+}
+
+void spt_khost_volumes(SptKHost *o, const VdbVolumes *v) {
+    o->k.vol = v;
+    o->k.lb = 1u; /* three wavelengths per path */
+    light_shares(&o->k);
+}
+
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *o) {
     memset(o, 0, sizeof *o);
@@ -361,14 +378,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     k->cmf = o->cmf;
     k->nlights = (uint32_t)s->nlights;
     for (size_t i = 0; i < s->nlights; i++) k->emit |= s->mats[s->mat[s->light_tris[i]]].g_flags & SPT_GF_EMIT;
-    {
-        int ns = s->sun.data != NULL, nl = s->nlights > 0, ne = o->env_n > 0;
-        int nstrat = ns + nl + ne;
-        float p = nstrat ? 1.0f / (float)nstrat : 0.0f;
-        k->p_sun = ns ? p : 0.0f;
-        k->p_env = ne ? p : 0.0f;
-        k->p_light = nl ? p : 0.0f;
-    }
+    light_shares(k);
     k->w = w;
     k->h = h;
     k->seed = seed;

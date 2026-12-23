@@ -161,9 +161,10 @@ and **`.exr`** lat-long environment maps (importance-sampled). Run
 describe it; `--help` lists them. `--volume-mode` is `path` (default: any number of
 scatterings), `single` (one scattering), or `march` (single scattering by fixed steps of
 `--volume-step`, slower and slightly biased, kept as a reference). `--volume-mb` limits the
-memory of the grids, which are then stored in 16 or 8 bits or at half the resolution. The
+memory of the grids, which are then stored in 16 or 8 bits or at half the resolution. Flames
+are sampled as lamps by surfaces and smoke, except on skin; `--vdb-lamp 0` turns that off. The
 kernel is `light_volume.h`, the loader `vdb_volume.c`; both are shared with `../spectral_pt`,
-which also runs them on CUDA. tinyvdb reads the files (`vendor_deps.sh` fetches it).
+which also runs them on CUDA and Vulkan. tinyvdb reads the files (`vendor_deps.sh` fetches it).
 
 ### Volume materials
 

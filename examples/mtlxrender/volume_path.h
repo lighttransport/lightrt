@@ -7,7 +7,7 @@
 #include "pathtrace_internal.h"
 #include "vdb_volume.h"
 
-/* Light of the sky and the sun that arrives at P and is scattered into the direction of a ray
+/* Light of the sky, the sun and the flames that arrives at P and is scattered into the direction of a ray
  * travelling along d, visibility included. mis: weight the sky against phase function sampling. */
 typedef void (*VolumeLight)(void *ctx, v3 P, v3 d, const LvVolume *phase, int mis, float L[3]);
 
@@ -39,6 +39,18 @@ static inline void volume_shadow(VolumePath *p, const lrt_ray *r, float L[3]) {
     if (p->mode == VOLUME_MARCH) lv_march_transmittance(&p->v->lv, p->L, r->org, r->dir, r->tmax, p->step, T);
     else lv_transmittance(&p->v->lv, p->L, r->org, r->dir, r->tmax, T, &p->rng);
     for (int j = 0; j < 3; j++) L[j] *= T[j];
+}
+
+/* A flame seen from P (lv_flame_sample): the direction, radiance times transmittance, and density.
+ * Only when paths scatter any number of times, for only then do rays from everywhere collect the
+ * flames' light, less the share of these samples: volume_step's flame_pdf. */
+static inline int volume_flames(const VolumePath *p) { return p->v && p->v->lv.nflame && p->mode == VOLUME_PATH; }
+static inline int volume_flame(VolumePath *p, v3 P, lrt_ray *r, float e[3], float *pdf) {
+    const float o[3] = {P.x, P.y, P.z}, u[4] = {lv_rnd(&p->rng), lv_rnd(&p->rng), lv_rnd(&p->rng), lv_rnd(&p->rng)};
+    if (!lv_flame_sample(&p->v->lv, p->L, p->nm, o, u, r->dir, &r->tmax, e, pdf)) return 0;
+    r->org[0] = P.x; r->org[1] = P.y; r->org[2] = P.z;
+    r->tmin = 0.0f;
+    return 1;
 }
 
 static inline void volume_march(VolumePath *p, const lrt_ray *r, float tmax, float T[3], float rad[3], VolumeLight light, void *ctx) {
@@ -87,8 +99,9 @@ static inline void volume_march(VolumePath *p, const lrt_ray *r, float tmax, flo
 
 /* From the ray's origin to the surface at tmax. T and rad are the path's throughput and radiance.
  * LV_SCATTER: *ray is the scattered ray and *pdf its density; LV_PASS: go on at the surface or the
- * sky; LV_END: the path is over. */
-static inline int volume_step(VolumePath *p, lrt_ray *ray, float tmax, float T[3], float rad[3], float *pdf, VolumeLight light, void *ctx) {
+ * sky; LV_END: the path is over. flame_pdf: the density of the ray's direction if a flame was
+ * sampled at its origin, else 0. */
+static inline int volume_step(VolumePath *p, lrt_ray *ray, float tmax, float flame_pdf, float T[3], float rad[3], float *pdf, VolumeLight light, void *ctx) {
     if (!p->v) return LV_PASS;
     const LvScene *s = &p->v->lv;
     if (p->mode == VOLUME_MARCH) {
@@ -103,7 +116,7 @@ static inline int volume_step(VolumePath *p, lrt_ray *ray, float tmax, float T[3
     }
     float t;
     int k;
-    const int e = lv_track(s, p->L, p->nm, ray->org, ray->dir, tmax, T, rad, &p->rng, &t, &k);
+    const int e = lv_track(s, p->L, p->nm, ray->org, ray->dir, tmax, flame_pdf > 0.0f ? 1.0f / flame_pdf : 0.0f, T, rad, &p->rng, &t, &k);
     if (e != LV_SCATTER) return e;
     p->scattered = 1;
     const float d[3] = {ray->dir[0], ray->dir[1], ray->dir[2]};

@@ -103,7 +103,7 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
 /* The volumes' grids and their description, for the device. */
 struct VolumeCopy {
     VdbVolumes *dev = 0;
-    void *arrays[18 * LV_MAX];
+    void *arrays[21 * LV_MAX + 1];
     int n = 0;
     template <class T> bool add(const T **p, size_t count) {
         T *d = 0;
@@ -122,10 +122,11 @@ struct VolumeCopy {
             const unsigned char *data = (const unsigned char *)f->g.data;
             if (!add(&f->g.top, q.tops) || !add(&f->g.top_max, q.tops) || !add(&f->g.child, q.nodes * 4096) ||
                 !add(&f->g.child_max, q.nodes * 4096) || !add(&data, q.bricks * TVDB_BRICKS_VALUES * value) ||
-                (value < 4 && !add(&f->g.range, q.bricks * 2))) return false;
+                (value < 4 && !add(&f->g.range, q.bricks * 2)) || !add(&f->dens, q.cells)) return false;
             f->g.data = data;
         }
         h.lv.bb = 0;
+        if (!add(&h.lv.flame, h.lv.nflame)) return false;
         return upload(&dev, &h, 1);
     }
     ~VolumeCopy() {

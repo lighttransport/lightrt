@@ -1162,11 +1162,11 @@ int main(int argc, char **argv) {
     char err[512] = "";
     spt_graph_mipmaps(mipmaps);
     if (nvdb) {
-        const int cuda = !strcmp(backend, "cuda");
-        if (strcmp(backend, "cpu") && !cuda) { fprintf(stderr, "--vdb: only --backend cpu and cuda\n"); return 2; }
+        const int cuda = !strcmp(backend, "cuda"), gpu = cuda || !strcmp(backend, "vk");
+        if (strcmp(backend, "cpu") && !gpu) { fprintf(stderr, "--vdb: only --backend cpu, cuda and vk\n"); return 2; }
         if (caustics > 0) { fprintf(stderr, "--caustics does not go through volumes: ignored\n"); caustics = 0; }
-        if (cuda && !(vram_mb > 0.0f)) vram_mb = 1536.0f;
-        /* the rest of the render: per pixel paths, rays, hits, records and results; 200 MB for the CUDA context */
+        if (gpu && !(vram_mb > 0.0f)) vram_mb = 1536.0f;
+        /* the rest of the render: per pixel paths, rays, hits, records and results; 200 MB for a CUDA context */
         const double fixed = (double)o.w * o.h * (sizeof(SptPath) + sizeof(SptShadow) + 2 * sizeof(SptRay) + sizeof(SptHit) + 1 +
                              (3 + SPT_NBANDS + 1 + (mtlx ? SPT_GR_N : 0)) * 4) / 1048576.0 + (cuda ? 200.0 : 0.0);
         if (vram_mb > 0.0f && fixed + 1.0 > vram_mb) {
@@ -1209,6 +1209,7 @@ int main(int argc, char **argv) {
                        scene.sun.data ? ", sun" : "");
     }
     scene.caustics = caustics;
+    scene.volumes = nvdb;
     scene.gather = gather > 0.0f ? gather : 0.0f;
     SptRenderer *rr = NULL;
     if (!strcmp(backend, "cpu")) rr = spt_renderer_host(spt_tracer_cpu(&scene));
@@ -1223,7 +1224,7 @@ int main(int argc, char **argv) {
         spt_scene_free(&scene);
         return 1;
     }
-    if (nvdb) { kh.k.vol = &vol; kh.k.lb = 1u; } /* three wavelengths per path */
+    if (nvdb) spt_khost_volumes(&kh, &vol);
     kh.k.clamp = o.clamp > 0.0f ? o.clamp : 0.0f;
     if (mipmaps) {
         kh.k.cone_b = 1.0f / sqrtf((float)o.spp);

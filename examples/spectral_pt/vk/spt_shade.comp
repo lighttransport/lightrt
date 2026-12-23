@@ -1,10 +1,11 @@
 #version 460
-// Compiled six times. Each hit belongs to one of three shaders (owner()):
+// Compiled seven times. Each hit belongs to one of three shaders (owner()):
 //   spt_shade.spv.h                 paths' start and end, sky, skin, Lambertian surfaces
 //   spt_shade_lb.spv.h    SPT_LB=1  opaque LightBSDF surfaces (SptMatK.lb)
 //   spt_shade_glass.spv.h SPT_LB=2  glass, and the lobes of SPT_GR_LOBE
 // and with SPT_LIGHT the same three for the particles and view paths of spt_light.h:
-// spt_light.spv.h, spt_light_lb.spv.h, spt_light_glass.spv.h.
+// spt_light.spv.h, spt_light_lb.spv.h, spt_light_glass.spv.h; and with SPT_VOLUME the volumes of
+// spt_volume.glsl: spt_volume.spv.h.
 #extension GL_GOOGLE_include_directive : require
 #ifdef SPT_LB
 #extension GL_EXT_control_flow_attributes : require
@@ -36,7 +37,7 @@ const float LAMBDA1 = 780.0;
 const uint NL = 4u;
 const uint NBANDS = 80u;
 const float PI = 3.14159265358979;
-const uint NO_HIT = 0xFFFFFFFFu;
+const uint NO_HIT = 0xFFFFFFFFu, VOL_HIT = 0xFFFFFFFEu; // SPT_VOL_HIT: scattered in a volume, done
 
 struct Path { vec4 T; vec4 lam; float pdf_bsdf; uint alive; uint medium; uint sample_;
               uint depth; uint mirror; uint mono; float cone; vec4 sigma; }; // sigma.w: SptPath.dist
@@ -79,10 +80,15 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define CAST_AREA   uintBitsToFloat(SU[31])
 #define FAR         uintBitsToFloat(SU[32])
 #define CAST_POLISH uintBitsToFloat(SU[33])
+#define P_FIRE      uintBitsToFloat(SU[34])
 #define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
+#ifdef SPT_VOLUME
+layout(std430, binding = 4) buffer Hits { uint hits[]; };
+#else
 layout(std430, binding = 4) readonly buffer Hits { uint hits[]; };  // 4 words / hit
+#endif
 layout(std430, binding = 5) buffer SRays { float srays[]; };
 layout(std430, binding = 6) buffer Shadows { Shadow S[]; };
 layout(std430, binding = 7) readonly buffer OccHits { uint occ[]; }; // 4 words / hit
@@ -784,6 +790,7 @@ void kill(uint i, vec4 T) { P[i].T = T; P[i].alive = 0u; inert_ray(i); }
 // alone, so they may run in any order; the base runs last, since it ends the skin walk.
 uint owner(uint i) {
     uint prim = hits[i * 4u + 3u];
+    if (prim == VOL_HIT) return 3u;
     if (LB == 0u || prim == NO_HIT || P[i].medium != 0u) return 0u;
     uint mb = mat(prim) * 24u;
     if (mats(mb + 19u) == 0u || mats(mb + 7u) != 0u) return 0u;
@@ -796,6 +803,8 @@ void shade(uint i) {
 #else
     if (owner(i) != 0u) return;
 #endif
+    const vec4 flame = S[i].L; // of spt_volume.glsl, volume_offer
+    const vec3 flame_p = vec3(srays[i * 8u], srays[i * 8u + 1u], srays[i * 8u + 2u]);
     S[i].valid = 0u;
     S[i].light = 0u;
     float sr[8];
@@ -1060,7 +1069,7 @@ void shade(uint i) {
     const bool thin = lobe ? kind == SPT_LOBE_TRANSLUCENT || kind == SPT_LOBE_HAIR : (gf & SPT_GF_THIN) != 0u;
     const bool thick = !lobe && !thin && (gf & SPT_GF_GLASS) != 0u, inside = thick && cos_front < 0.0;
 #else
-    const bool thin = false, thick = false;
+    const bool thin = false, thick = false, inside = false;
 #endif
     const bool spec = thick || (mats(mb + 23u) & SPT_GF_MIRROR) != 0u;
     const bool polish = (mats(mb + 23u) & SPT_GF_POLISH) != 0u;
@@ -1093,7 +1102,7 @@ void shade(uint i) {
         kd = vec4(1.0);
     }
 #else
-    const bool is_lb = false, thin = false;
+    const bool is_lb = false, thin = false, inside = false;
     float nee_pdf;
     if (kmax <= 0.0) { kill(i, T); return; }
 #endif
@@ -1147,6 +1156,23 @@ void shade(uint i) {
                     store_sray(i, sr);
                 }
             }
+        }
+    } else if (P_FIRE > 0.0 && sel < P_SUN + P_ENV + P_FIRE) {
+        vec3 wi = flame_p - org;
+        float d2 = dot(wi, wi), dist = sqrt(d2), pl = flame.w * d2, pg = 0.0;
+        wi /= dist;
+        float cos_s = dot(ns, wi);
+        if (thin) cos_s = abs(cos_s);
+        float kg = ggx ? PI * ggx_eval(g_alpha, g_eta, ns, wv, wi, pg) / max(cos_s, 1e-12) : 0.0;
+        float fx = exiting ? exit_lobe(mx, cos_s) : 1.0;
+        if (pl > 0.0 && !inside && cos_s > 0.0 && (thin || dot(n, wi) > 0.0)) {
+            float pbs = is_lb ? 0.0 : ggx ? pg : cos_s / PI;
+            nee_pdf = pl;
+            float w = pl * pl / (pl * pl + pbs * pbs);
+            S[i].L = vec4(w * T.xyz * (ggx ? vec3(kg) : kd.xyz * fx) / PI * flame.xyz * cos_s / pl, 0.0);
+            S[i].valid = 1u;
+            set_ray(sr, org, wi, 0.0, dist);
+            store_sray(i, sr);
         }
     } else if (pc.nlights > 0u) {
         float u0 = rnd(i, pass_, d1, 0u), u1 = rnd(i, pass_, d1, 1u), u2 = rnd(i, pass_, d1, 2u);
@@ -1336,10 +1362,17 @@ void resolve(uint i) {
 #include "spt_light.glsl"
 #endif
 
+#ifdef SPT_VOLUME
+#include "spt_volume.glsl"
+#endif
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.w * pc.h) return;
-#if defined(SPT_LB) && defined(SPT_LIGHT)
+#if defined(SPT_VOLUME)
+    if (pc.mode == 1u) volume(i);
+    else volume_shadow(i);
+#elif defined(SPT_LB) && defined(SPT_LIGHT)
     light_shade(i);
 #elif defined(SPT_LB)
     shade(i);

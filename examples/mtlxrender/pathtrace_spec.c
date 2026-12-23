@@ -593,6 +593,15 @@ static void volume_light(void *c, v3 P, v3 d, const LvVolume *phase, int mis, fl
             for (int i = 0; i < 3; i++) out[i] += f * x[i];
         }
     }
+    if (mis && volume_flames(k->vol)) {
+        lrt_ray r;
+        float e[3], pl;
+        if (volume_flame(k->vol, P, &r, e, &pl) && !pt_occluded(j->s, &r)) {
+            const float f = lv_phase(phase, d.x * r.dir[0] + d.y * r.dir[1] + d.z * r.dir[2]), w = f * pt_mis_power(pl, f) / pl;
+            volume_shadow(k->vol, &r, e);
+            for (int i = 0; i < 3; i++) out[i] += w * e[i];
+        }
+    }
 }
 /* For excitation light, whose wavelengths the path does not carry: the mean over the path's own
  * wavelengths, exact in a grey volume. */
@@ -612,7 +621,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
     int path_common = 0;                      /* 1 after a fluorescence wavelength change */
     int suppress_env = 0;                     /* fluorescence BSDF direct-env is in NEE */
     int specular_bounce = 1, collapsed = 0, in_medium = 0;
-    float prev_pdf = 0.0f, med_sigma[3] = {0, 0, 0};
+    float prev_pdf = 0.0f, flame_pdf = 0.0f /* volume_step */, med_sigma[3] = {0, 0, 0};
 
     ShadeContext ctx;
     memset(&ctx, 0, sizeof ctx);
@@ -632,9 +641,9 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
                 vdb_lanes(vol.v, path_nm, vol.L);
                 for (int i = 0; i < 3; i++) vol.nm[i] = path_nm[i];
             }
-            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, thr, radiance, &pdf, volume_light, &lctx);
+            const int e = volume_step(&vol, &ray, any ? hit.t : 1e30f, flame_pdf, thr, radiance, &pdf, volume_light, &lctx);
             if (e == LV_END) break;
-            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; suppress_env = 0; continue; }
+            if (e == LV_SCATTER) { specular_bounce = 0; prev_pdf = pdf; flame_pdf = volume_flames(&vol) ? pdf : 0.0f; suppress_env = 0; continue; }
         }
         if (!any) {
             if (!suppress_env && !(depth == 0 && cfg->hide_env_bg)) {
@@ -646,6 +655,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             break;
         }
         suppress_env = 0;
+        flame_pdf = 0.0f;
         if (in_medium)
             for (int i = 0; i < 3; ++i) thr[i] *= expf(-med_sigma[i] * hit.t);
 
@@ -890,6 +900,26 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             }
         }
 
+        /* ---- NEE for the flames of the volumes, on the viewer's side ---- */
+        const int flames = volume_flames(&vol) && !in_medium && !skin_d;
+        const float side = v3_dot(wo, hi.Ng);
+        if (flames) {
+            lrt_ray fr;
+            float e[3], pl, f[3] = {0, 0, 0}, pdf_b = 0.0f;
+            if (volume_flame(&vol, hi.P, &fr, e, &pl)) {
+                const v3 wi_l = v3_make(fr.dir[0], fr.dir[1], fr.dir[2]);
+                if (v3_dot(wi_l, hi.Ng) * side > 0.0f) pdf_b = spec_eval(sf, Nsh, wo, wi_l, path_nm, f);
+                if (f[0] + f[1] + f[2] > 0.0f) {
+                    const lrt_ray sr = pt_make_ray(hi.P, wi_l, hi.Ng, fr.tmax);
+                    if (!pt_occluded(s, &sr)) {
+                        const float w = fabsf(v3_dot(v3_normalize(Nsh), wi_l)) * pt_mis_power(pl, p_el * pdf_b) / pl;
+                        volume_shadow(&vol, &sr, e);
+                        for (int i = 0; i < 3; ++i) radiance[i] += thr[i] * f[i] * e[i] * w;
+                    }
+                }
+            }
+        }
+
         /* ---- BSDF sampling and indirect fluorescence ---- */
         if (p_f > 0.0f && pcg32_f(rng) < p_f) {
             v3 wi_f;
@@ -959,6 +989,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         for (int i = 0; i < 3; ++i) thr[i] *= bs.weight[i];
         specular_bounce = bs.delta;
         prev_pdf = p_el * bs.pdf;
+        flame_pdf = flames && !bs.delta && v3_dot(bs.wi, hi.Ng) * side > 0.0f ? prev_pdf : 0.0f;
         for (int i = 0; i < 3; ++i) if (!isfinite(thr[i])) goto done;
 
         if (depth >= 3) { /* Russian roulette on the brightest lane */

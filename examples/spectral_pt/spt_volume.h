@@ -1,9 +1,9 @@
 /* spt_volume.h - volumes (../mtlxrender/light_volume.h, vdb_volume.h) in the wavefront loop, CPU
- * and CUDA. spt_k_volume runs after the closest hits are known and before anything is shaded: it
- * follows each path through the volumes, adds their emission, and where the path scatters it
- * samples a light and the phase function and marks the hit SPT_VOL_HIT, which the graph and shading
- * passes skip. spt_k_volume_shadow then weights the light samples of all vertices, those of
- * surfaces too, by the transmittance. Included by spt_kernel.h. */
+ * and CUDA; vk/spt_volume.glsl is the GLSL port. spt_k_volume runs after the closest hits are known
+ * and before anything is shaded: it follows each path through the volumes, adds their emission, and
+ * where the path scatters it samples a light and the phase function and marks the hit SPT_VOL_HIT,
+ * which the graph and shading passes skip. spt_k_volume_shadow then weights the light samples of
+ * all vertices, those of surfaces too, by the transmittance. Included by spt_kernel.h. */
 #ifndef SPECTRAL_PT_VOLUME_H_
 #define SPECTRAL_PT_VOLUME_H_
 
@@ -16,7 +16,7 @@ SPT_FN void spt_vol_rng(const SptKScene *s, uint32_t i, uint32_t pass, uint32_t 
 }
 
 /* One light sample for light scattered at o into the path, which travels along d. */
-SPT_FN void spt_vol_light(const SptKScene *s, const SptPath *p, const LvVolume *v, const float *o, const float *d,
+SPT_FN void spt_vol_light(const SptKScene *s, const SptPath *p, const LvLanes *L, const LvVolume *v, const float *o, const float *d,
                           LvRng *g, SptRay *sr, SptShadow *sh) {
     const float sel = lv_rnd(g), u0 = lv_rnd(g), u1 = lv_rnd(g), u2 = lv_rnd(g);
     float wi[3], pl, tmax = 1e30f;
@@ -34,6 +34,14 @@ SPT_FN void spt_vol_light(const SptKScene *s, const SptPath *p, const LvVolume *
         if (!(pl > 0.0f)) return;
         const float f = lv_phase(v, spt_dot(d, wi)), w = f * pl / (pl * pl + f * f); /* power heuristic / pl */
         for (int j = 0; j < SPT_NLAMBDA; j++) sh->L[j] = w * p->T[j] * spt_env(s, wi, p->lam[j]);
+    } else if (s->p_fire > 0.0f && sel < s->p_sun + s->p_env + s->p_fire) {
+        const float u[4] = {(sel - s->p_sun - s->p_env) / s->p_fire, u0, u1, u2};
+        float e[3];
+        if (!lv_flame_sample(&s->vol->lv, L, p->lam, o, u, wi, &tmax, e, &pl)) return;
+        pl *= s->p_fire;
+        const float f = lv_phase(v, spt_dot(d, wi)), w = f * pl / (pl * pl + f * f);
+        for (int j = 0; j < 3; j++) sh->L[j] = w * p->T[j] * e[j];
+        sh->L[3] = 0.0f;
     } else if (s->nlights > 0u) {
         uint32_t lo = 0u, hi = s->nlights - 1u;
         while (lo < hi) {
@@ -88,7 +96,8 @@ SPT_FN void spt_k_volume(const SptKScene *s, uint32_t i, SptPath *P, SptRay *ray
     vdb_lanes(s->vol, p->lam, L);
     float add[SPT_NLAMBDA] = {0.0f}, t = 0.0f;
     int k = 0;
-    const int e = lv_track(&s->vol->lv, L, p->lam, r->org, r->dir, any ? h->t : 1e30f, p->T, add, &g, &t, &k);
+    const int e = lv_track(&s->vol->lv, L, p->lam, r->org, r->dir, any ? h->t : 1e30f,
+                           p->pdf_bsdf > 0.0f ? s->p_fire / p->pdf_bsdf : 0.0f, p->T, add, &g, &t, &k);
     if (add[0] + add[1] + add[2] > 0.0f)
         spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, add);
     if (e == LV_PASS) return;
@@ -102,11 +111,11 @@ SPT_FN void spt_k_volume(const SptKScene *s, uint32_t i, SptPath *P, SptRay *ray
     const float d[3] = {r->dir[0], r->dir[1], r->dir[2]};
     const LvVolume *v = &s->vol->lv.v[k];
     for (int c = 0; c < 3; c++) o[c] = r->org[c] + t * d[c];
-    spt_vol_light(s, p, v, o, d, &g, &srays[i], sh);
+    spt_vol_light(s, p, L, v, o, d, &g, &srays[i], sh);
     const float u0 = lv_rnd(&g), u1 = lv_rnd(&g), u2 = lv_rnd(&g);
+    if (s->cone_px > 0.0f) p->cone += spt_cone(s, p) * t; /* the ray that led here */
     p->pdf_bsdf = lv_phase_sample(v, d, u0, u1, u2, w);
     p->mirror = 0u;
-    if (s->cone_px > 0.0f) p->cone += spt_cone(s, p) * t;
     p->depth++;
     spt_normalize(w);
     spt_set_ray(r, o, w, 1e30f);
