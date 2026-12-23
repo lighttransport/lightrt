@@ -355,19 +355,25 @@ this, is slightly blurred, and dimmer along edges, where the disc hangs over; wh
 camera sees directly stays sharp and unbiased. `--caustic-blur 0` turns it off: then
 such caustics, and light from mirrors, stay with the camera and are noisy.
 
-A mirror is a metal of `lb_metalness` 1, or a clear thin wall, with a roughness below
-0.15, and if it has a coat, one as smooth. These values must not come from a texture.
+A mirror is a metal of `lb_metalness` 1, or a clear thin wall, with a constant roughness
+below 0.15, and if it has a coat, one as smooth. Other opaque surfaces are polished where
+their specular lobe or coat has a roughness below 0.3: plastic, lacquer, or metal with a
+textured roughness. There every bounce is judged by itself: within the sharp lobe
+(tan² of the half vector below 16 α²) it counts as one by a mirror, else as one by an
+ordinary surface. If the scene also has glass or mirrors, polished surfaces get at most a
+quarter of the particles that are aimed at a surface, so a large floor does not starve them.
 
 In a scene with a 1 cm lamp above a glass ball and block, 512 samples and K = 16
 lower the noise of the brightest 8×8 block from 28.7 % to 5.1 %. In a scene of 400×300
 pixels with a mirror and a pane, K = 16 adds 13 % to the time of 512 samples, and
-K = 128 adds 77 % (Vulkan). Use K near a quarter of `--spp` when the caustic matters most.
+K = 128 adds 77 % (Vulkan). In a room with a 6 cm lamp, 256 samples and K = 16 lower the
+noise from the floor's reflection by a third (plastic) to two thirds (metal of roughness
+0.2), for 10 to 20 % more time. Use K near a quarter of `--spp` when the caustic matters most.
 
 These stay with the camera, as noisy as before:
 
 - the lamp's own reflection on glass and mirrors,
-- light from polished surfaces that are no mirrors as defined above, such as a coated or
-  plastic floor, or a mirror with a textured roughness,
+- light from diffracting, anisotropic and partly transmitting surfaces,
 - light that meets skin on its way,
 - lamps whose emission comes from a material graph,
 - skies, which need no particles.
@@ -782,15 +788,16 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     parts (mean within 0.4 %, 8×8 blocks within 2 %). CUDA and Vulkan match the CPU on
     hair and on a mix with glass (rel RMSE < 1e-2).
 28. Caustics: `scripts/check_caustics.py` compares `--caustics` with path tracing
-    over several seeds in eight scenes, most of them built so that path tracing
+    over several seeds in ten scenes, most of them built so that path tracing
     converges as well: same mean within four standard errors + 0.1 %, and no 8×8 blocks
     that stand out. CUDA and Vulkan match the CPU. One scene is lit through a
-    coated slab at a grazing angle, one by a mirror alone, and one shows the caustic
-    in a mirror and through a pane, with dispersive glass and a diffracting metal.
+    coated slab at a grazing angle, one by a mirror alone, two by polished surfaces, one of
+    them with a varying roughness, and one shows the caustic in a mirror and through a pane, with dispersive glass and a diffracting metal.
     It reports a missing shading-normal factor, a reflection counted at both ends, a
     wrong density, a lamp counted at both ends, a coat whose two directions are
     swapped, a view path without its colour, and wrong weights where a wavelength or a
-    mirror lobe was drawn. It misses a grid that does not tell two cells with the same
+    mirror lobe was drawn. On polished surfaces it reports sharp bounces counted at both ends
+    or at a view point, and a wrong density of the sharp lobe or of its share of particles. It misses a grid that does not tell two cells with the same
     slot apart, which is too rare to show.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker

@@ -9,7 +9,8 @@ and path tracing converges as well. In "side" the light grazes a coated slab and
 steeply, so that what the coat passes does not cancel between the two faces. "seen" shows
 the same light in a mirror and through a glass pane only, partly on a diffracting metal, and all its
 glass is dispersive; it uses --caustic-blur 1, for two pixels of this small image are wide. In "cast" the lamp shines
-up at a mirror, which alone lights the rest. "plain" has more kinds of surfaces and a sun, but is
+up at a mirror, which alone lights the rest; in "polish" at plastic and lacquer, in "texture" at
+metal and plastic with a varying roughness, which also cover part of the floor. "plain" has more kinds of surfaces and a sun, but is
 noisy. For each scene:
 
   bias    per 8x8-pixel block over several seeds: mean squared t value below 2.5, with 0.5 % of
@@ -49,7 +50,10 @@ MTL = {
     "side": GLASS + "lb_roughness 0.7\nlb_coat 1\nlb_coat_roughness 0.5\nlb_coat_ior 2.4\n",
     "mirror": "Kd 0.9 0.8 0.7\nlb_metalness 1\nlb_roughness 0.05\n",
     "gloss": "Kd 0.9 0.8 0.7\nlb_metalness 1\nlb_roughness 0.14\n",
+    "plastic": "Kd 0.6 0.3 0.2\nlb_roughness 0.1\nlb_ior 1.8\n",
+    "lacquer": "Kd 0.8 0.7 0.6\nlb_metalness 1\nlb_roughness 0.28\nlb_coat 1\nlb_coat_roughness 0.1\nlb_coat_ior 1.8\n",
     "pane": GLASS + "lb_roughness 0.1\nlb_transmission_color 0.8 0.6 0.5\nlb_transmission_depth 0.3\n" + BK7,
+    "clear": GLASS + "lb_roughness 0.1\n",
     "seen": GLASS + "lb_roughness 0.3\n" + BK7,
     "etched": "Kd 0.8 0.7 0.6\nlb_metalness 1\nlb_roughness 0.3\nlb_wave 1\nlb_wave_height 60\nlb_wave_length 1500\n",
     "lamp": "Kd 0 0 0\nKe 6 6 6\n",
@@ -82,7 +86,12 @@ GRAPH = (
     + opbr("s_lamp", **BLACK, emission_luminance=6)
     + '<texcoord name="st" type="vector2"/><dotproduct name="ramp" type="float"><input name="in1" type="vector2" nodename="st"/>'
       '<input name="in2" type="vector2" value="6, 6"/></dotproduct>'
-    + opbr("s_glow", **BLACK, emission_luminance="@ramp"))
+    + opbr("s_glow", **BLACK, emission_luminance="@ramp")
+    + '<dotproduct name="rough" type="float"><input name="in1" type="vector2" nodename="st"/>'
+      '<input name="in2" type="vector2" value="0.3, 0.3"/></dotproduct>'
+    + opbr("s_worn", base_metalness=1, base_color="0.9,0.8,0.7", specular_roughness="@rough")
+    + opbr("s_tile", base_color="0.6,0.3,0.2", specular_ior=1.8, specular_roughness="@rough")
+    + opbr("s_wall", base_color="0.7,0.7,0.7", specular_weight=0))
 
 
 class Scene:
@@ -169,12 +178,22 @@ def lamp(s, mat, x, h):
 
 
 def build(name, d):
-    s, graph = Scene(), name == "graph"
+    s, graph = Scene(), name in ("graph", "texture")
     if name == "small":
         floor(s, ["matte"] * 4)
         lamp(s, "small", -.5, .03)
         s.sphere("ball", (0, .5, 0), .4)
         s.write(d, "env_constant 380 400 0.01 0.01\n", False)
+    elif name in ("polish", "texture"):
+        a, b, c = ("plastic", "lacquer", "matte") if name == "polish" else ("tile", "worn", "wall")
+        floor(s, [a, b, c, c])
+        s.quad("lamp", [(1.5, 1.2, 1.5), (3, 1.2, 1.5), (3, 1.2, -1.5), (1.5, 1.2, -1.5)])
+        s.quad(a, [(-3, 4.2, -3), (3, 1.8, -3), (3, 1.8, 0), (-3, 4.2, 0)])
+        s.quad(b, [(-3, 4.2, 0), (3, 1.8, 0), (3, 1.8, 3), (-3, 4.2, 3)])
+        if name == "polish":
+            s.quad("mirror", [(-2, 0, -1), (0, 0, -1), (0, 1.1, -1), (-2, 1.1, -1)])
+            s.box("clear", (-0.3, 0.02, 1.6), (1.9, 1.1, 1.8))
+        s.write(d, "env_constant 380 400 0 0\n", graph, (0, 1.05, 2.4))
     elif name != "plain":
         floor(s, ["fur", "steel", "mixed", "bumped"] if graph else ["matte", "etched" if name == "seen" else "metal", "sheet", "matte"])
         if graph:
@@ -222,7 +241,7 @@ def main():
     def render(d, backend, k, seed, spp, tag):
         r = subprocess.run([str(a.bin), str(d / "s.obj"), *(["--mtlx", str(d / "s.mtlx")] if (d / "s.mtlx").exists() else []),
                             "--backend", backend, "--w", str(W), "--h", str(H), "--spp", str(spp), "--depth", "10", "--caustics", str(k),
-                            *(["--caustic-blur", "1"] if d.name == "seen" else []),
+                            *(["--caustic-blur", "1"] if d.name in ("seen", "polish", "texture") else []),
                             "--seed", str(seed), "--out", str(d / tag)], capture_output=True, text=True)
         if r.returncode or "nothing to do" in r.stdout:
             sys.exit(f"{d.name} {backend}: {r.stdout}{r.stderr}")
@@ -230,14 +249,16 @@ def main():
         return [sum(q[i:i + 8]) / 8 for i in range(0, len(q), 8)]
 
     bad = 0
-    for name in ("lens", "wedge", "side", "seen", "cast", "graph", "plain", "small"):
+    for name in ("lens", "wedge", "side", "seen", "cast", "polish", "texture", "graph", "plain", "small"):
         if a.only not in (None, name):
             continue
         d = a.out / name
         build(name, d)
-        k = max(16, a.spp // 32) if name in ("plain", "small") else 2 * a.spp
+        # with 64 samples path tracing this scene is too skewed for t values: rare bright paths
+        spp = max(a.spp, 256) if name == "polish" else a.spp
+        k = max(16, spp // 32) if name in ("plain", "small") else 2 * spp
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-            r = list(pool.map(lambda j: render(d, a.backend, k * (j % 2), j // 2 + 1, a.spp, f"{a.backend}_{j}"), range(2 * SEEDS)))
+            r = list(pool.map(lambda j: render(d, a.backend, k * (j % 2), j // 2 + 1, spp, f"{a.backend}_{j}"), range(2 * SEEDS)))
         pt, lt = r[::2], r[1::2]
         m = [sum(x) / SEEDS for x in zip(*pt)]
         diff = [[q - p for p, q in zip(x, y)] for x, y in zip(zip(*pt), zip(*lt))]

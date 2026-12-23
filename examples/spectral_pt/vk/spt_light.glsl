@@ -22,6 +22,7 @@ void splat(uint i, vec4 lam, vec4 L) {
     }
 }
 
+const float VIEW_END = 0.75; // SPT_VIEW_END
 const uint LIGHT_PASS = 0x80000000u, VIEW_VALID = 0x80000000u; // SPT_LIGHT_PASS, SPT_VIEW_VALID
 uint grid_slot(ivec3 c) { return 1u + (hash4(uint(c.x), uint(c.y), uint(c.z), 0u) & (pc.gridn - 1u)); }
 
@@ -76,6 +77,7 @@ void light_start(uint i) {
     const float ps = HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0;
     vec3 d, o;
     float w = CAST_AREA;
+    if ((mats(mat(target) * 24u + 23u) & SPT_GF_POLISH) != 0u) w /= CAST_POLISH;
     if (rnd(i, pass_, 0u, 1u) < ps) {
         float t = u1 * SUN_OMC, ct = 1.0 - t, st = sqrt(t * (2.0 - t)), ph = 2.0 * PI * u2;
         vec3 sdir = SUN_DIR, sx, sy;
@@ -131,7 +133,7 @@ void light_resolve(uint i) {
 uint h_mb, h_tri;
 vec3 h_n, h_ns;
 vec4 h_kd, h_lam;
-bool h_mono, h_thin, h_lobe;
+bool h_mono, h_thin, h_lobe, h_polish;
 
 void light_normals(vec3 dir, out vec3 n, out vec3 ns) {
     const float side = dot(h_n, dir) < 0.0 ? 1.0 : -1.0;
@@ -154,8 +156,9 @@ Lb light_view(vec3 dir, vec3 ns) {
 }
 #endif
 
-// f |cos| for light from wi and a viewer along dir, exactly as a camera path evaluates it
-bool light_eval(vec3 dir, vec3 wi, out vec4 f) {
+// f |cos| for light from wi and a viewer along dir, exactly as a camera path evaluates it;
+// at a polished surface only bounces that are (1) or are not (0) by its sharp lobe, -1: all
+bool light_eval(vec3 dir, vec3 wi, int sharp, out vec4 f) {
     vec3 n, ns;
     f = vec4(0.0);
     light_normals(dir, n, ns);
@@ -167,6 +170,7 @@ bool light_eval(vec3 dir, vec3 wi, out vec4 f) {
 #if SPT_LB == 2
     float pdf = h_lobe ? lobe_eval(b, l, g) : lb_glass_eval(b, false, l, g);
 #else
+    if (sharp >= 0 && h_polish && polished(b, l) != (sharp == 1)) return false;
     float pdf = lb_eval_wi(b, l, g);
 #endif
     f.xyz = g;
@@ -190,7 +194,7 @@ void light_gather(vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
             vec4 f;
             if (!(dot(d, d) < r * r) || !(abs(dot(d, vn)) < 0.2 * r) || !(dot(ng, vn) > 0.9)) continue;
             if (ivec3(floor(vp / cell)) != c) continue;
-            if (((info & 0x7FFFFFFFu) >> 1) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, f)) continue;
+            if (((info & 0x7FFFFFFFu) >> 1) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, 0, f)) continue;
             const float w = scale / (PI * r * r) / ((info & 1u) != 0u && h_mono ? 3.0 : 1.0);
             splat(i, h_lam, vec4(T.xyz * views[i].T * f.xyz * w, 0.0));
         }
@@ -238,6 +242,8 @@ void light_shade(uint i) {
     h_mono = P[i].mono != 0u;
     h_lobe = false;
     h_thin = false;
+    h_polish = (gf & SPT_GF_POLISH) != 0u;
+    bool sharp = h_polish && depth == 0u;
 #ifdef SPT_LB
     if (GRAPH != 0u && mats(mb + 21u) != 0u) {
         g_rec = i * SPT_GR_N;
@@ -254,8 +260,8 @@ void light_shade(uint i) {
     const bool thick = false;
 #endif
     const bool spec = thick || (gf & SPT_GF_MIRROR) != 0u;
-    if (!view && depth == 0u && !spec) return;
-    if (GRAPH != 0u && (gf & SPT_GF_SCALE) != 0u && (!view || spec)) {
+    if (!view && depth == 0u && !spec && !h_polish) return;
+    if (GRAPH != 0u && (gf & SPT_GF_SCALE) != 0u && (!view || spec || sharp)) {
         const uint g = i * SPT_GR_N;
         T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
     }
@@ -278,7 +284,7 @@ void light_shade(uint i) {
     vec4 f;
 #ifdef SPT_LB
     if (!view && depth == 0u && P[i].pdf_bsdf > 0.0) // a lamp's particle: both densities per solid angle
-        T.xyz /= LIGHT_FREE * P[i].pdf_bsdf + (1.0 - LIGHT_FREE) * ht * ht / (cg * CAST_AREA);
+        T.xyz /= LIGHT_FREE * P[i].pdf_bsdf + (1.0 - LIGHT_FREE) * ht * ht * (h_polish ? CAST_POLISH : 1.0) / (cg * CAST_AREA);
 #endif
 
     if (view && !spec) {
@@ -287,18 +293,25 @@ void light_shade(uint i) {
 #else
         const bool wave = false;
 #endif
-        if (depth != 0u && wave) T.xyz *= 2.0;
-        if (depth != 0u && (!wave || rnd(i, pass_, d1, 11u) < 0.5)) {
+        const float end = wave ? 0.5 : h_polish ? VIEW_END : 1.0;
+        const bool here = depth != 0u && (end == 1.0 || rnd(i, pass_, d1, 11u) < end);
+        if (depth != 0u) T.xyz /= here ? end : 1.0 - end;
+        if (here) {
             const float r = pc.gather * P[i].sigma.w;
             views[i] = View(sp.p, r, -wi, 0u, T.xyz, VIEW_VALID | depth << 1 | P[i].mono, sp.ng, 0.0);
             atomicMax(grid[0], floatBitsToUint(r));
             return;
         }
-        if (!wave) return;
+        if (!wave && !h_polish) return;
+        sharp = h_polish;
+        if (GRAPH != 0u && sharp && depth != 0u && (gf & SPT_GF_SCALE) != 0u) {
+            const uint g = i * SPT_GR_N;
+            T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
+        }
     }
-    if (!view && !spec && pc.gather > 0.0)
+    if (!view && !spec && depth != 0u && pc.gather > 0.0)
         light_gather(T, sp.p, sp.ng, wi, d1, float(pc.spp) / (pc.perpix * float(pc.w * pc.h) * cg));
-    if (!view && !spec && d1 < pc.max_depth) {
+    if (!view && !spec && depth != 0u && d1 < pc.max_depth) {
         const vec3 eye = vec3(pc.eye_x, pc.eye_y, pc.eye_z);
         const vec3 org = sp.p + (dot(h_n, eye - sp.p) > 0.0 ? pc.eps : -pc.eps) * h_n, e = eye - org;
         const float d2 = dot(e, e), dist = sqrt(d2);
@@ -306,7 +319,7 @@ void light_shade(uint i) {
         const float z = dot(o, vec3(pc.fwd_x, pc.fwd_y, pc.fwd_z));
         const float x = 0.5 * (1.0 + dot(o, vec3(pc.right_x, pc.right_y, pc.right_z)) / (z * pc.tan_w)) * float(pc.w);
         const float y = 0.5 * (1.0 - dot(o, vec3(pc.up_x, pc.up_y, pc.up_z)) / (z * pc.tan_h)) * float(pc.h);
-        if (z > 0.0 && x >= 0.0 && y >= 0.0 && x < float(pc.w) && y < float(pc.h) && light_eval(o, wi, f)) {
+        if (z > 0.0 && x >= 0.0 && y >= 0.0 && x < float(pc.w) && y < float(pc.h) && light_eval(o, wi, 0, f)) {
             const float w = abs(dot(sp.ng, o)) / cg / d2 / (4.0 * pc.tan_w * pc.tan_h * z * z * z) * float(pc.spp) / pc.perpix;
             S[i].L = T * f * w * vec4(exp(-sigma * dist), 1.0);
             S[i].valid = 1u;
@@ -360,9 +373,10 @@ void light_shade(uint i) {
                    : !lb_sample_mode(b.q, true, b.v, u, uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, pdf, crossed, delta)) return;
 #else
         vec3 g;
-        how = lb_draw(b, u.x, u.y, u.z, u.w, l, weight);
+        if (sharp) pdf = polish_draw(b, u.x, u.y, u.z, l);
+        else how = lb_draw(b, u.x, u.y, u.z, u.w, l, weight);
         if (how == 0u) return;
-        if (how == 1u) pdf = lb_eval_wi(b, l, g);
+        if (how == 1u && !sharp) pdf = lb_eval_wi(b, l, g);
 #endif
         o = safe_normalize(l.x * b.tx + l.y * b.ty + l.z * ns);
 #else
@@ -373,14 +387,14 @@ void light_shade(uint i) {
         pdf = l.z / PI;
         o = safe_normalize(l.x * tx + l.y * ty + l.z * ns);
 #endif
-        if ((how == 1u && !(pdf > 0.0)) || (view && !spec && how != 2u)) return;
+        if ((how == 1u && !(pdf > 0.0)) || (view && !spec && !sharp && how != 2u)) return;
         side = dot(o, n);
         w = view ? 1.0 : abs(side) / cg;
         if (how == 2u) {
             if (!(side > 0.0)) return;
             T.xyz *= w * weight;
         } else {
-            if (!light_eval(view ? -wi : -o, view ? o : wi, f)) return;
+            if (!light_eval(view ? -wi : -o, view ? o : wi, sharp ? 1 : -1, f)) return;
             T.xyz *= w * f.xyz / pdf;
         }
     }

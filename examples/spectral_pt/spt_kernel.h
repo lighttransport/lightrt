@@ -186,7 +186,8 @@ typedef struct SptKScene {
     /* spt_light.h: particles per pixel (0: off), the casters' triangles after the lights in
      * light_tris and light_cdf, their area, and a distance that leaves the scene */
     uint32_t caustics, ncast;
-    float cast_area, far;
+    float cast_area, far;   /* cast_area: polished triangles (SPT_GF_POLISH) count cast_polish of theirs */
+    float cast_polish;
     float gather;           /* radius of a view point per unit of path length, 0: none */
     uint32_t iter, iters;   /* now, and in all */
     uint32_t per, extra;    /* an iteration's particles: per for every pixel, and one more for the first extra */
@@ -949,6 +950,44 @@ SPT_FN int spt_lobe_draw(const SptLb *b, const float *g, const float *e, float u
     return 1;
 }
 
+/* A polished surface (SPT_GF_POLISH) has a sharp lobe and others in one point. For spt_light.h a
+ * bounce there counts as one by a mirror if its half vector lies in the sharp lobe:
+ * tan^2 < SPT_POLISH_T alpha^2, which holds T / (1 + T) of a GGX lobe. That is symmetric in the
+ * two directions, so a path has the same bounces of that kind from both of its ends. */
+#define SPT_POLISH_T 16.0f
+#define SPT_POLISH_ROUGH 0.3f
+/* alphas of the sharp lobes (0: not sharp), specular and coat; returns the larger */
+SPT_FN float spt_polish_alpha(const SptLb *b, float a[2]) {
+    a[0] = b->q.specular_roughness < SPT_POLISH_ROUGH && (b->q.base_metalness > 0.0f || b->q.specular_weight > 0.0f)
+               ? lb_alpha(b->q.specular_roughness) : 0.0f;
+    a[1] = b->q.coat_roughness < SPT_POLISH_ROUGH && b->q.coat_weight > 0.0f ? lb_alpha(b->q.coat_roughness) : 0.0f;
+    return fmaxf(a[0], a[1]);
+}
+SPT_FN int spt_polished(const SptLb *b, LbV l) {
+    float a[2], x = b->v.x + l.x, y = b->v.y + l.y, z = b->v.z + l.z, m = spt_polish_alpha(b, a);
+    return m > 0.0f && x * x + y * y < SPT_POLISH_T * m * m * z * z;
+}
+/* Draws such a bounce: a half vector by D cos of a sharp lobe, cut off where spt_polished ends.
+ * Returns the density per solid angle, 0: none. */
+SPT_FN float spt_polish_draw(const SptLb *b, float u, float x, float y, LbV *l) {
+    float a[2], sp, cp, p = 0.0f, m = spt_polish_alpha(b, a);
+    if (!(m > 0.0f)) return 0.0f;
+    const int k = a[0] > 0.0f && a[1] > 0.0f ? u >= 0.5f : a[1] > 0.0f;
+    const float cut = SPT_POLISH_T * m * m, q = cut / (a[k] * a[k]), e = x * q / (1.0f + q);
+    const float t2 = fminf(a[k] * a[k] * e / (1.0f - e), cut), c = 1.0f / sqrtf(1.0f + t2), r = sqrtf(t2) * c;
+    lb_sincos_turn(y, &sp, &cp);
+    const LbV h = lb_v(r * cp, r * sp, c);
+    const float vh = lb_dot(b->v, h);
+    if (!(vh > 0.0f)) return 0.0f;
+    *l = lb_normalize(lb_v(2.0f * vh * h.x - b->v.x, 2.0f * vh * h.y - b->v.y, 2.0f * vh * h.z - b->v.z));
+    if (!(l->z > 0.0f)) return 0.0f;
+    for (int j = 0; j < 2; j++) {
+        if (!(a[j] > 0.0f)) continue;
+        const float a2 = a[j] * a[j], g = 1.0f + t2 / a2;
+        p += (a2 + cut) / (cut * SPT_PI * a2 * c * c * c * g * g);
+    }
+    return p * (a[0] > 0.0f && a[1] > 0.0f ? 0.5f : 1.0f) / (4.0f * vh);
+}
 SPT_FN int spt_lb_draw(SptLb *b, float u, float x, float y, float z, LbV *l, float *weight) {
     LbState st;
     float t = lbs_wave_pick(&b->p, lbs_wave_mix(&b->p, b->w, b->v));
@@ -1337,6 +1376,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const uint32_t pend = s->caustics && !exiting && !ggx && !was_open && (depth == 0u || (mirror & SPT_VIA_PEND));
     const int spec = thick || (is_lb && (m->g_flags & SPT_GF_MIRROR));
     const uint32_t open = was_open || (pend && !spec) ? SPT_VIA_OPEN : 0u;
+    const int polish = is_lb && (m->g_flags & SPT_GF_POLISH); /* spec at some bounces only: spt_polished */
     const uint32_t stay = was_open ? SPT_VIA_OPEN : pend && s->gather > 0.0f ? SPT_VIA_PEND : 0u; /* left by a mirror lobe */
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
@@ -1549,6 +1589,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             float pb = spt_lb_eval(&lb, sr->dir, f), cos_s = spt_dot(ns, sr->dir);
             float w = nee_pdf > 0.0f ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0f;
             for (int j = 0; j < 3; j++) sh->L[j] *= w * SPT_PI * f[j] / cos_s;
+            if (polish && was_open && d1 < s->max_depth && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light)) &&
+                spt_polished(&lb, lb_v(spt_dot(sr->dir, lb.tx), spt_dot(sr->dir, lb.ty), cos_s))) sh->valid = 0u;
         }
         int kind = spt_lb_draw(&lb, spt_rnd(i, pass, d1, 13u, s->seed), spt_rnd(i, pass, d1, 3u, s->seed),
                                spt_rnd(i, pass, d1, 4u, s->seed), spt_rnd(i, pass, d1, 14u, s->seed), &l,
@@ -1564,7 +1606,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (kind == 0 || !(spt_dot(wi, n) > 0.0f)) { p->alive = 0u; spt_inert(r); return; }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = pdf;
-        p->mirror = kind == 2 ? SPT_VIA_MIRROR | stay : spec ? stay | SPT_VIA_GLASS : open;
+        p->mirror = kind == 2 ? SPT_VIA_MIRROR | stay
+                  : spec || (polish && spt_polished(&lb, l)) ? stay | SPT_VIA_GLASS : open;
         for (int j = 0; j < 3; j++) p->T[j] *= weight[j];
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
             (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {

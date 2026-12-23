@@ -20,6 +20,11 @@
  * (*) SPT_GF_MIRROR: metal and clear thin walls with a constant roughness below 0.15. Only with
  * gather: such a surface can be connected, but so badly that it is as noisy as glass.
  *
+ * On a polished surface (SPT_GF_POLISH: plastic, a coat, metal with a textured roughness) every
+ * bounce is judged by itself: by the sharp lobe (spt_polished) it counts as one by a mirror, else as
+ * one by an ordinary surface. A view path that arrives there does either, by a coin; a particle
+ * that starts there takes the sharp lobe. Which end draws a path still depends only on the path.
+ *
  * Lamps whose emission is a graph stay with the camera. Included at the end of spt_kernel.h; vk/spt_shade.comp has the GLSL port. */
 #ifndef SPT_LIGHT_H_
 #define SPT_LIGHT_H_
@@ -27,6 +32,7 @@
 #define SPT_LIGHT_PASS 0x80000000u /* on SptPath.sample: random numbers no camera path uses */
 #define SPT_VIEW_PASS 0x40000000u  /* the same for view paths; below 2^30 samples */
 #define SPT_VIEW_VALID 0x80000000u
+#define SPT_VIEW_END 0.75f         /* of the view paths end at a polished surface, the others go on by its sharp lobe */
 
 SPT_FN uint32_t spt_float_uint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 SPT_FN float spt_uint_float(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
@@ -107,6 +113,7 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
     float u1 = spt_rnd(i, pass, 0u, 2u, s->seed), u2 = spt_rnd(i, pass, 0u, 3u, s->seed);
     const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
     float d[3], o[3], w = s->cast_area;
+    if (s->mats[s->mat[sh->light]].g_flags & SPT_GF_POLISH) w /= s->cast_polish;
     if (spt_rnd(i, pass, 0u, 1u, s->seed) < ps) {
         float t = u1 * s->sun_omc, ct = 1.0f - t, st = sqrtf(t * (2.0f - t)), ph = 2.0f * SPT_PI * u2;
         float sx[3], sy[3];
@@ -229,7 +236,8 @@ SPT_FN void spt_light_view(const SptKScene *s, const SptPath *p, const SptLHit *
 }
 
 /* f |cos| for light from wi and a viewer along dir, exactly as a camera path evaluates it. */
-SPT_FN int spt_light_eval(const SptKScene *s, const SptPath *p, const SptLHit *h, const float *dir, const float *wi, float *f) {
+/* sharp: at a polished surface only bounces that are (1) or are not (0) by its sharp lobe; -1: all */
+SPT_FN int spt_light_eval(const SptKScene *s, const SptPath *p, const SptLHit *h, const float *dir, const float *wi, int sharp, float *f) {
     float n[3], ns[3];
     SptLb b;
     spt_light_view(s, p, h, dir, n, ns, &b);
@@ -241,6 +249,7 @@ SPT_FN int spt_light_eval(const SptKScene *s, const SptPath *p, const SptLHit *h
         return 1;
     }
     LbV l = lb_v(spt_dot(wi, b.tx), spt_dot(wi, b.ty), cs);
+    if (sharp >= 0 && (h->m->g_flags & SPT_GF_POLISH) && spt_polished(&b, l) != sharp) return 0;
     float pdf = h->lobe ? spt_lobe_eval(&b, h->lobe, s->tex + h->m->e_off, l, f)
               : h->thin ? spt_lb_glass_eval(&b, 0, l, f) : spt_lb_eval_local(&b, l, f);
     return pdf > 0.0f;
@@ -261,7 +270,7 @@ SPT_FN void spt_light_gather(const SptKScene *s, const SptPath *q, const SptLHit
             for (int k = 0; k < 3; k++) { d[k] = p[k] - v->p[k]; a[k] = (int32_t)floorf(v->p[k] / cell); }
             if (!(spt_dot(d, d) < v->r * v->r) || !(fabsf(spt_dot(d, v->ng)) < 0.2f * v->r) || !(spt_dot(ng, v->ng) > 0.9f)) continue;
             if (a[0] != c[0] || a[1] != c[1] || a[2] != c[2]) continue; /* another cell with the same slot */
-            if (((v->info & ~SPT_VIEW_VALID) >> 1) + d1 >= s->max_depth || !spt_light_eval(s, q, h, v->dir, wi, f)) continue;
+            if (((v->info & ~SPT_VIEW_VALID) >> 1) + d1 >= s->max_depth || !spt_light_eval(s, q, h, v->dir, wi, 0, f)) continue;
             /* lane 0 stands for all three once, though both paths were cut to it */
             const float w = scale / (SPT_PI * v->r * v->r) / ((v->info & 1u) && q->mono ? 3.0f : 1.0f);
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = j < 3 ? q->T[j] * v->T[j] * f[j] * w : 0.0f;
@@ -318,8 +327,10 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                     : (m->g_flags & SPT_GF_GLASS) && (m->g_flags & SPT_GF_THIN);
     const int thick = !h.lobe && !h.thin && (m->g_flags & SPT_GF_GLASS) != 0;
     const int spec = thick || (m->g_flags & SPT_GF_MIRROR);
-    if (!view && depth == 0u && !spec) return;
-    if ((m->g_flags & SPT_GF_SCALE) && (!view || spec)) /* at a view point the particle brings it */
+    const int polish = (m->g_flags & SPT_GF_POLISH) != 0;
+    int sharp = polish && depth == 0u; /* the bounce must be by the sharp lobe of a polished surface */
+    if (!view && depth == 0u && !spec && !polish) return;
+    if ((m->g_flags & SPT_GF_SCALE) && (!view || spec || sharp)) /* at a view point the particle brings it */
         for (int j = 0; j < 3; j++) p->T[j] *= h.g[SPT_GR_SCALE + j] * h.g[SPT_GR_SCALES];
     if (m->lb && !p->mono && (h.t[SPT_LB_B] != 0.0f || h.t[SPT_LB_B + 1] != 0.0f || h.t[SPT_LB_B + 2] != 0.0f ||
                               h.t[SPT_LB_COAT_B] != 0.0f || h.t[SPT_LB_COAT_B + 1] != 0.0f || h.t[SPT_LB_COAT_B + 2] != 0.0f)) {
@@ -332,14 +343,17 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     if (!(cg > 1e-7f)) return;
     float f[SPT_NLAMBDA], o[3];
     if (!view && depth == 0u && p->pdf_bsdf > 0.0f) { /* a lamp's particle: both densities per solid angle */
-        const float mix = SPT_LIGHT_FREE * p->pdf_bsdf + (1.0f - SPT_LIGHT_FREE) * hits[i].t * hits[i].t / (cg * s->cast_area);
+        const float mix = SPT_LIGHT_FREE * p->pdf_bsdf + (1.0f - SPT_LIGHT_FREE) * hits[i].t * hits[i].t * (polish ? s->cast_polish : 1.0f) / (cg * s->cast_area);
         for (int j = 0; j < 3; j++) p->T[j] /= mix;
     }
 
     if (view && !spec) {
         const int wave = m->lb && !h.lobe && !h.thin && (h.t[SPT_LB_WAVE] > 0.0f || h.t[SPT_LB_WAVE + 3] > 0.0f);
-        if (depth && wave) for (int j = 0; j < 3; j++) p->T[j] *= 2.0f;
-        if (depth && (!wave || spt_rnd(i, pass, d1, 11u, s->seed) < 0.5f)) {
+        /* a surface with a mirror or a sharp lobe: end here, or go on by that lobe */
+        const float end = wave ? 0.5f : polish ? SPT_VIEW_END : 1.0f;
+        const int here = depth && (end == 1.0f || spt_rnd(i, pass, d1, 11u, s->seed) < end);
+        if (depth) for (int j = 0; j < 3; j++) p->T[j] /= here ? end : 1.0f - end;
+        if (here) {
             SptView *q = &s->views[i];
             for (int c = 0; c < 3; c++) { q->p[c] = sp.p[c]; q->dir[c] = -wi[c]; q->ng[c] = sp.ng[c]; q->T[c] = p->T[c]; }
             q->r = s->gather * p->dist;
@@ -347,11 +361,14 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
             spt_umax(&s->grid[0], spt_float_uint(q->r));
             return;
         }
-        if (!wave) return; /* else on by the mirror lobe */
+        if (!wave && !polish) return;
+        sharp = polish;
+        if (sharp && depth && (m->g_flags & SPT_GF_SCALE))
+            for (int j = 0; j < 3; j++) p->T[j] *= h.g[SPT_GR_SCALE + j] * h.g[SPT_GR_SCALES];
     }
-    if (!view && !spec && s->gather > 0.0f)
+    if (!view && !spec && depth && s->gather > 0.0f)
         spt_light_gather(s, p, &h, sp.p, sp.ng, wi, d1, (float)s->spp / (s->perpix * (float)(s->w * s->h) * cg), xyz, bands);
-    if (!view && !spec && d1 < s->max_depth) { /* a camera path of d1 vertices would need one more to see the lamp */
+    if (!view && !spec && depth && d1 < s->max_depth) { /* a camera path of d1 vertices would need one more to see the lamp */
         float e[3];
         for (int c = 0; c < 3; c++) e[c] = s->cam.eye[c] - sp.p[c];
         const float side = spt_dot(h.n, e) > 0.0f ? 1.0f : -1.0f;
@@ -361,7 +378,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         const float z = spt_dot(o, s->cam.fwd);
         const float x = 0.5f * (1.0f + spt_dot(o, s->cam.right) / (z * s->cam.tan_w)) * (float)s->w;
         const float y = 0.5f * (1.0f - spt_dot(o, s->cam.up) / (z * s->cam.tan_h)) * (float)s->h;
-        if (z > 0.0f && x >= 0.0f && y >= 0.0f && x < (float)s->w && y < (float)s->h && spt_light_eval(s, p, &h, o, wi, f)) {
+        if (z > 0.0f && x >= 0.0f && y >= 0.0f && x < (float)s->w && y < (float)s->h && spt_light_eval(s, p, &h, o, wi, 0, f)) {
             /* pixel average = flux over the pixel's solid angle; spp undoes the division of the image */
             const float w = fabsf(spt_dot(sp.ng, o)) / cg / d2 / (4.0f * s->cam.tan_w * s->cam.tan_h * z * z * z) *
                             (float)s->spp / s->perpix;
@@ -431,11 +448,13 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         } else if (h.thin) {
             kind = spt_lb_glass_draw(&b, 0, u, x, y, v, spt_rnd(i, pass, d1, 15u, s->seed), &q);
             pdf = q.pdf;
+        } else if (sharp) {
+            pdf = spt_polish_draw(&b, u, x, y, &q.wi);
         } else {
             kind = spt_lb_draw(&b, u, x, y, v, &q.wi, weight);
             if (kind == 1) pdf = spt_lb_eval_local(&b, q.wi, f);
         }
-        if (!kind || (kind == 1 && !(pdf > 0.0f)) || (view && !spec && kind != 2)) return;
+        if (!kind || (kind == 1 && !(pdf > 0.0f)) || (view && !spec && !sharp && kind != 2)) return;
         for (int c = 0; c < 3; c++) o[c] = q.wi.x * b.tx[c] + q.wi.y * b.ty[c] + q.wi.z * ns[c];
         spt_normalize(o);
         side = spt_dot(o, n);
@@ -446,7 +465,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         } else {
             float d[3];
             for (int c = 0; c < 3; c++) d[c] = view ? -wi[c] : -o[c]; /* where the viewer looks */
-            if (!spt_light_eval(s, p, &h, d, view ? o : wi, f)) return;
+            if (!spt_light_eval(s, p, &h, d, view ? o : wi, sharp ? 1 : -1, f)) return;
             for (int j = 0; j < 3; j++) p->T[j] *= w * f[j] / pdf;
         }
     }

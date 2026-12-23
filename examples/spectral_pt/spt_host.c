@@ -83,19 +83,60 @@ void spt_aniso_table(float *e) {
     }
 }
 
-/* SPT_GF_MIRROR: the parameters that decide are the same all over the surface */
-static int is_mirror(const SptMaterial *m) {
-    if (!m->has_lb || m->sss || (m->g_flags & SPT_GF_LOBE)) return 0;
-    const float *t = m->code ? m->rec0 : m->lb;
-    const int thin = m->code && (m->g_flags & SPT_GF_GLASS) && (m->g_flags & SPT_GF_THIN);
-    const uint32_t slot[5] = {SPT_LB_METAL, SPT_LB_ROUGH, SPT_LB_COAT, SPT_LB_COAT_ROUGH, SPT_GR_TRANS};
+/* The surface parameters of a graph at n points of a triangle, one after the other: what they are at point i. */
+static void graph_at(const SptScene *s, size_t tri, int i, int n, float *rec) {
+    const SptMaterial *m = &s->mats[s->mat[tri]];
+    const float lam[4] = {450.0f, 540.0f, 610.0f, 450.0f}, *p = s->verts + tri * 9;
+    float u = sqrtf(((float)i + 0.5f) / (float)n), v = (float)i * 0.61803399f, dir[3], e1[3], e2[3];
+    v -= floorf(v);
+    memcpy(rec, m->rec0, SPT_GR_N * sizeof(float));
+    for (int c = 0; c < 3; c++) { e1[c] = p[3 + c] - p[c]; e2[c] = p[6 + c] - p[c]; }
+    spt_cross(dir, e2, e1);
+    spt_normalize(dir);
+    SptGHit g;
+    spt_g_hit(s->verts, s->uvs, s->nrm, (uint32_t)tri, u * (1.0f - v), u * v, dir, &g);
+    spt_g_run(m->code, (uint32_t)m->ncode, m->consts, s->texels, m->tabs, lam, &g, rec);
+}
+static int written(const SptMaterial *m, uint32_t slot) {
     for (size_t q = 0; m->code && q < 4 * m->ncode; q += 4) {
         const uint32_t *c = m->code + q;
-        for (int j = 0; (c[0] & 255u) == SPT_G_OUT && j < 5; j++)
-            if (slot[j] >= c[3] && slot[j] < c[3] + (c[0] >> 16)) return 0;
+        if ((c[0] & 255u) == SPT_G_OUT && slot >= c[3] && slot < c[3] + (c[0] >> 16)) return 1;
     }
-    return (t[SPT_LB_METAL] >= 1.0f || (thin && t[SPT_GR_TRANS] >= 1.0f)) && t[SPT_LB_ROUGH] < 0.15f &&
-           (!(t[SPT_LB_COAT] > 0.0f) || t[SPT_LB_COAT_ROUGH] < 0.15f);
+    return 0;
+}
+static int sharp(const float *t) {
+    return (t[SPT_LB_ROUGH] < SPT_POLISH_ROUGH && (t[SPT_LB_METAL] > 0.0f || t[SPT_LB_SPEC] > 0.0f)) ||
+           (t[SPT_LB_COAT] > 0.0f && t[SPT_LB_COAT_ROUGH] < SPT_POLISH_ROUGH);
+}
+/* SPT_GF_MIRROR if the parameters that decide are the same all over material mi, SPT_GF_POLISH if
+ * a sharp lobe was found somewhere: a surface that has one only between the points tried is as noisy
+ * as before, but not wrong. 0: neither. */
+static uint32_t caster_kind(const SptScene *s, size_t mi) {
+    const SptMaterial *m = &s->mats[mi];
+    if (!m->has_lb || m->sss || (m->g_flags & SPT_GF_LOBE)) return 0u;
+    const float *t = m->code ? m->rec0 : m->lb;
+    const int glass = m->code && (m->g_flags & SPT_GF_GLASS), thin = glass && (m->g_flags & SPT_GF_THIN);
+    const uint32_t slot[6] = {SPT_LB_METAL, SPT_LB_ROUGH, SPT_LB_COAT, SPT_LB_COAT_ROUGH, SPT_LB_SPEC, SPT_GR_TRANS};
+    int varies[6], any = 0;
+    for (int j = 0; j < 6; j++) any |= varies[j] = written(m, slot[j]);
+    if (!varies[0] && !varies[1] && !varies[2] && !varies[3] && !varies[5] &&
+        (t[SPT_LB_METAL] >= 1.0f || (thin && t[SPT_GR_TRANS] >= 1.0f)) && t[SPT_LB_ROUGH] < 0.15f &&
+        (!(t[SPT_LB_COAT] > 0.0f) || t[SPT_LB_COAT_ROUGH] < 0.15f)) return SPT_GF_MIRROR;
+    if (glass || t[SPT_LB_WAVE] > 0.0f || t[SPT_LB_WAVE + 3] > 0.0f || written(m, SPT_LB_WAVE) || written(m, SPT_LB_WAVE + 3)) return 0u;
+    if (!any) return sharp(t) ? SPT_GF_POLISH : 0u;
+    size_t nt = 0, k = 0;
+    for (size_t q = 0; q < s->ntris; q++) nt += s->mat[q] == mi;
+    const size_t step = nt / 1024 + 1; /* some 1000 to 2000 points */
+    const int n = nt < 64 ? 64 : nt < 1024 ? 16 : 1;
+    for (size_t q = 0; q < s->ntris; q++) {
+        if (s->mat[q] != mi || k++ % step) continue;
+        for (int i = 0; i < n; i++) {
+            float rec[SPT_GR_N];
+            graph_at(s, q, i, n, rec);
+            if (sharp(rec)) return SPT_GF_POLISH;
+        }
+    }
+    return 0u;
 }
 
 /* spt_light.h: list the triangles of thick glass and of mirrors, if a lamp or the sun can light them. 0: out of memory. */
@@ -106,8 +147,8 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     for (size_t i = 0; i < s->nlights; i++) lamps |= !(s->mats[s->mat[s->light_tris[i]]].g_flags & SPT_GF_EMIT);
     if (!lamps || s->caustics <= 0) return 1;
     if (s->gather > 0.0f)
-        for (size_t i = 0; i < s->nmats; i++) if (is_mirror(&s->mats[i])) o->mats[i].g_flags |= SPT_GF_MIRROR;
-#define CASTS(t) ((o->mats[s->mat[t]].g_flags & SPT_GF_MIRROR) || \
+        for (size_t i = 0; i < s->nmats; i++) o->mats[i].g_flags |= caster_kind(s, i);
+#define CASTS(t) ((o->mats[s->mat[t]].g_flags & (SPT_GF_MIRROR | SPT_GF_POLISH)) || \
                   (s->mats[s->mat[t]].code && (s->mats[s->mat[t]].g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS))
     for (size_t t = 0; t < s->ntris; t++) nc += CASTS(t);
     if (!nc) return 1;
@@ -120,18 +161,23 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     }
     uint32_t *ct = o->cast_tris + s->nlights;
     float *cc = o->cast_cdf + s->nlights;
-    double sum = 0.0, total = 0.0;
-    for (int pass = 0; pass < 2; pass++) {
+    double sum = 0.0, total = 0.0, part[2] = {0.0, 0.0};
+    k->cast_polish = 1.0f;
+    for (int pass = 0; pass < 3; pass++) {
         size_t j = 0;
+        /* a polished floor may be far larger than all glass and reflects less: at most a quarter for it */
+        if (pass == 1 && part[0] > 0.0 && part[0] < 3.0 * part[1]) k->cast_polish = (float)(part[0] / (3.0 * part[1]));
         total = sum;
         sum = 0.0;
         for (size_t t = 0; t < s->ntris; t++) {
             if (!CASTS(t)) continue;
             SptSurf sp;
             spt_surf(k, (uint32_t)t, 0.0f, 0.0f, &sp);
-            sum += sp.area;
+            const int polish = (o->mats[s->mat[t]].g_flags & SPT_GF_POLISH) != 0;
+            if (!pass) part[polish] += sp.area;
+            sum += polish ? sp.area * k->cast_polish : sp.area;
             ct[j] = (uint32_t)t;
-            if (pass) cc[j] = (float)(sum / total);
+            if (pass == 2) cc[j] = (float)(sum / total);
             j++;
         }
     }
@@ -346,20 +392,10 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
 /* Mean strength of the graph's emission over a triangle, at n points and three wavelengths,
  * seen head on. It only sets how often the triangle is sampled as a light. */
 float spt_emit_mean(const SptScene *s, size_t tri, int n) {
-    const SptMaterial *m = &s->mats[s->mat[tri]];
-    const float lam[4] = {450.0f, 540.0f, 610.0f, 450.0f};
     double sum = 0.0;
     for (int i = 0; i < n; i++) {
-        float u = sqrtf(((float)i + 0.5f) / (float)n), v = (float)i * 0.61803399f, rec[SPT_GR_N], dir[3], e1[3], e2[3];
-        v -= floorf(v);
-        memcpy(rec, m->rec0, sizeof rec);
-        const float *p = s->verts + tri * 9;
-        for (int c = 0; c < 3; c++) { e1[c] = p[3 + c] - p[c]; e2[c] = p[6 + c] - p[c]; }
-        spt_cross(dir, e2, e1);
-        spt_normalize(dir);
-        SptGHit g;
-        spt_g_hit(s->verts, s->uvs, s->nrm, (uint32_t)tri, u * (1.0f - v), u * v, dir, &g);
-        spt_g_run(m->code, (uint32_t)m->ncode, m->consts, s->texels, m->tabs, lam, &g, rec);
+        float rec[SPT_GR_N];
+        graph_at(s, tri, i, n, rec);
         for (int j = 0; j < 3; j++) {
             float x = rec[SPT_GR_EMIT + j] * rec[SPT_GR_EMITS];
             if (x > 0.0f && x < 1e30f) sum += x;

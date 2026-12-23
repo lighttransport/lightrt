@@ -78,6 +78,7 @@ layout(std430, binding = 1) readonly buffer SceneU { uint SU[]; };
 #define NCAST       SU[30]
 #define CAST_AREA   uintBitsToFloat(SU[31])
 #define FAR         uintBitsToFloat(SU[32])
+#define CAST_POLISH uintBitsToFloat(SU[33])
 #define env_cdf(i)  SF[ENV_CDF_OFF + (i)]
 layout(std430, binding = 2) buffer Paths { Path P[]; };
 layout(std430, binding = 3) buffer Rays { float rays[]; };          // 8 words / ray
@@ -712,6 +713,42 @@ vec3 glass_sigma(vec3 colour, float dist, float scatter) { // spt_glass_sigma
 }
 
 // spt_lb_draw: 0 absorbed, 1 local direction still to be evaluated, 2 mirror (weight complete)
+#if SPT_LB == 1
+const float POLISH_T = 16.0, POLISH_ROUGH = 0.3; // SPT_POLISH_*
+vec2 polish_alpha(Lb b) {
+    return vec2(b.q.specular_roughness < POLISH_ROUGH && (b.q.metalness > 0.0 || b.q.specular_weight > 0.0) ? lb_alpha(b.q.specular_roughness) : 0.0,
+                b.q.coat_roughness < POLISH_ROUGH && b.q.coat_weight > 0.0 ? lb_alpha(b.q.coat_roughness) : 0.0);
+}
+bool polished(Lb b, vec3 l) {
+    const vec2 a = polish_alpha(b);
+    const vec3 h = b.v + l;
+    const float m = max(a.x, a.y);
+    return m > 0.0 && h.x * h.x + h.y * h.y < POLISH_T * m * m * h.z * h.z;
+}
+float polish_draw(Lb b, float u, float x, float y, out vec3 l) {
+    const vec2 a = polish_alpha(b);
+    const float m = max(a.x, a.y);
+    const bool both = a.x > 0.0 && a.y > 0.0;
+    l = vec3(0.0, 0.0, 1.0);
+    if (!(m > 0.0)) return 0.0;
+    const float ak = (both ? u >= 0.5 : a.y > 0.0) ? a.y : a.x;
+    const float cut = POLISH_T * m * m, q = cut / (ak * ak), e = x * q / (1.0 + q);
+    const float t2 = min(ak * ak * e / (1.0 - e), cut), c = 1.0 / sqrt(1.0 + t2), r = sqrt(t2) * c;
+    float sp, cp, p = 0.0;
+    lb_sincos_turn(y, sp, cp);
+    const vec3 h = vec3(r * cp, r * sp, c);
+    const float vh = dot(b.v, h);
+    if (!(vh > 0.0)) return 0.0;
+    l = lb_normalize(2.0 * vh * h - b.v);
+    if (!(l.z > 0.0)) return 0.0;
+    for (int j = 0; j < 2; j++) {
+        if (!(a[j] > 0.0)) continue;
+        const float a2 = a[j] * a[j], g = 1.0 + t2 / a2;
+        p += (a2 + cut) / (cut * PI * a2 * c * c * c * g * g);
+    }
+    return p * (both ? 0.5 : 1.0) / (4.0 * vh);
+}
+#endif
 uint lb_draw(Lb b, float u, float x, float y, float z, out vec3 l, out vec3 weight) {
     LbState st;
     float tm = lbs_wave_mix(b.p, b.w, b.v), t = lbs_wave_pick(b.p, tm);
@@ -1026,6 +1063,7 @@ void shade(uint i) {
     const bool thin = false, thick = false;
 #endif
     const bool spec = thick || (mats(mb + 23u) & SPT_GF_MIRROR) != 0u;
+    const bool polish = (mats(mb + 23u) & SPT_GF_POLISH) != 0u;
     const uint was_open = leave && !exiting && !ggx ? mirror & VIA_OPEN : 0u;
     const bool pend = leave && !exiting && !ggx && was_open == 0u && (depth == 0u || (mirror & VIA_PEND) != 0u);
     const uint open = was_open != 0u || (pend && !spec) ? VIA_OPEN : 0u;
@@ -1235,6 +1273,8 @@ void shade(uint i) {
             if (k == 0u) {
                 float w = nee_pdf > 0.0 ? nee_pdf * nee_pdf / (nee_pdf * nee_pdf + pb * pb) : 1.0;
                 S[i].L.xyz *= w * PI * f / dot(ns, wl);
+                if (polish && was_open != 0u && d1 < pc.max_depth && (nee_pdf == 0.0 || (sr[7] < 1e30 && S[i].light == 0u)) &&
+                    polished(lbs, vec3(dot(wl, lbs.tx), dot(wl, lbs.ty), dot(wl, ns)))) S[i].valid = 0u;
             } else {
                 lpdf = pb;
                 weight = f / pb;
@@ -1247,7 +1287,7 @@ void shade(uint i) {
         set_ray(lr, org, wi, 0.0, 1e30);
         store_ray(i, lr);
         P[i].pdf_bsdf = lpdf;
-        P[i].mirror = kind == 2u ? VIA_MIRROR | stay : spec ? stay | VIA_GLASS : open;
+        P[i].mirror = kind == 2u ? VIA_MIRROR | stay : spec || (polish && polished(lbs, l)) ? stay | VIA_GLASS : open;
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
         if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;

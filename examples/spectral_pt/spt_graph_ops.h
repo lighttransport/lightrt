@@ -126,6 +126,7 @@
 #define SPT_GF_SCALE 32u /* the program writes SPT_GR_SCALE */
 #define SPT_GF_LOBE 64u  /* the program may write SPT_GR_LOBE */
 #define SPT_GF_ANISO 128u /* needs the albedo table of SPT_LOBE_ANISO */
+#define SPT_GF_POLISH 512u /* set by the host for spt_light.h: opaque, smooth in places (spt_polished) */
 #define SPT_GF_MIRROR 256u /* set by the host for spt_light.h: smooth metal or a clear, smooth thin wall */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
