@@ -5,6 +5,8 @@ The plate, lamp and sky of check_bsdf_graphs.py:
 * UsdUVTexture with UsdTransform2d and UsdPrimvarReader: the image, scale, bias and rotation
   written out, bit for bit; its single channels too;
 * a connection to a graph's only output without the output's name: bit for bit;
+* blackbody: as a colour, constants computed here; where the temperature varies over the plate,
+  mtlxrender's evaluator (--check-graph); as the emission of a surface, Planck's law;
 * randomcolor, chiang_hair_roughness and the hair absorption nodes: constants computed here;
 * surface_unlit: a black surface with that emission, bit for bit;
 * a mix of surfaces, also nested, with emission and glass: the weighted sum of its parts;
@@ -23,7 +25,7 @@ import zlib
 
 import check_bsdf_graphs as base
 from check_bsdf_graphs import C, F, GOLD, PBR, RED, S
-from spectral_exr import blocks, compare
+from spectral_exr import blocks, compare, read
 
 N = lambda n, t, v, o="": f'<input name="{n}" type="{t}" nodename="{v}"' + (f' output="{o}"/>' if o else "/>")
 V = lambda n, t, v: f'<input name="{n}" type="{t}" value="{v}"/>'
@@ -52,6 +54,28 @@ def random01(x, y):
 def random_colour(x, seed):
     hue, sat, val = (random01(math.floor(x*4096), math.ceil(seed+k)) for k in (413.3, 1522.4, 1813.8))
     return colorsys.hsv_to_rgb(hue, .825+.175*sat, 1)
+
+
+def blackbody(k):
+    """mx_blackbody.glsl: Rec. 709 colour of luminance 1."""
+    t = 1000/min(max(k, 800), 25000)
+    x = (-.2661239*t**3 - .2343580*t**2 + .8776956*t + .179910 if k < 4000 else
+         -3.0258469*t**3 + 2.1070379*t**2 + .2226347*t + .240390)
+    y = (-1.1063814*x**3 - 1.34811020*x**2 + 2.18555832*x - .20219683 if k < 2222 else
+         -.9549476*x**3 - 1.37418593*x**2 + 2.09137015*x - .16748867 if k < 4000 else
+         3.0817580*x**3 - 5.87338670*x**2 + 3.75112997*x - .37001483)
+    X, Z = x/y, (1-x-y)/y
+    return [max(v, 0) for v in (3.2406*X - 1.5372 - .4986*Z, -.9689*X + 1.8758 + .0415*Z, .0557*X - .2040 + 1.0570*Z)]
+
+
+def planck(nm, k):
+    return nm**-5/(math.exp(1.438776877e7/(nm*k)) - 1)
+
+
+def ybar(nm):
+    """Wyman, Sloan and Shirley 2013"""
+    g = lambda m, a, b: math.exp(-.5*((nm-m)/(a if nm < m else b))**2)
+    return .821*g(568.8, 46.9, 40.5) + .286*g(530.9, 16.3, 31.1)
 
 
 def hair_roughness(lon, azi):
@@ -130,12 +154,37 @@ def main():
                          F("melanin_redness", .3) + '</deon_hair_absorption_from_melanin>' +
                          hair(N("absorption_coefficient", "vector3", "ab"), *lobes),
                          hair(V("absorption_coefficient", "vector3", fmt(melanin)), *lobes))}
+    for k in (600, 1500, 3000, 6500):
+        exact[f"blackbody{k}"] = (f'<blackbody name="bb" type="color3">{F("temperature", k)}</blackbody><multiply name="hb" type="color3">' +
+                                  N("in1", "color3", "bb") + F("in2", .25) + '</multiply>' + pbr(N("base_color", "color3", "hb"), rough),
+                                  pbr(C("base_color", fmt([.25*v for v in blackbody(k)])), rough))
     for name, (x, y) in exact.items():
         p, q = (render(name+t, body, spp=64) for t, body in (("", x), ("_twin", y)))
         same = p.read_bytes() == q.read_bytes()
         e, _ = compare(blocks(p, 1), blocks(q, 1))
         ok &= same or e < 1e-5
         print(f"    {name:12} against its twin: " + ("identical" if same else f"rel RMSE {e:.1e}"))
+
+    ramp = ('<texcoord name="st" type="vector2"/><dotproduct name="tk" type="float">' + N("in1", "vector2", "st") + V("in2", "vector2", "26000, 1500") +
+            '</dotproduct><blackbody name="bb" type="color3">' + N("temperature", "float", "tk") + '</blackbody>')
+    d = render("blackbody_ramp", ramp + pbr(N("base_color", "color3", "bb"), rough), spp=4).parent
+    out = subprocess.run([str(a.bin), "--check-graph", str(d/"s.obj"), str(d/"s.mtlx"), a.backend], capture_output=True, text=True)
+    ok &= out.returncode == 0
+    print("    blackbody_ramp against mtlxrender:", (out.stdout.strip().splitlines() or [out.stderr])[-1])
+
+    def plate(name, k, colour):
+        """Radiance of the plate's middle in each band, for an emission of strength 2."""
+        node = f'<blackbody name="bb" type="color3">{F("temperature", k)}</blackbody>' if k else ""
+        rows = read(render(name, node + '<surface_unlit name="s" type="surfaceshader">' + F("emission", 2) + colour + '</surface_unlit>'))[2]
+        return [sum(sum(rows[y][j][26:38]) for y in range(26, 32))/72 for j in range(80)]
+    white, lum = plate("white", 0, C("emission_color", "1, 1, 1")), lambda s: sum(v*ybar(382.5 + 5*j) for j, v in enumerate(s))
+    for k in (1500, 3000, 6500):
+        got = plate(f"planck{k}", k, N("emission_color", "color3", "bb"))
+        law = [planck(382.5 + 5*j, k) for j in range(80)]
+        group = lambda s: [sum(s[g:g+10])/sum(s) for g in range(0, 80, 10)]
+        e, m = max(abs(x - y) for x, y in zip(group(got), group(law))), lum(got)/lum(white) - 1
+        ok &= e < .003 and abs(m) < .01
+        print(f"    emission at {k} K against Planck's law: shares of the 50 nm bands within {e:.2%}, luminance against white {m:+.2%}")
 
     part = {"red": (C("base_color", RED), rough), "gold": (C("base_color", GOLD), F("base_metalness", 1), rough),
             "glow": (C("base_color", "0,0,0"), F("specular_weight", 0), F("emission_luminance", .5), C("emission_color", GOLD)),

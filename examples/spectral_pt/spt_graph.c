@@ -922,6 +922,19 @@ static V compile(SptGraph *g, const MtlxNode *n) {
         V s = un(g, SPT_G_SQRT, one_minus(g, clamp(g, a, 0.0f, 0.98f)));
         return pack(g, MV_VEC2, bin(g, SPT_G_MIN, quo(g, r, s), flt(g, 1.0f)), mul(g, r, s), z, z);
     }
+    if (IS("blackbody")) { /* mx_blackbody: the colour of luminance 1; planck_input gives emission the spectrum */
+        static const float X[2][4] = {{0.179910f, 0.8776956f, -0.2343580f, -0.2661239f}, {0.240390f, 0.2226347f, 2.1070379f, -3.0258469f}};
+        static const float Y[3][4] = {{-0.20219683f, 2.18555832f, -1.34811020f, -1.1063814f}, {-0.16748867f, 2.09137015f, -1.37418593f, -0.9549476f},
+                                      {-0.37001483f, 3.75112997f, -5.87338670f, 3.0817580f}};
+        static const float RGB[3][3] = {{3.2406f, -1.5372f, -0.4986f}, {-0.9689f, 1.8758f, 0.0415f}, {0.0557f, -0.2040f, 1.0570f}};
+        V k = clamp(g, to_float(g, in_f(g, n, "temperature", 5000.0f)), 800.0f, 25000.0f), t = quo(g, flt(g, 1000.0f), k), c[3];
+        V hot = flt(g, 4000.0f), x = sel(g, SPT_G_SELGE, k, hot, poly(g, t, 4, X[1]), poly(g, t, 4, X[0]));
+        V y = sel(g, SPT_G_SELGE, k, hot, poly(g, x, 4, Y[2]), sel(g, SPT_G_SELGE, k, flt(g, 2222.0f), poly(g, x, 4, Y[1]), poly(g, x, 4, Y[0])));
+        V a = quo(g, x, y), b = quo(g, sub(g, sub(g, flt(g, 1.0f), x), y), y);
+        for (int i = 0; i < 3; i++)
+            c[i] = bin(g, SPT_G_MAX, add(g, add(g, mul(g, a, flt(g, RGB[i][0])), flt(g, RGB[i][1])), mul(g, b, flt(g, RGB[i][2]))), flt(g, 0.0f));
+        return pack(g, MV_COLOR3, c[0], c[1], c[2], z);
+    }
     if (IS("randomfloat") || IS("randomcolor")) {
         V a = in_f(g, n, "in", 0.0f), seed = un(g, SPT_G_FLOOR, to_float(g, in_f(g, n, "seed", 0.0f)));
         if (a.type != MV_INT) a = mul(g, to_float(g, a), flt(g, 4096.0f));
@@ -1587,10 +1600,31 @@ static void varying_emission(SptGraph *g, SptMaterial *m, const float tab[SPT_NB
 static float bin_nm(int b) { return SPT_LAMBDA0 + SPT_DLAMBDA * (float)b; }
 
 /* RGB radiance col * emit under D65. */
-static void light_colour(SptGraph *g, SptMaterial *m, V col, V emit) {
+/* Temperature of a blackbody node connected straight to an input, if it does not vary; else 0. */
+static float planck_input(SptGraph *g, const MtlxNode *n, const char *name) {
+    const MtlxInput *in = n ? find(n, name) : NULL;
+    if (!in || in->src_node < 0 || (in->channels && in->channels[0]) || strcmp(g->doc->nodes[in->src_node].category, "blackbody")) return 0.0f;
+    V k = to_float(g, in_f(g, &g->doc->nodes[in->src_node], "temperature", 5000.0f));
+    return is_const(g, k.id) ? fminf(fmaxf(cval(g, k)[0], 800.0f), 25000.0f) : 0.0f;
+}
+/* kelvin > 0: col stands for a blackbody, whose own spectrum is used, at the same luminance. */
+static void light_colour(SptGraph *g, SptMaterial *m, V col, V emit, float kelvin) {
     if (g->part) { g->emit = mul(g, col.n == 1 ? wide(g, col, zero(g, MV_COLOR3)) : col, emit); return; }
     float *rec = m->rec0;
-    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(SC_D65, 0.0f);
+    float c[3], peak = 0.0f, s8[8], t[SPT_NB], k = sc_illum_scale(kelvin > 0.0f ? SC_BB : SC_D65, kelvin);
+    if (kelvin > 0.0f) {
+        for (int b = 0; b < SPT_NB; b++) t[b] = k * sc_illum(SC_BB, kelvin, bin_nm(b));
+        if (is_const(g, emit.id)) {
+            if (!(cval(g, emit)[0] > 0.0f)) return;
+            for (int b = 0; b < SPT_NB; b++) t[b] *= cval(g, emit)[0];
+            emission(m, t);
+            return;
+        }
+        put(g, rec, SPT_GR_EMITS, bin(g, SPT_G_MAX, emit, flt(g, 0)), 1);
+        for (int i = 0; i < 3; i++) rec[SPT_GR_EMIT + i] = 1.0f;
+        varying_emission(g, m, t);
+        return;
+    }
     if (!is_const(g, col.id) || !is_const(g, emit.id)) {
         const float *q = cval(g, col);
         if (!present(g, emit) || (is_const(g, col.id) && q[0] <= 0.0f && (col.n == 1 || (q[1] <= 0.0f && q[2] <= 0.0f)))) return;
@@ -1694,7 +1728,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     const MtlxInput *ec = find(n, gltf ? "emissive" : usd ? "emissiveColor" : "emission_color");
     V col = ec ? to_v3(g, input(g, ec), MV_COLOR3) : flt(g, gltf || usd || !strcmp(cat, "disney_principled") ? 0.0f : 1.0f);
     if (gltf) emit = to_float(g, in_f(g, n, "emissive_strength", 1.0f));
-    light_colour(g, m, col, emit);
+    light_colour(g, m, col, emit, ec ? planck_input(g, n, ec->name) : 0.0f);
 }
 
 /* A spectrum input that does not vary: literal text, or a spectrum node. */
@@ -2145,7 +2179,8 @@ static void bsdf_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     for (int i = 0; i < o.n; i++)
         if (o.s[i].body == BODY_GLASS && !o.s[i].spec) note(&d, "scatter_mode T without R (the glass also reflects)");
     if (d.text[0]) fprintf(stderr, "warning: material %s: LightBSDF has no counterpart, ignored:%s\n", m->name, d.text);
-    light_colour(g, m, radiance(g, closure(g, n, "edf"), 0), flt(g, 1.0f));
+    const MtlxNode *edf = closure(g, n, "edf");
+    light_colour(g, m, radiance(g, edf, 0), flt(g, 1.0f), edf && !strcmp(edf->category, "uniform_edf") ? planck_input(g, edf, "color") : 0.0f);
     float *rec = m->rec0;
     for (int k = 0; k < 3; k++) rec[SPT_GR_COATC + k] = 1.0f;
     rec[SPT_LB_ROUGH] = 1.0f;
@@ -2226,7 +2261,7 @@ static void unlit_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     m->rec0[SPT_LB_ROUGH] = 1.0f;
     m->rec0[SPT_LB_IOR] = m->rec0[SPT_LB_COAT_IOR] = 1.5f;
     put_rgb(g, SPT_GR_BASE, zero(g, MV_COLOR3));
-    light_colour(g, m, rgb_in(g, n, "emission_color", 1, 1, 1), to_float(g, in_f(g, n, "emission", 1.0f)));
+    light_colour(g, m, rgb_in(g, n, "emission_color", 1, 1, 1), to_float(g, in_f(g, n, "emission", 1.0f)), planck_input(g, n, "emission_color"));
 }
 static void any_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m, const char *dir, int depth);
 
@@ -2283,7 +2318,7 @@ static void mix_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m, const ch
         else put(g, m->rec0, i, r, lanes);
         i += lanes;
     }
-    light_colour(g, m, add(g, mul(g, emit[0], one_minus(g, t)), mul(g, emit[1], t)), one);
+    light_colour(g, m, add(g, mul(g, emit[0], one_minus(g, t)), mul(g, emit[1], t)), one, 0.0f);
     free(cap);
     free(tmp);
 }

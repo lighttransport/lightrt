@@ -416,8 +416,12 @@ replaced by a copy of that graph, also inside other such nodes. `UsdUVTexture`,
 `UsdTransform2d` and `UsdPrimvarReader` are built in the same way; the only primvar is
 the texture coordinates, under their usual names (`st`, `uv`, `UVMap`, ...), and others
 read as their fallback with a warning. `randomfloat` and `randomcolor` are supported.
-Anything else stops with an error that names the node, such as `flake3d`, `blackbody`,
+Anything else stops with an error that names the node, such as `flake3d`,
 `hextilednormalmap` and UDIMs.
+
+`blackbody` is MaterialX's fit: a Rec. 709 colour of luminance 1 for 800 to 25000 K.
+Connected straight to the emission colour of a surface or of a `uniform_edf`, with a
+temperature that does not vary, it emits Planck's spectrum instead, of the same luminance.
 
 `surface_unlit` is a black surface that emits; its transmission and opacity are ignored
 with a warning. A `mix` of whole surfaces, also nested, draws one of the two at every hit
@@ -771,7 +775,9 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
 27. Surface nodes: `scripts/check_surface_nodes.py`. USD texture nodes, an unlit
     surface and a connection without an output name equal the same material
     written out, bit for bit; `randomcolor` and the hair nodes equal constants
-    computed in Python (1e-7); three mixes of surfaces equal the weighted sums of their
+    computed in Python (1e-7), and so does `blackbody` as a colour. Where its temperature
+    varies it follows `mtlxrender` (2e-6), and as an emission Planck's law (each
+    50 nm's share of the light within 0.3 %). Three mixes of surfaces equal the weighted sums of their
     parts (mean within 0.4 %, 8×8 blocks within 2 %). CUDA and Vulkan match the CPU on
     hair and on a mix with glass (rel RMSE < 1e-2).
 28. Caustics: `scripts/check_caustics.py` compares `--caustics` with path tracing
