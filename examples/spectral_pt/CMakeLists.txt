@@ -50,13 +50,15 @@ if(SPT_VK)
 endif()
 # MaterialX documents, geometry and images are read by mtlxrender's sources
 set(SPT_MTLXRENDER ${CMAKE_CURRENT_SOURCE_DIR}/../mtlxrender)
-if(NOT EXISTS ${SPT_MTLXRENDER}/deps/tiny_gltf_v3.c)
+if(NOT EXISTS ${SPT_MTLXRENDER}/deps/tiny_gltf_v3.c OR NOT EXISTS ${SPT_MTLXRENDER}/deps/tinyvdb/tinyvdb_bricks.c)
     message(FATAL_ERROR "spectral_pt: run ../mtlxrender/vendor_deps.sh first")
 endif()
 foreach(f mtlx_doc mtlx_xml mtlx_eval texture color gltf_load mesh_build obj_load material_bind
-          spectrum_parse spectrum_fit spectral_texture third_party_impl deps/tiny_gltf_v3)
+          spectrum_parse spectrum_fit spectral_texture vdb_volume third_party_impl deps/tiny_gltf_v3)
     list(APPEND SPT_TP_SRC ${SPT_MTLXRENDER}/${f}.c)
 endforeach()
+file(GLOB SPT_TINYVDB_SRC ${SPT_MTLXRENDER}/deps/tinyvdb/*.c)
+list(APPEND SPT_TP_SRC ${SPT_TINYVDB_SRC})
 set_source_files_properties(${SPT_TP_SRC} PROPERTIES COMPILE_OPTIONS -w)
 
 set(SPT_APP_SRC main.c spt_scene.c spt_tracer.c spt_host.c spt_graph.c spt_mtlx.c spt_graph_check.c spt_glass_check.c)
@@ -68,8 +70,8 @@ endif()
 add_executable(spectral_pt ${SPT_APP_SRC} ${SPT_TP_SRC})
 target_include_directories(spectral_pt PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${SPT_LIGHTRT} ${SPT_TINYOBJ_DIR}/src
-    ${SPT_MTLXRENDER} ${SPT_MTLXRENDER}/deps)
-target_compile_definitions(spectral_pt PRIVATE TOBJ_ENABLE_FILE_IO _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS
+    ${SPT_MTLXRENDER} ${SPT_MTLXRENDER}/deps ${SPT_MTLXRENDER}/deps/tinyvdb)
+target_compile_definitions(spectral_pt PRIVATE TOBJ_ENABLE_FILE_IO _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS TINYVDB_NO_ZSTD
     $<$<BOOL:${SPT_CUDA}>:SPT_HAVE_CUDA> $<$<BOOL:${SPT_VK}>:SPT_HAVE_VK>)
 target_compile_options(spectral_pt PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
 target_link_libraries(spectral_pt PRIVATE spt_tinyexr OpenMP::OpenMP_C m)
@@ -102,6 +104,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/sky/deps/PragueSkyModel.cpp)
     add_executable(bake_sky sky/bake_sky.cc sky/deps/PragueSkyModel.cpp)
     set_target_properties(bake_sky PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(bake_sky PRIVATE sky/deps)
+    target_compile_options(bake_sky PRIVATE -fexceptions) # LightRT turns them off
     find_package(OpenMP REQUIRED COMPONENTS CXX)
     target_link_libraries(bake_sky PRIVATE spt_tinyexr OpenMP::OpenMP_CXX)
 endif()

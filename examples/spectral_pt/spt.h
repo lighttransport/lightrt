@@ -76,6 +76,7 @@ typedef struct SptCamera {
 } SptCamera;
 
 int spt_scene_load(const char *obj_path, SptScene *out, char *err, size_t errlen);
+int spt_scene_empty(const float p[3], SptScene *out, char *err, size_t errlen);
 /* A .glb, .gltf or .obj whose materials come from a MaterialX document, bound
  * to geometry names as mtlxrender does (spt_mtlx.c). */
 int spt_scene_load_mtlx(const char *geom_path, const char *mtlx_path, SptScene *out, char *err, size_t errlen);

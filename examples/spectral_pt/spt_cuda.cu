@@ -28,7 +28,7 @@ template <int LB> __global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays,
                         SptRay *srays, SptShadow *S, float *xyz, float *bands,
                         int32_t *prim_mat) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
+    if (i < s.w * s.h && !(s.vol && hits[i].prim_id == SPT_VOL_HIT)) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
 }
 
 /* the graph pass, for n pixels */
@@ -38,7 +38,7 @@ __global__ void k_emit(SptKScene s, uint32_t n, const SptPath *P, const SptRay *
 }
 __global__ void k_graph(SptKScene s, uint32_t n, const SptPath *P, const SptRay *rays, const SptHit *hits) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) spt_k_graph(&s, i, P, rays, hits);
+    if (i < n && !(s.vol && hits[i].prim_id == SPT_VOL_HIT)) spt_k_graph(&s, i, P, rays, hits);
 }
 
 /* count: pixels with a path still to trace */
@@ -57,6 +57,15 @@ __global__ void k_light_start(SptKScene s, SptPath *P, SptRay *rays, SptShadow *
 __global__ void k_view_start(SptKScene s, SptPath *P, SptRay *rays, SptShadow *S) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < s.w * s.h) spt_k_view_start(&s, i, P, rays, S);
+}
+__global__ void k_volume(SptKScene s, SptPath *P, SptRay *rays, SptHit *hits, SptRay *srays, SptShadow *S, float *xyz,
+                         float *bands) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h) spt_k_volume(&s, i, P, rays, hits, srays, S, xyz, bands);
+}
+__global__ void k_volume_shadow(SptKScene s, const SptPath *P, const SptRay *srays, SptShadow *S, const uint8_t *occ) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h) spt_k_volume_shadow(&s, i, P, srays, S, occ[i]);
 }
 __global__ void k_view_insert(SptKScene s) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -90,6 +99,40 @@ template <class T> bool upload(T **dst, const T *src, size_t n) {
     if (!ok_(cudaMalloc((void **)dst, (n ? n : 1) * sizeof(T)), "cudaMalloc")) return false;
     return n == 0 || ok_(cudaMemcpy(*dst, src, n * sizeof(T), cudaMemcpyHostToDevice), "upload");
 }
+
+/* The volumes' grids and their description, for the device. */
+struct VolumeCopy {
+    VdbVolumes *dev = 0;
+    void *arrays[12 * LV_MAX];
+    int n = 0;
+    template <class T> bool add(const T **p, size_t count) {
+        T *d = 0;
+        if (!count || !*p) { *p = 0; return true; }
+        const bool ok = upload(&d, *p, count);
+        if (d) arrays[n++] = d;
+        *p = d;
+        return ok;
+    }
+    bool make(const VdbVolumes *v) {
+        VdbVolumes h = *v;
+        for (int i = 0; i < v->nfield; i++) {
+            const auto &q = v->field[i];
+            LvField *f = (LvField *)((char *)&h + ((const char *)q.f - (const char *)v)); /* q.f points into *v */
+            const size_t value = q.f->g.bits / 8u;
+            const unsigned char *data = (const unsigned char *)f->g.data;
+            if (!add(&f->g.top, q.tops) || !add(&f->g.top_max, q.tops) || !add(&f->g.child, q.nodes * 4096) ||
+                !add(&f->g.child_max, q.nodes * 4096) || !add(&data, q.bricks * TVDB_BRICKS_VALUES * value) ||
+                (value < 4 && !add(&f->g.range, q.bricks * 2))) return false;
+            f->g.data = data;
+        }
+        h.lv.bb = 0;
+        return upload(&dev, &h, 1);
+    }
+    ~VolumeCopy() {
+        for (int i = 0; i < n; i++) cudaFree(arrays[i]);
+        if (dev) cudaFree(dev);
+    }
+};
 
 int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *xyz,
                 float *bands, int32_t *prim_mat) {
@@ -141,6 +184,10 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               ok_(cudaMemset(dxyz, 0, (size_t)N * 3 * sizeof(float)), "memset") &&
               ok_(cudaMemset(dbands, 0, (size_t)N * SPT_NBANDS * sizeof(float)), "memset") &&
               ok_(cudaMemset(dpm, 0xff, N * sizeof(int32_t)), "memset");
+    VolumeCopy volume;
+    ok = ok && (!d.vol || volume.make(d.vol));
+    d.vol = volume.dev;
+    const VdbVolumes *vol = volume.dev;
     if (ok) {
         b_rays = lrt_cuda_dbuffer_alloc(c->e, N * sizeof(SptRay), &err);
         b_srays = lrt_cuda_dbuffer_alloc(c->e, N * sizeof(SptRay), &err);
@@ -174,6 +221,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         const bool count = it % every == every - 1u;
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
+        if (vol) k_volume<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands);
         if (prog) k_graph<<<G, B, 0, st>>>(d, N, P, rays, hits);
         if (light) k_light_shade<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands);
         else if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);
@@ -183,6 +231,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         ok = lrt_cuda_scene_occluded_device_async(c->e, c->scene, b_srays, N, b_occ, &err) == 0 &&
              (!count || ok_(cudaMemsetAsync(dalive, 0, sizeof(unsigned int), st), "count"));
         if (!ok) break;
+        if (vol) k_volume_shadow<<<G, B, 0, st>>>(d, P, srays, S, occ);
         if (light) k_light_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
         else k_resolve<<<G, B, 0, st>>>(d, P, rays, S, occ, dxyz, dbands, count ? dalive : (unsigned int *)0);
         if (!count) continue;

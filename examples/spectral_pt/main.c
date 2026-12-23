@@ -1086,6 +1086,11 @@ int main(int argc, char **argv) {
     int check = 0, auto_exp = 0, caustics = 0;
     float gather = 2.0f;
     const char *mtlx = NULL, *envfile = NULL, *rgbref = NULL;
+    VdbSpec vdb[LV_MAX];
+    VdbVolumes vol;
+    int nvdb = 0, depth_set = 0;
+    float vram_mb = 0.0f;
+    memset(&vol, 0, sizeof vol);
     Opts o = {640, 400, 16, 8, 1u, 1.0f, 0.0f, {{0, 0, 9}, {0, 0, 0}, {0, 1, 0}, 32.0f}};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1096,7 +1101,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--spp") && more) o.spp = atoi(argv[++i]);
         else if (!strcmp(a, "--w") && more) o.w = atoi(argv[++i]);
         else if (!strcmp(a, "--h") && more) o.h = atoi(argv[++i]);
-        else if (!strcmp(a, "--depth") && more) o.depth = atoi(argv[++i]);
+        else if (!strcmp(a, "--depth") && more) { o.depth = atoi(argv[++i]); depth_set = 1; }
         else if (!strcmp(a, "--seed") && more) o.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(a, "--exposure") && more) o.exposure = (float)atof(argv[++i]);
         else if (!strcmp(a, "--mipmaps")) mipmaps = 1;
@@ -1111,13 +1116,21 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--check-rgb") && more) rgbref = argv[++i];
         else if (!strcmp(a, "--env") && more) envfile = argv[++i];
         else if (!strcmp(a, "--auto-exposure")) auto_exp = 1;
+        else if (!strcmp(a, "--vram-mb") && more) vram_mb = (float)atof(argv[++i]);
+        else if (!strncmp(a, "--vdb", 5)) {
+            const int k = vdb_option(argc, argv, i, vdb, &nvdb);
+            if (k <= 0) { if (!k) fprintf(stderr, "unknown argument %s\n", a); return 2; }
+            i += k - 1;
+        }
         else if (a[0] != '-' && !obj) obj = a;
         else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
     }
-    if (!obj || o.w <= 0 || o.h <= 0 || o.spp <= 0 || o.depth <= 0) {
+    if (nvdb && !depth_set) o.depth = 64;
+    if ((!obj && !nvdb) || o.w <= 0 || o.h <= 0 || o.spp <= 0 || o.depth <= 0) {
         fprintf(stderr,
                 "usage: spectral_pt scene.obj [--cam f] [--spp N]\n"
                 "       spectral_pt scene.glb|.gltf|.obj --mtlx materials.mtlx ...\n"
+                "       spectral_pt [scene] --vdb volume.vdb ... [--vram-mb MB]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
                 "       [--clamp V] [--caustics K] [--caustic-blur PIXELS] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
@@ -1127,12 +1140,15 @@ int main(int argc, char **argv) {
                 "       spectral_pt --check-glass [backend [furnace|plate|prism|vertex]]\n"
                 "       spectral_pt --check-nodes [backend [dump]]\n"
                 "       spectral_pt --check-graph geometry materials.mtlx [backend [dump]]\n");
+        fputs(vdb_usage, stderr);
+        fputs("  --vram-mb <MB>         memory for the render (default 1536 with --backend cuda); grids that do not\n"
+              "                         fit are stored in 16 or 8 bits, then at half the resolution\n", stderr);
         return 2;
     }
     char cambuf[4096];
     if (!camfile) {
         /* default: <scene>.cam next to the OBJ */
-        snprintf(cambuf, sizeof cambuf, "%s", obj);
+        snprintf(cambuf, sizeof cambuf, "%s", obj ? obj : "");
         char *dot = strrchr(cambuf, '.');
         if (dot && (size_t)(dot - cambuf) + 5 < sizeof cambuf) strcpy(dot, ".cam");
         camfile = cambuf;
@@ -1145,7 +1161,31 @@ int main(int argc, char **argv) {
     SptScene scene;
     char err[512] = "";
     spt_graph_mipmaps(mipmaps);
-    if (!(mtlx ? spt_scene_load_mtlx(obj, mtlx, &scene, err, sizeof err)
+    if (nvdb) {
+        const int cuda = !strcmp(backend, "cuda");
+        if (strcmp(backend, "cpu") && !cuda) { fprintf(stderr, "--vdb: only --backend cpu and cuda\n"); return 2; }
+        if (caustics > 0) { fprintf(stderr, "--caustics does not go through volumes: ignored\n"); caustics = 0; }
+        if (cuda && !(vram_mb > 0.0f)) vram_mb = 1536.0f;
+        /* the rest of the render: per pixel paths, rays, hits, records and results; 200 MB for the CUDA context */
+        const double fixed = (double)o.w * o.h * (sizeof(SptPath) + sizeof(SptShadow) + 2 * sizeof(SptRay) + sizeof(SptHit) + 1 +
+                             (3 + SPT_NBANDS + 1 + (mtlx ? SPT_GR_N : 0)) * 4) / 1048576.0 + (cuda ? 200.0 : 0.0);
+        if (vram_mb > 0.0f && fixed + 1.0 > vram_mb) {
+            fprintf(stderr, "--vram-mb: a %dx%d image alone takes %.0f MB\n", o.w, o.h, fixed);
+            return 1;
+        }
+        if (vdb_volumes_load(&vol, vdb, nvdb, vram_mb > 0.0f ? (size_t)((vram_mb - fixed) * 1048576.0) : 0)) return 1;
+        vol.lv.bb = NULL; /* the spectrum, not its colour */
+        if (!camfile) { /* from the front, the whole volume in view */
+            float r = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                o.cam.target[c] = o.cam.eye[c] = 0.5f * (vol.bmin[c] + vol.bmax[c]);
+                r += (vol.bmax[c] - vol.bmin[c]) * (vol.bmax[c] - vol.bmin[c]);
+            }
+            o.cam.eye[2] += 0.5f * sqrtf(r) / sinf(o.cam.fov_deg * SPT_PI / 360.0f);
+        }
+        printf("volumes: %.1f MB of grids, %.0f MB with the image\n", (double)vol.bytes / 1048576.0, fixed + (double)vol.bytes / 1048576.0);
+    }
+    if (!(!obj ? spt_scene_empty(vol.bmin, &scene, err, sizeof err) : mtlx ? spt_scene_load_mtlx(obj, mtlx, &scene, err, sizeof err)
                : spt_scene_load(obj, &scene, err, sizeof err))) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
@@ -1154,7 +1194,7 @@ int main(int argc, char **argv) {
         char envbuf[4096];
         const char *ep = envfile;
         if (!ep) {
-            snprintf(envbuf, sizeof envbuf, "%s", obj);
+            snprintf(envbuf, sizeof envbuf, "%s", obj ? obj : "");
             char *dot = strrchr(envbuf, '.');
             if (dot && (size_t)(dot - envbuf) + 5 < sizeof envbuf) strcpy(dot, ".env");
             FILE *t = fopen(envbuf, "r");
@@ -1183,6 +1223,7 @@ int main(int argc, char **argv) {
         spt_scene_free(&scene);
         return 1;
     }
+    if (nvdb) { kh.k.vol = &vol; kh.k.lb = 1u; } /* three wavelengths per path */
     kh.k.clamp = o.clamp > 0.0f ? o.clamp : 0.0f;
     if (mipmaps) {
         kh.k.cone_b = 1.0f / sqrtf((float)o.spp);
@@ -1235,6 +1276,7 @@ int main(int argc, char **argv) {
     rr->destroy(rr);
     spt_khost_free(&kh);
     spt_scene_free(&scene);
+    if (nvdb) vdb_volumes_free(&vol);
     free(xyz); free(bands); free(pm);
     return rc;
 }

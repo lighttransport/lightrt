@@ -101,6 +101,19 @@ int main(void) {
             snprintf(w, 64, "%s lane %d emitted", names[f], j); near_(w, mean(&e[j]), K.em[j] / K.st[j] * (1 - M[j]), se(&e[j]), 2e-4);
         }
     }
+    /* dense, with bounds well above the values: weights fall through roulette */
+    s.v[0].rho = field(20, ramp);
+    LvLanes G = {{8, 8, 8}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+    Mean ga = {0}, gb = {0};
+    for (long i = 0; i < 4 * N; i++) {
+        float T[3], add[3] = {0, 0, 0}, t; int v;
+        lv_transmittance(&s, &G, o, d, 1e30f, T, &r);
+        put(&ga, T[1]);
+        T[0] = T[1] = T[2] = 1;
+        put(&gb, lv_track(&s, &G, nm, o, d, 1e30f, T, add, &r, &t, &v) == LV_PASS ? T[1] : 0);
+    }
+    near_("dense: ratio tracking", mean(&ga), exp(-4), se(&ga), 2e-5);
+    near_("dense: tracked absorption", mean(&gb), exp(-4), se(&gb), 2e-5);
     /* two volumes and soot in the same place */
     s.n = 2;
     s.v[1] = s.v[0];

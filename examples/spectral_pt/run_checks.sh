@@ -360,4 +360,18 @@ for be in cpu cuda vk; do
         python3 "$HERE/scripts/check_caustics.py" --bin "$BIN" --out "$OUT/caustics" --backend "$be" --spp "$n"
     fi
 done
+# 29. volumes: scripts/check_volumes.py on OpenVDB's sample files
+if [ -f "${LRT_VDB_SAMPLES:-}/smoke.vdb" ]; then
+    for be in cpu cuda; do
+        if "$BIN" "$OUT/uniform/colorchecker.obj" --spp 1 --w 8 --h 8 --backend "$be" \
+            --out "$OUT/probe_$be" >/dev/null 2>&1; then
+            [ "$be" = cpu ] && n=128 || n=512
+            REF=(); [ -x "${MTLXRENDER:-}" ] && REF=(--mtlxrender "$MTLXRENDER")
+            python3 "$HERE/scripts/check_volumes.py" --bin "$BIN" --samples "$LRT_VDB_SAMPLES" "${REF[@]}" \
+                --out "$OUT/volumes" --backend "$be" --spp "$n"
+        fi
+    done
+else
+    echo "skip: 29 (set LRT_VDB_SAMPLES to the folder of OpenVDB's smoke.vdb and fire.vdb)"
+fi
 echo "all checks passed"

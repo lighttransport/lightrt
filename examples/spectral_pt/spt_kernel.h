@@ -66,6 +66,8 @@
 #define LBS_WL_WAYS 3 /* three lanes; one light and one bounce direction per vertex */
 #include "../mtlxrender/lightbsdf_wave.h"
 #include "spt_graph_ops.h"
+#define LV_FN SPT_FN
+#include "../mtlxrender/vdb_volume.h"
 
 #define SPT_NB 81
 #define SPT_LAMBDA0 380.0f
@@ -198,6 +200,7 @@ typedef struct SptKScene {
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
+    const VdbVolumes *vol;  /* spt_volume.h, null if there are none */
     SptCamK cam;
 } SptKScene;
 
@@ -1668,6 +1671,7 @@ SPT_FN uint32_t spt_k_resolve(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     return 0u;
 }
 
+#include "spt_volume.h"
 #include "spt_light.h"
 
 #endif

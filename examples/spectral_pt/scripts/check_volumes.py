@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Volumes (--vdb, spt_volume.h) on the OpenVDB sample files smoke, fire and explosion
+(https://www.openvdb.org/download/).
+
+  furnace  a cloud that only scatters, surrounded by radiance 1, is invisible: under a constant sky,
+           inside a box that glows (its light found by lamp samples and by scattered rays), and
+           around a lossless glass ball. Image mean within 0.5 % of 1, every 16x16 block within 2.5 %
+  ref      single sources against mtlxrender --spectral, which shares the tracking but no other code:
+           sky, sun, coloured smoke, fire. 16x16 blocks within 1 % (--check-rgb)
+  scene    a cloud between a lamp, a sun, a sky and surfaces: cuda against the CPU (rel RMSE < 1e-2)
+  memory   the same image from grids in 16 and in 8 bits, chosen by --vram-mb
+
+usage: check_volumes.py --bin build/spectral_pt --samples DIR --out DIR [--mtlxrender M] [--backend B]
+       [--spp N] [--jobs N]
+"""
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import subprocess
+import sys
+
+from spectral_exr import blocks, compare
+
+ap = argparse.ArgumentParser()
+for x in ("bin", "samples", "out"):
+    ap.add_argument("--" + x, required=True, type=pathlib.Path)
+ap.add_argument("--mtlxrender", type=pathlib.Path)
+ap.add_argument("--backend", default="cpu")
+ap.add_argument("--spp", type=int, default=256)
+ap.add_argument("--jobs", type=int, default=2)
+a = ap.parse_args()
+a.out.mkdir(parents=True, exist_ok=True)
+SIZE = ["--w", "96", "--h", "128"]
+# the cloud of smoke.vdb around the origin, scaled to a height of about 2
+SMOKE = [a.samples / "smoke.vdb", "--vdb-scale", "0.02", "--vdb-center", "0,0,0"]
+WHITE = ["--vdb-density", "25", "--vdb-albedo", "1,1,1", "--vdb-g", "0.6,-0.3,0.3"]
+
+
+def box(h, name, material, inward):
+    p = [((i & 1) * 2 - 1, (i >> 1 & 1) * 2 - 1, (i >> 2) * 2 - 1) for i in range(8)]
+    q = [(1, 3, 4, 2), (5, 6, 8, 7), (1, 2, 6, 5), (3, 7, 8, 4), (1, 5, 7, 3), (2, 4, 8, 6)]
+    q = [f[::-1] for f in q] if inward else q
+    return "".join("v %g %g %g\n" % tuple(h * c for c in v) for v in p) + f"o {name}\nusemtl {material}\n" + "".join(
+        "f %s\n" % " ".join(str(k - 9) for k in f) for f in q)
+
+
+def ball(c, r, material, n=48):
+    import math
+    v, f = [], []
+    for i in range(n + 1):
+        for j in range(2 * n):
+            t, p = math.pi * i / n, math.pi * j / n
+            d = (math.sin(t) * math.sin(p), math.cos(t), math.sin(t) * math.cos(p))
+            v.append("v %.7g %.7g %.7g\nvn %.7g %.7g %.7g\n" % (*(c[k] + r * d[k] for k in range(3)), *d))
+    for i in range(n):
+        for j in range(2 * n):
+            k = [i * 2 * n + j, (i + 1) * 2 * n + j, (i + 1) * 2 * n + (j + 1) % (2 * n), i * 2 * n + (j + 1) % (2 * n)]
+            m = 2 * n * (n + 1)
+            for t in ((0, 1, 2), (0, 2, 3)):
+                if (i or t != (0, 2, 3)) and (i < n - 1 or t != (0, 1, 2)):
+                    f.append("f " + " ".join("%d//%d" % (k[x] - m, k[x] - m) for x in t) + "\n")
+    return "".join(v) + f"o ball\nusemtl {material}\n" + "".join(f)
+
+
+MTL = """newmtl glow
+Kd 0 0 0
+Ke 1 1 1
+newmtl glass
+Kd 1 1 1
+lb_ior 1.5
+lb_roughness 0.1
+lb_transmission 1
+newmtl grey
+Kd 0.6 0.6 0.6
+newmtl metal
+Kd 0.8 0.7 0.6
+lb_metalness 1
+lb_roughness 0.3
+newmtl lamp
+Kd 0 0 0
+Ke 20 18 14
+"""
+PLATE = "v -3 -1.2 -3\nv 3 -1.2 -3\nv 3 -1.2 3\nv -3 -1.2 3\no plate\nusemtl grey\nf -4 -1 -2 -3\n"
+LAMP = "v -2 2 0.5\nv -1 2 0.5\nv -1 2 1.5\nv -2 2 1.5\no lamp\nusemtl lamp\nf -4 -3 -2 -1\n"
+
+
+def scene(name, obj, env):
+    d = a.out / name
+    d.mkdir(exist_ok=True)
+    (d / "s.mtl").write_text(MTL)
+    (d / "s.obj").write_text("mtllib s.mtl\n" + obj)
+    (d / "s.env").write_text(env)
+    (d / "s.cam").write_text("eye 0 0.2 4\ntarget 0 0 0\nup 0 1 0\nfov 34\n")
+    return [d / "s.obj"] if obj else ["--env", d / "s.env", "--cam", d / "s.cam"]
+
+
+def run(args, **kw):
+    e = dict(os.environ, OMP_NUM_THREADS=kw.get("threads", "6"), OMP_WAIT_POLICY="passive")
+    r = subprocess.run([str(x) for x in args], capture_output=True, text=True, env=e)
+    if r.returncode:
+        raise RuntimeError(" ".join(map(str, args)) + "\n" + (r.stdout + r.stderr)[-800:])
+    return r.stdout + r.stderr
+
+
+def furnace(name, obj, env, extra=()):
+    s = scene("furnace_" + name, obj, env)
+    out = a.out / ("furnace_" + name) / a.backend
+    run([a.bin, *s, *SIZE, "--spp", a.spp, "--depth", 100000, "--backend", a.backend, "--out", out,
+         "--vdb", *SMOKE, *WHITE, *extra])
+    b = blocks(str(out) + ".exr", 16)
+    mean = sum(b) / len(b)
+    worst = max(abs(x / mean - 1) for x in (sum(b[i:i + 8]) / 8 for i in range(0, len(b), 8)))
+    return abs(mean - 1) < 0.005 and worst < 0.025, f"mean {mean - 1:+.4f}, worst block {worst:.4f}"
+
+
+def reference(name, vol, env, light, eye="0,0.2,4", target="0,0,0", spp=0):
+    spp = max(spp, a.spp * 4)
+    s = scene("ref_" + name, "", env)
+    (a.out / ("ref_" + name) / "s.cam").write_text("eye %s\ntarget %s\nup 0 1 0\nfov 34\n" % (eye.replace(",", " "), target.replace(",", " ")))
+    ref = a.out / ("ref_" + name) / "ref.exr"
+    common = [*SIZE, "--vdb", *vol]
+    if not ref.exists() or ref.stat().st_mtime < a.mtlxrender.stat().st_mtime:
+        run([a.mtlxrender, *common, "--spectral", "--light-spectrum", "E", "--wavelength-sampling", "uniform", "--spp", spp,
+             "--threads", 6, "--cam-eye", eye, "--cam-target", target, "--cam-fov", "34", *light, "--out", ref])
+    r = run([a.bin, *s, *common, "--spp", spp, "--backend", a.backend, "--out", ref.parent / a.backend, "--check-rgb", ref])
+    return True, next(x for x in r.splitlines() if x.startswith("check-rgb"))
+
+
+def lights():
+    s = scene("scene", PLATE + LAMP + ball((0.5, -0.7, 0.8), 0.45, "glass") + ball((-0.7, -0.8, 0.9), 0.35, "metal"),
+              "env_constant 380 400 0.3 0.3\nsun_constant 380 400 2000 1500\nsun_dir 0.3 1 0.8\nsun_half_angle 0.04\n")
+    v = ["--vdb", *SMOKE, "--vdb-density", 20, "--vdb-g", 0.5]
+    for be in ("cpu", a.backend):
+        run([a.bin, *s, *SIZE, *v, "--spp", 64, "--backend", be, "--out", a.out / "scene" / be])
+    r = subprocess.run([a.bin, "--diff", a.out / "scene/cpu.exr", a.out / f"scene/{a.backend}.exr"], capture_output=True, text=True)
+    return r.returncode == 0, r.stdout.strip()
+
+
+def memory():
+    s = scene("memory", "", "env_constant 380 400 1 1\n")
+    fixed = 200 if a.backend == "cuda" else 0
+    res, note = {}, []
+    for bits, mb in ((32, 1500), (16, fixed + 6 + 8), (8, fixed + 6 + 4.5)):
+        out = a.out / "memory" / f"{a.backend}_{bits}"
+        r = run([a.bin, *s, *SIZE, "--vdb", *SMOKE, "--vdb-density", 20, "--spp", a.spp, "--backend", a.backend, "--vram-mb", mb, "--out", out])
+        assert (f"in {bits} bits" in r) == (bits < 32), r
+        res[bits] = blocks(str(out) + ".exr", 16)
+        if bits < 32:
+            note.append(compare(res[bits], res[32]))
+    return note[0][0] < 0.01 and note[1][0] < 0.01, ", ".join(f"rms {n[0]:.4f} mean {n[1]:+.5f}" for n in note)
+
+
+SKY1 = "env_constant 380 400 1 1\n"
+jobs = [("furnace sky", lambda: furnace("sky", "", SKY1)),
+        ("furnace glowing box", lambda: furnace("box", box(8, "room", "glow", True), "")),
+        ("furnace glass ball", lambda: furnace("glass", ball((0, 0, 0), 0.4, "glass"), SKY1)),
+        ("memory", memory)]
+if a.backend != "cpu":
+    jobs.append(("scene", lights))
+if a.mtlxrender:
+    v = [*SMOKE, "--vdb-density", 20]
+    f = [a.samples / "fire.vdb", "--vdb-scale", "0.02", "--vdb-center", "0,0,0", "--vdb-density", 10, "--vdb-fire", 40, "--vdb-albedo", "0.5,0.5,0.5"]
+    # close to the flames, for the difference is measured against the image's mean
+    dark, off = "env_constant 380 400 0 0\n", ["--env-intensity", 0]
+    jobs += [("ref sky", lambda: reference("sky", v, SKY1, [])),
+             ("ref coloured", lambda: reference("coloured", v + ["--vdb-color", "1,0.6,0.3", "--vdb-albedo", "0.95,0.8,0.5"], SKY1, [])),
+             ("ref fire", lambda: reference("fire", f, dark, off, "0,-0.6,1.1", "0,-0.6,0", 2048))]
+bad = 0
+with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+    for (name, _), r in zip(jobs, [ex.submit(f) for _, f in jobs]):
+        try:
+            ok, text = r.result()
+        except (RuntimeError, AssertionError, StopIteration) as e:
+            ok, text = False, repr(e)[-900:]
+        bad += not ok
+        print(f"volumes {a.backend} {name}: {text} {'ok' if ok else 'FAILED'}", flush=True)
+sys.exit(bad > 0)

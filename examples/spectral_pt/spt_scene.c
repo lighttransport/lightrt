@@ -289,6 +289,27 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
     return 1;
 }
 
+/* A scene for volumes alone: one black triangle without area, which no ray hits, at p. */
+int spt_scene_empty(const float p[3], SptScene *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof *out);
+    out->ntris = out->nmats = 1;
+    out->verts = (float *)calloc(9, sizeof(float));
+    out->uvs = (float *)calloc(6, sizeof(float));
+    out->nrm = (float *)calloc(9, sizeof(float));
+    out->mat = (uint32_t *)calloc(1, sizeof(uint32_t));
+    out->mats = (SptMaterial *)calloc(1, sizeof(SptMaterial));
+    if (!out->verts || !out->uvs || !out->nrm || !out->mat || !out->mats ||
+        !(out->mats[0].kd.data = (float *)calloc(SPT_NB, sizeof(float)))) {
+        snprintf(err, errlen, "out of memory");
+        spt_scene_free(out);
+        return 0;
+    }
+    strcpy(out->mats[0].name, "none");
+    out->mats[0].kd.w = out->mats[0].kd.h = 1;
+    for (int i = 0; i < 9; i++) out->verts[i] = p[i % 3];
+    return spt_scene_finish(out, err, errlen);
+}
+
 int spt_scene_load(const char *obj_path, SptScene *out, char *err,
                    size_t errlen) {
     memset(out, 0, sizeof *out);

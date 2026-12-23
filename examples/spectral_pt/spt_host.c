@@ -448,18 +448,27 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     /* iterate until every pixel has traced all its samples (path regeneration) */
     for (long alive = 1; ok && alive;) {
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
+        if (kk.vol) {
+#pragma omp parallel for schedule(dynamic, 256)
+            for (long i = 0; i < (long)N; i++) spt_k_volume(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
+        }
         if (kk.prog) {
 #pragma omp parallel for schedule(dynamic, 1024)
-            for (long i = 0; i < (long)N; i++) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
+            for (long i = 0; i < (long)N; i++)
+                if (hits[i].prim_id != SPT_VOL_HIT) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
         }
 #pragma omp parallel for
         for (long i = 0; i < (long)N; i++)
-            spt_k_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands, prim_mat);
+            if (hits[i].prim_id != SPT_VOL_HIT) spt_k_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands, prim_mat);
         if (kk.emit) {
 #pragma omp parallel for schedule(dynamic, 1024)
             for (long i = 0; i < (long)N; i++) spt_k_emit(&kk, (uint32_t)i, P, srays, S);
         }
         tr->occluded(tr, (const lrt_ray *)srays, occ, N);
+        if (kk.vol) {
+#pragma omp parallel for schedule(dynamic, 256)
+            for (long i = 0; i < (long)N; i++) spt_k_volume_shadow(&kk, (uint32_t)i, P, srays, S, occ[i]);
+        }
         alive = 0;
 #pragma omp parallel for reduction(+ : alive)
         for (long i = 0; i < (long)N; i++)

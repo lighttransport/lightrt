@@ -20,7 +20,8 @@ const char vdb_usage[] =
     "  --vdb-soot-exponent a  soot absorption ~ wavelength^-a (default 1)\n"
     "  --vdb-emission <s>     factor on the emission (default 1; 2000 K has luminance 1)\n"
     "  --vdb-grid <name>      density grid; --vdb-temperature-grid <name>\n"
-    "  --vdb-scale <s>, --vdb-move x,y,z, --vdb-rotate-x <deg>\n";
+    "  --vdb-scale <s>, --vdb-rotate-x <deg>, then --vdb-move x,y,z, or --vdb-center x,y,z: where\n"
+    "                         the middle of the volume goes\n";
 
 void vdb_spec_defaults(VdbSpec *s) {
     memset(s, 0, sizeof *s);
@@ -59,7 +60,8 @@ int vdb_option(int argc, char **argv, int i, VdbSpec *specs, int *n) {
     else if (!strcmp(a, "--vdb-emission")) f = &s->emission;
     else if (!strcmp(a, "--vdb-scale")) f = &s->scale;
     else if (!strcmp(a, "--vdb-rotate-x")) f = &s->rotate_x;
-    else if (!strcmp(a, "--vdb-move")) { f = s->move; want = 3; }
+    else if (!strcmp(a, "--vdb-move")) { f = s->move; want = 3; s->center = 0; }
+    else if (!strcmp(a, "--vdb-center")) { f = s->move; want = 3; s->center = 1; }
     else return 0;
     got = sscanf(v, "%f,%f,%f", &x[0], &x[1], &x[2]);
     int ok = got == want || (f == &s->g0 && got == 3);
@@ -74,20 +76,6 @@ int vdb_option(int argc, char **argv, int i, VdbSpec *specs, int *n) {
     else for (int c = 0; c < want; c++) f[c] = x[c];
     return 2;
 }
-
-void vdb_lanes(const VdbVolumes *v, const float nm[3], LvLanes L[LV_MAX]) {
-    static const float rgb_nm[3] = {610.0f, 550.0f, 465.0f};
-    for (int i = 0; i < v->lv.n; i++)
-        for (int j = 0; j < 3; j++) {
-            const float st = nm ? v->ext_max[i] * sp_s8_eval(v->ext_c[i], nm[j], 0.0f, 1.0f) : v->ext_rgb[i][j];
-            const float al = nm ? v->alb_max[i] * sp_s8_eval(v->alb_c[i], nm[j], 0.0f, 1.0f) : v->alb_rgb[i][j];
-            L[i].st[j] = st;
-            L[i].ss[j] = st * fminf(al, 1.0f);
-            L[i].em[j] = 0.0f;
-            L[i].ks[j] = v->fire[i] > 0.0f ? v->fire[i] * powf(560.0f / (nm ? nm[j] : rgb_nm[j]), v->soot_exponent[i]) : 0.0f;
-        }
-}
-
 
 #define VDB_BB_N 481
 #define VDB_BB_STEP 25.0f
@@ -112,7 +100,7 @@ static int find_grid(const tvdb_file_t *f, const char *name, const char *standar
     return -1;
 }
 
-static int load_field(Own *own, tvdb_file_t *f, int gi, const VdbSpec *sp, size_t limit, LvField *out, float *top, VdbVolumes *v) {
+static int load_field(Own *own, tvdb_file_t *f, int gi, VdbSpec *sp, size_t limit, LvField *out, float *top, VdbVolumes *v) {
     tvdb_error_t err = {0};
     const char *name = f->grids[gi].descriptor.grid_name;
     tvdb_bricks *b = &own->b[own->n];
@@ -132,6 +120,11 @@ static int load_field(Own *own, tvdb_file_t *f, int gi, const VdbSpec *sp, size_
         fprintf(stderr, "vdb: %s: grid '%s': %s\n", sp->path, name, err.message);
         return 1;
     }
+    v->field[v->nfield].f = out;
+    v->field[v->nfield].tops = b->tops;
+    v->field[v->nfield].nodes = b->nodes;
+    v->field[v->nfield].bricks = b->bricks;
+    v->nfield++;
     own->n++;
     v->bytes += b->bytes;
     if (k) fprintf(stderr, "vdb: grid '%s' stored in %d bits%s to fit %.0f MB\n", name, steps[k].bits,
@@ -146,6 +139,11 @@ static int load_field(Own *own, tvdb_file_t *f, int gi, const VdbSpec *sp, size_
         w[0][j] = sp->scale * m[0][j];
         w[1][j] = sp->scale * (c * m[1][j] - s * m[2][j]);
         w[2][j] = sp->scale * (s * m[1][j] + c * m[2][j]);
+    }
+    if (sp->center) { /* the first grid decides, for all grids of the file */
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < 4; j++) sp->move[r] -= (float)(w[r][j] * (j < 3 ? 0.5 * ((double)b->view.box_lo[j] + b->view.box_hi[j]) : 1.0));
+        sp->center = 0;
     }
     for (int r = 0; r < 3; r++) w[r][3] += sp->move[r];
     /* inverse: index = file^-1 * Rx^T * (world - move) / scale */
@@ -179,7 +177,7 @@ int vdb_volumes_load(VdbVolumes *v, const VdbSpec *specs, int n, size_t budget) 
     for (int i = 0; i < n; i++) grids += specs[i].fire > 0.0f ? 2 : 1;
     int bad = 0;
     for (int i = 0; i < n && !bad; i++) {
-        const VdbSpec *sp = &specs[i];
+        VdbSpec one = specs[i], *sp = &one;
         LvVolume *lv = &v->lv.v[i];
         tvdb_file_t f;
         tvdb_error_t err = {0};

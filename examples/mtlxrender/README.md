@@ -150,6 +150,23 @@ drop it for soft dome-only lighting. `--env` accepts both **Radiance `.hdr`**
 and **`.exr`** lat-long environment maps (importance-sampled). Run
 `./mtlxrender --help` for the full option list (camera orbit, thread count, etc.).
 
+## Render OpenVDB volumes
+
+```bash
+./mtlxrender --vdb smoke.vdb --vdb-density 0.6 --vdb-albedo 1,1,1 --vdb-g 0.5 --out smoke.exr
+./mtlxrender --vdb fire.vdb --vdb-fire 0.5 --vdb-kelvin 2200 --spectral --out fire.exr
+```
+
+`--vdb` adds a volume (up to four, with or without a mesh) and the `--vdb-*` options after it
+describe it; `--help` lists them. `--volume-mode` is `path` (default: any number of
+scatterings), `single` (one scattering), or `march` (single scattering by fixed steps of
+`--volume-step`, slower and slightly biased, kept as a reference). `--volume-mb` limits the
+memory of the grids, which are then stored in 16 or 8 bits or at half the resolution. The
+kernel is `light_volume.h`, the loader `vdb_volume.c`; both are shared with `../spectral_pt`,
+which also runs them on CUDA. tinyvdb reads the files (`vendor_deps.sh` fetches it).
+
+Volumes do not reach into glass, and need the CPU's own tracing loop, not the Vulkan one.
+
 ## Tests
 
 ### Per-node ground truth

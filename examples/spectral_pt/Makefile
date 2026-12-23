@@ -18,8 +18,8 @@ TINYOBJ  ?= ../../../tinyobjloader
 TINYEXR  ?= ../mtlxrender/deps/tinyexr
 
 BUILD = build$(if $(CUDA),-cuda,)$(if $(VK),-vk,)
-DEFS  = -D_POSIX_C_SOURCE=200809L -DTINYGLTF3_ENABLE_FS -DTOBJ_ENABLE_FILE_IO -DEXR_NO_ZSTD $(if $(CUDA),-DSPT_HAVE_CUDA,) $(if $(VK),-DSPT_HAVE_VK,)
-INC   = -I. -I$(LIGHTRT) -I../mtlxrender -I../mtlxrender/deps -I$(TINYOBJ)/src -I$(TINYEXR)/include
+DEFS  = -D_POSIX_C_SOURCE=200809L -DTINYGLTF3_ENABLE_FS -DTOBJ_ENABLE_FILE_IO -DEXR_NO_ZSTD -DTINYVDB_NO_ZSTD $(if $(CUDA),-DSPT_HAVE_CUDA,) $(if $(VK),-DSPT_HAVE_VK,)
+INC   = -I. -I$(LIGHTRT) -I../mtlxrender -I../mtlxrender/deps -I../mtlxrender/deps/tinyvdb -I$(TINYOBJ)/src -I$(TINYEXR)/include
 OPT  ?= -O2
 CFLAGS = -std=c11 $(OPT) -fopenmp $(DEFS) $(INC)
 WARN   = -Wall -Wextra
@@ -33,15 +33,15 @@ TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(wildcard $(TINYEXR)/src/*.c) \
       $(if $(VK),$(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_subd.c,)
 # the BSDF that spt_kernel.h includes
-LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) ../mtlxrender/spectral.h
+LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) $(addprefix ../mtlxrender/,spectral.h light_volume.h vdb_volume.h) spt_volume.h
 # MaterialX documents, geometry and images are read by mtlxrender's sources
 MTLX = $(addprefix ../mtlxrender/,mtlx_doc.c mtlx_xml.c mtlx_eval.c texture.c color.c gltf_load.c mesh_build.c \
-         obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c third_party_impl.c \
+         obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c vdb_volume.c third_party_impl.c \
          deps/tiny_gltf_v3.c)
 # with VK, spt_vk.c includes lightrt_c_vk.c (for its internal helpers), which
 # calls into lightrt_c_subd.c
 
-TP += $(MTLX)
+TP += $(MTLX) $(wildcard ../mtlxrender/deps/tinyvdb/*.c)
 APP_O = $(patsubst %.c,$(BUILD)/%.o,$(APP))
 TP_O  = $(patsubst %.c,$(BUILD)/tp/%.o,$(notdir $(TP)))
 CU_O  = $(if $(CUDA),$(BUILD)/lightrt_c_cuda.o $(BUILD)/spt_cuda.o,)

@@ -340,6 +340,32 @@ A 512×512 image of a rough glass ball and block with 64 samples and
 `--depth 32` takes 3.1 s on Vulkan (RTX 3070), against 1.9 s with an opaque
 material, 6.6 s on CUDA limited to a quarter of the GPU, and 16.6 s on the CPU.
 
+### Volumes
+
+`--vdb file.vdb` puts an OpenVDB volume into the scene, up to four of them; an OBJ is then
+optional. CPU and CUDA only. The options are those of `../mtlxrender` (`--vdb-density`,
+`--vdb-color`, `--vdb-albedo`, `--vdb-g`, `--vdb-fire`, `--vdb-kelvin`, `--vdb-scale`,
+`--vdb-center`, ...) and belong to the last `--vdb`.
+
+```bash
+build/spectral_pt --vdb fire.vdb --vdb-fire 0.5 --vdb-kelvin 2200 --env sky.env \
+    --w 1920 --h 1080 --spp 256 --backend cuda --out fire
+```
+
+The grid is stored as a tree of 8³ bricks with the largest value of each brick and of each
+128³ node, so a ray crosses empty space quickly. Paths scatter any number of times
+(`../mtlxrender/light_volume.h`: null-collision tracking of the path's three wavelengths,
+ratio tracking for shadows); lamps, sun and sky are sampled at every scattering. Fire is
+soot that absorbs and emits as a black body. The default `--depth` is 64 with a volume.
+
+`--vram-mb` (default 1536) is the limit for grids and image together. If the grids do not
+fit in 32 bits they are stored in 16, then in 8 bits, then at half the resolution, each
+with a message. OpenVDB's `explosion.vdb` and `fire.vdb` together take 130 MB; at
+1920×1080 the whole renderer used 1.25 GB of an RTX 3070.
+
+Limits: not on Vulkan; volumes do not reach into thick glass or skin; `--caustics` is
+switched off; fire is found by the paths that hit it, not sampled as a lamp.
+
 ### Caustics
 
 `--caustics K` sends K particles per pixel from the lamps and the sun at thick
@@ -799,6 +825,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     mirror lobe was drawn. On polished surfaces it reports sharp bounces counted at both ends
     or at a view point, and a wrong density of the sharp lobe or of its share of particles. It misses a grid that does not tell two cells with the same
     slot apart, which is too rare to show.
+
+29. Volumes: `scripts/check_volumes.py` (set `LRT_VDB_SAMPLES` to the folder of OpenVDB's
+    sample files). A cloud that only scatters is invisible under a constant sky, in a
+    glowing box and around a glass ball (mean within 0.5 %). Smoke, coloured smoke and
+    fire agree with `mtlxrender --spectral` (16×16 blocks within 1 %), CUDA with the CPU
+    (rel RMSE < 1e-2), and grids in 16 and 8 bits with those in 32.
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the
