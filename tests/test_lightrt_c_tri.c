@@ -1738,6 +1738,67 @@ static void test_refit(void) {
     free(vf);
 }
 
+#ifdef __linux__
+typedef struct {
+    const float *verts;
+    size_t ntris;
+    lrt_tri_stats stats;
+    int ok;
+} concurrent_build;
+
+static void *concurrent_build_run(void *arg) {
+    concurrent_build *b = (concurrent_build *)arg;
+    const lrt_tri_build_options o = {.quality = LRT_TRI_BUILD_DEFAULT,
+                                     .layout = LRT_TRI_LAYOUT_BVH4,
+                                     .num_threads = 4};
+    lrt_tri_scene *s = lrt_tri_scene_build(b->verts, b->ntris, &o, NULL);
+    b->ok = s != NULL;
+    if (s) lrt_tri_scene_stats(s, &b->stats);
+    lrt_tri_scene_free(s);
+    return NULL;
+}
+
+/* Scenes large enough for parallel binning, built at the same time on several
+ * application threads, must get the trees they get when built alone. */
+static void test_concurrent_builds(void) {
+    enum { NB = 4, ROUNDS = 3 };
+    concurrent_build alone[NB];
+    memset(alone, 0, sizeof(alone));
+    g_rng = 0xC0C0ull;
+    for (int i = 0; i < NB; i++) {
+        alone[i].ntris = 100000u + 9000u * (unsigned)i;
+        alone[i].verts = make_random_soup(alone[i].ntris, 0.02f + 0.01f * (float)i);
+        CHECK(alone[i].verts != NULL, "concurrent builds: soup alloc");
+        if (alone[i].verts) concurrent_build_run(&alone[i]);
+        CHECK(alone[i].ok, "concurrent builds: build %d alone", i);
+    }
+    for (int r = 0; r < ROUNDS; r++) {
+        concurrent_build at_once[NB];
+        pthread_t th[NB];
+        int started[NB];
+        for (int i = 0; i < NB; i++) {
+            at_once[i] = alone[i];
+            at_once[i].ok = 0;
+            started[i] = alone[i].ok && pthread_create(&th[i], NULL, concurrent_build_run,
+                                                       &at_once[i]) == 0;
+        }
+        for (int i = 0; i < NB; i++) {
+            if (!started[i]) continue;
+            pthread_join(th[i], NULL);
+            const lrt_tri_stats *a = &alone[i].stats, *b = &at_once[i].stats;
+            CHECK(at_once[i].ok && a->node_count == b->node_count &&
+                      a->leaf_count == b->leaf_count &&
+                      a->max_depth == b->max_depth &&
+                      memcmp(&a->sah_cost, &b->sah_cost, sizeof(float)) == 0,
+                  "concurrent builds: scene %d differs (nodes %u vs %u, sah %f vs %f)",
+                  i, a->node_count, b->node_count, (double)a->sah_cost,
+                  (double)b->sah_cost);
+        }
+    }
+    for (int i = 0; i < NB; i++) free((void *)alone[i].verts);
+}
+#endif
+
 static void xform_pt(const float m[12], const float p[3], float out[3]) {
     for (int a = 0; a < 3; a++)
         out[a] = m[a * 4 + 0] * p[0] + m[a * 4 + 1] * p[1] +
@@ -6529,6 +6590,9 @@ int main(void) {
     test_query_layouts();
     test_serialization();
     test_refit();
+#ifdef __linux__
+    test_concurrent_builds();
+#endif
     test_tlas();
     test_packets();
     test_anyhit_filter();
