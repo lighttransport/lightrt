@@ -286,6 +286,20 @@ if(BUILD_TESTING)
         target_compile_options(lightrt_c_cubic_curves_test PRIVATE -ffp-contract=off)
     endif()
 
+    # Round curves over a ray's footprint against supersampled hits
+    add_executable(lightrt_c_curve_cover_test lightrt_c_tri.c tests/test_lightrt_c_curve_cover.c)
+    target_include_directories(lightrt_c_curve_cover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(LIGHTRT_C_TRI_SIMD_FLAGS)
+        target_compile_options(lightrt_c_curve_cover_test PRIVATE ${LIGHTRT_C_TRI_SIMD_FLAGS})
+    endif()
+    if(Threads_FOUND)
+        target_link_libraries(lightrt_c_curve_cover_test Threads::Threads)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(lightrt_c_curve_cover_test m)
+    endif()
+    add_test(NAME lightrt_c_curve_cover_test COMMAND lightrt_c_curve_cover_test)
+
     # Shared CPU/CUDA/HIP ribbon kernel against brute-force references
     add_executable(lightrt_ribbon_kernel_test tests/test_lightrt_ribbon_kernel.c)
     target_include_directories(lightrt_ribbon_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -590,10 +604,11 @@ if(LIGHTRT_BUILD_CUDA)
     endif()
     enable_language(CUDA)
 
-    # Static library exposing the CUDA backend to other targets. The single TU
+    # Static library exposing the CUDA backend to other targets. lightrt_c_cuda.cu
     # carries the fp32 trace/build/refit kernels plus #ifdef-free NOT_BUILT
-    # stubs for the Phase-2 WMMA / full-GPU-LBVH entry points (HIP-only so far).
-    add_library(lightrt_cuda STATIC lightrt_c_cuda.cu)
+    # stubs for the Phase-2 WMMA / full-GPU-LBVH entry points (HIP-only so far);
+    # lightrt_c_cuda_curves.cu carries moving round curves (lrt_cuda_curves_*).
+    add_library(lightrt_cuda STATIC lightrt_c_cuda.cu lightrt_c_cuda_curves.cu)
     target_include_directories(lightrt_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     # -fmad=false keeps the GPU kernel bit-faithful to the scalar C kernel
     # (matches the HIP backend's -ffp-contract=off).
@@ -615,6 +630,21 @@ if(LIGHTRT_BUILD_CUDA)
             target_link_libraries(lightrt_c_cuda_test m)
         endif()
         add_test(NAME lightrt_c_cuda_test COMMAND lightrt_c_cuda_test)
+
+        # Moving curves: refits and rebuilds on the device against CPU scenes
+        add_executable(lightrt_c_cuda_curves_test
+            lightrt_c.c lightrt_c_tri.c tests/test_lightrt_c_cuda_curves.c)
+        set_source_files_properties(tests/test_lightrt_c_cuda_curves.c PROPERTIES LANGUAGE C)
+        target_include_directories(lightrt_c_cuda_curves_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        if(LIGHTRT_C_TRI_SIMD_FLAGS)
+            target_compile_options(lightrt_c_cuda_curves_test PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:${LIGHTRT_C_TRI_SIMD_FLAGS}>)
+        endif()
+        target_link_libraries(lightrt_c_cuda_curves_test lightrt_cuda)
+        if(NOT MSVC)
+            target_link_libraries(lightrt_c_cuda_curves_test m)
+        endif()
+        add_test(NAME lightrt_c_cuda_curves_test COMMAND lightrt_c_cuda_curves_test)
     endif()
 
     install(FILES lightrt_c_cuda.h DESTINATION include)
