@@ -14022,55 +14022,62 @@ static inline float tri_point_box_distsq(const tri_node_view *v, int i,
 
 /* Closest point q on triangle ABC to p; returns the squared distance. Ericson,
  * Real-Time Collision Detection. */
+/* Explicit closest projection onto the three edges and the triangle plane in
+ * extended precision. Ericson's Voronoi-region d*d determinants cancel to zero
+ * on long thin (needle) triangles, collapsing the answer to a vertex; the same
+ * candidates evaluated directly have no such cancellation. */
 static float tri_point_tri_distsq(const float *A, const float *B,
                                   const float *C, const float p[3],
                                   float q[3]) {
-    float ab[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]};
-    float ac[3] = {C[0] - A[0], C[1] - A[1], C[2] - A[2]};
-    float ap[3] = {p[0] - A[0], p[1] - A[1], p[2] - A[2]};
-    float d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2];
-    float d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2];
-    do {
-        if (d1 <= 0.0f && d2 <= 0.0f) {
-            q[0] = A[0]; q[1] = A[1]; q[2] = A[2];
-            break;
+    long double ax = A[0], ay = A[1], az = A[2];
+    long double abx = (long double)B[0] - ax, aby = (long double)B[1] - ay, abz = (long double)B[2] - az;
+    long double acx = (long double)C[0] - ax, acy = (long double)C[1] - ay, acz = (long double)C[2] - az;
+    long double bp = p[0], bq = p[1], br = p[2];
+    long double best = 1e300L, qx = ax, qy = ay, qz = az;
+#define TRI_CONSIDER(cx, cy, cz) do { \
+        long double _x = (cx), _y = (cy), _z = (cz); \
+        long double _dx = bp - _x, _dy = bq - _y, _dz = br - _z; \
+        long double _dd = _dx * _dx + _dy * _dy + _dz * _dz; \
+        if (_dd < best) { best = _dd; qx = _x; qy = _y; qz = _z; } \
+    } while (0)
+    TRI_CONSIDER(ax, ay, az);
+    TRI_CONSIDER((long double)B[0], (long double)B[1], (long double)B[2]);
+    TRI_CONSIDER((long double)C[0], (long double)C[1], (long double)C[2]);
+    long double lP = abx * abx + aby * aby + abz * abz;
+    long double lR = acx * acx + acy * acy + acz * acz;
+    long double ld1 = abx * (bp - ax) + aby * (bq - ay) + abz * (br - az);
+    long double ld2 = acx * (bp - ax) + acy * (bq - ay) + acz * (br - az);
+    if (lP > 0.0L) {
+        long double v = ld1 / lP;
+        if (v < 0.0L) v = 0.0L; else if (v > 1.0L) v = 1.0L;
+        TRI_CONSIDER(ax + abx * v, ay + aby * v, az + abz * v);
+    }
+    if (lR > 0.0L) {
+        long double w = ld2 / lR;
+        if (w < 0.0L) w = 0.0L; else if (w > 1.0L) w = 1.0L;
+        TRI_CONSIDER(ax + acx * w, ay + acy * w, az + acz * w);
+    }
+    long double bcx = (long double)C[0] - B[0], bcy = (long double)C[1] - B[1], bcz = (long double)C[2] - B[2];
+    long double u0 = bp - B[0], u1 = bq - B[1], u2 = br - B[2];
+    long double bc2 = bcx * bcx + bcy * bcy + bcz * bcz;
+    if (bc2 > 0.0L) {
+        long double t = (u0 * bcx + u1 * bcy + u2 * bcz) / bc2;
+        if (t < 0.0L) t = 0.0L; else if (t > 1.0L) t = 1.0L;
+        TRI_CONSIDER((long double)B[0] + bcx * t, (long double)B[1] + bcy * t, (long double)B[2] + bcz * t);
+    }
+    long double lQ = abx * acx + aby * acy + abz * acz;
+    long double lden = lP * lR - lQ * lQ;
+    if (lden > 0.0L) {
+        long double v = (lR * ld1 - lQ * ld2) / lden;
+        long double w = (lP * ld2 - lQ * ld1) / lden;
+        if (v >= 0.0L && w >= 0.0L && v + w <= 1.0L) {
+            TRI_CONSIDER(ax + abx * v + acx * w,
+                         ay + aby * v + acy * w,
+                         az + abz * v + acz * w);
         }
-        float bp[3] = {p[0] - B[0], p[1] - B[1], p[2] - B[2]};
-        float d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2];
-        float d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2];
-        if (d3 >= 0.0f && d4 <= d3) {
-            q[0] = B[0]; q[1] = B[1]; q[2] = B[2];
-            break;
-        }
-        float vc = d1 * d4 - d3 * d2;
-        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-            float vv = d1 / (d1 - d3);
-            for (int a = 0; a < 3; a++) q[a] = A[a] + vv * ab[a];
-            break;
-        }
-        float cp[3] = {p[0] - C[0], p[1] - C[1], p[2] - C[2]};
-        float d5 = ab[0] * cp[0] + ab[1] * cp[1] + ab[2] * cp[2];
-        float d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2];
-        if (d6 >= 0.0f && d5 <= d6) {
-            q[0] = C[0]; q[1] = C[1]; q[2] = C[2];
-            break;
-        }
-        float vb = d5 * d2 - d1 * d6;
-        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-            float ww = d2 / (d2 - d6);
-            for (int a = 0; a < 3; a++) q[a] = A[a] + ww * ac[a];
-            break;
-        }
-        float va = d3 * d6 - d5 * d4;
-        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-            float ww = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-            for (int a = 0; a < 3; a++) q[a] = B[a] + ww * (C[a] - B[a]);
-            break;
-        }
-        float denom = 1.0f / (va + vb + vc);
-        float vv = vb * denom, ww = vc * denom;
-        for (int a = 0; a < 3; a++) q[a] = A[a] + ab[a] * vv + ac[a] * ww;
-    } while (0);
+    }
+#undef TRI_CONSIDER
+    q[0] = (float)qx; q[1] = (float)qy; q[2] = (float)qz;
     float dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2];
     return dx * dx + dy * dy + dz * dz;
 }
