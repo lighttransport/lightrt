@@ -14248,6 +14248,357 @@ int lrt_tri_closest_point(const lrt_tri_scene *s, const float p[3],
     return 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Batched bound queries: a packet of TRI_PQ_LANES points shares one          */
+/* traversal. The stack is shared: each entry stores the box distance of      */
+/* every lane, and a node is visited once for all lanes that still need it.   */
+/* Lane-parallel inner loops (box distance, point-triangle distance) are      */
+/* branch-free so they vectorize; the control flow stays scalar. Each lane    */
+/* keeps the scalar query's guarantee: exact nearest for ratio >= 1, else     */
+/* ratio^2 d^2 <= dist_sq <= d^2.                                              */
+/* ------------------------------------------------------------------------- */
+#define TRI_PQ_LANES 4
+
+typedef struct {
+    uint32_t ref;
+    float d[TRI_PQ_LANES];
+} tri_pq_entry;
+
+/* Closest point q on segment AB to p; branch-free, returns the squared
+ * distance. */
+static inline float tri_seg_closest(const float A[3], const float B[3],
+                                    float px, float py, float pz, float q[3]) {
+    float abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
+    float len2 = abx * abx + aby * aby + abz * abz;
+    float t = len2 > 0.0f
+                  ? ((px - A[0]) * abx + (py - A[1]) * aby + (pz - A[2]) * abz) / len2
+                  : 0.0f;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    q[0] = A[0] + t * abx;
+    q[1] = A[1] + t * aby;
+    q[2] = A[2] + t * abz;
+    float dx = px - q[0], dy = py - q[1], dz = pz - q[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+/* Squared distance from p to segment AB (no witness point). */
+static inline float tri_seg_distsq(const float A[3], const float B[3],
+                                   float px, float py, float pz) {
+    float abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
+    float len2 = abx * abx + aby * aby + abz * abz;
+    float t = len2 > 0.0f
+                  ? ((px - A[0]) * abx + (py - A[1]) * aby + (pz - A[2]) * abz) / len2
+                  : 0.0f;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    float dx = px - (A[0] + t * abx);
+    float dy = py - (A[1] + t * aby);
+    float dz = pz - (A[2] + t * abz);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+/* One triangle ABC against TRI_PQ_LANES points (SoA): squared distance per
+ * lane. Branch-free: project onto the triangle plane; when the projection is
+ * inside the triangle it is the answer, otherwise the nearest point lies on an
+ * edge, so take the best of the three segments. The witness point is
+ * recomputed only for lanes that improve. */
+#if defined(__SSE2__) && !defined(LRT_TRI_NEON_SHIM)
+#define TRI_PQ_SSE2 1
+#if !LRT_TRI_HAS_SSE4
+#include <emmintrin.h>
+#endif
+static inline __m128 tri_seg_distsq4(__m128 PX, __m128 PY, __m128 PZ,
+                                     const float A[3], const float B[3]) {
+    float abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
+    __m128 ABX = _mm_set1_ps(abx), ABY = _mm_set1_ps(aby), ABZ = _mm_set1_ps(abz);
+    __m128 len2 = _mm_set1_ps(abx * abx + aby * aby + abz * abz);
+    len2 = _mm_max_ps(len2, _mm_set1_ps(1e-30f));
+    __m128 apx = _mm_sub_ps(PX, _mm_set1_ps(A[0]));
+    __m128 apy = _mm_sub_ps(PY, _mm_set1_ps(A[1]));
+    __m128 apz = _mm_sub_ps(PZ, _mm_set1_ps(A[2]));
+    __m128 dot = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(apx, ABX), _mm_mul_ps(apy, ABY)),
+        _mm_mul_ps(apz, ABZ));
+    __m128 t = _mm_min_ps(_mm_max_ps(_mm_div_ps(dot, len2), _mm_setzero_ps()),
+                         _mm_set1_ps(1.0f));
+    __m128 dx = _mm_sub_ps(PX, _mm_add_ps(_mm_set1_ps(A[0]), _mm_mul_ps(t, ABX)));
+    __m128 dy = _mm_sub_ps(PY, _mm_add_ps(_mm_set1_ps(A[1]), _mm_mul_ps(t, ABY)));
+    __m128 dz = _mm_sub_ps(PZ, _mm_add_ps(_mm_set1_ps(A[2]), _mm_mul_ps(t, ABZ)));
+    return _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                      _mm_mul_ps(dz, dz));
+}
+static inline void tri_point_tri_pkt(const float A[3], const float B[3],
+                                     const float C[3], const float *px,
+                                     const float *py, const float *pz,
+                                     float *dsq) {
+    __m128 PX = _mm_loadu_ps(px), PY = _mm_loadu_ps(py), PZ = _mm_loadu_ps(pz);
+    float abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
+    float acx = C[0] - A[0], acy = C[1] - A[1], acz = C[2] - A[2];
+    float nx = aby * acz - abz * acy, ny = abz * acx - abx * acz,
+          nz = abx * acy - aby * acx;
+    float nn = nx * nx + ny * ny + nz * nz;
+    float inv_nn = nn > 1e-20f ? 1.0f / nn : 0.0f;
+    float d00 = abx * abx + aby * aby + abz * abz;
+    float d01 = abx * acx + aby * acy + abz * acz;
+    float d11 = acx * acx + acy * acy + acz * acz;
+    __m128 NX = _mm_set1_ps(nx), NY = _mm_set1_ps(ny), NZ = _mm_set1_ps(nz);
+    __m128 INV = _mm_set1_ps(inv_nn);
+    __m128 apx = _mm_sub_ps(PX, _mm_set1_ps(A[0]));
+    __m128 apy = _mm_sub_ps(PY, _mm_set1_ps(A[1]));
+    __m128 apz = _mm_sub_ps(PZ, _mm_set1_ps(A[2]));
+    __m128 t = _mm_mul_ps(
+        _mm_add_ps(_mm_add_ps(_mm_mul_ps(apx, NX), _mm_mul_ps(apy, NY)),
+                   _mm_mul_ps(apz, NZ)),
+        INV);
+    __m128 QX = _mm_sub_ps(PX, _mm_mul_ps(NX, t));
+    __m128 QY = _mm_sub_ps(PY, _mm_mul_ps(NY, t));
+    __m128 QZ = _mm_sub_ps(PZ, _mm_mul_ps(NZ, t));
+    __m128 ddx = _mm_sub_ps(PX, QX), ddy = _mm_sub_ps(PY, QY),
+           ddz = _mm_sub_ps(PZ, QZ);
+    __m128 dpl = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(ddx, ddx), _mm_mul_ps(ddy, ddy)),
+        _mm_mul_ps(ddz, ddz));
+    __m128 dp0 = _mm_sub_ps(QX, _mm_set1_ps(A[0]));
+    __m128 dp1 = _mm_sub_ps(QY, _mm_set1_ps(A[1]));
+    __m128 dp2 = _mm_sub_ps(QZ, _mm_set1_ps(A[2]));
+    __m128 ABX = _mm_set1_ps(abx), ABY = _mm_set1_ps(aby), ABZ = _mm_set1_ps(abz);
+    __m128 ACX = _mm_set1_ps(acx), ACY = _mm_set1_ps(acy), ACZ = _mm_set1_ps(acz);
+    __m128 d20 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(dp0, ABX), _mm_mul_ps(dp1, ABY)),
+        _mm_mul_ps(dp2, ABZ));
+    __m128 d21 = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(dp0, ACX), _mm_mul_ps(dp1, ACY)),
+        _mm_mul_ps(dp2, ACZ));
+    __m128 u = _mm_mul_ps(
+        _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(d11), d20), _mm_mul_ps(_mm_set1_ps(d01), d21)),
+        INV);
+    __m128 v = _mm_mul_ps(
+        _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(d00), d21), _mm_mul_ps(_mm_set1_ps(d01), d20)),
+        INV);
+    __m128 zero = _mm_setzero_ps();
+    __m128 mask = _mm_and_ps(_mm_cmpge_ps(u, zero), _mm_cmpge_ps(v, zero));
+    mask = _mm_and_ps(mask, _mm_cmple_ps(_mm_add_ps(u, v), _mm_set1_ps(1.0f)));
+    if (!(nn > 1e-6f * d00 * d11)) mask = zero; /* sliver: edge answer */
+    __m128 s0 = tri_seg_distsq4(PX, PY, PZ, A, B);
+    __m128 s1 = tri_seg_distsq4(PX, PY, PZ, B, C);
+    __m128 s2 = tri_seg_distsq4(PX, PY, PZ, C, A);
+    __m128 sm = _mm_min_ps(_mm_min_ps(s0, s1), s2);
+    _mm_storeu_ps(dsq, _mm_or_ps(_mm_and_ps(mask, dpl),
+                                _mm_andnot_ps(mask, sm)));
+}
+#else
+static inline void tri_point_tri_pkt(const float A[3], const float B[3],
+                                     const float C[3], const float *px,
+                                     const float *py, const float *pz,
+                                     float *dsq) {
+    float abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
+    float acx = C[0] - A[0], acy = C[1] - A[1], acz = C[2] - A[2];
+    float nx = aby * acz - abz * acy;
+    float ny = abz * acx - abx * acz;
+    float nz = abx * acy - aby * acx;
+    float nn = nx * nx + ny * ny + nz * nz;
+    float inv_nn = nn > 1e-20f ? 1.0f / nn : 0.0f;
+    float d00 = abx * abx + aby * aby + abz * abz;
+    float d01 = abx * acx + aby * acy + abz * acz;
+    float d11 = acx * acx + acy * acy + acz * acz;
+    float qpx[TRI_PQ_LANES], qpy[TRI_PQ_LANES], qpz[TRI_PQ_LANES];
+    float dpl[TRI_PQ_LANES], u[TRI_PQ_LANES], v[TRI_PQ_LANES];
+    float s0[TRI_PQ_LANES], s1[TRI_PQ_LANES], s2[TRI_PQ_LANES];
+    int inside[TRI_PQ_LANES];
+    int l;
+    for (l = 0; l < TRI_PQ_LANES; ++l) {
+        float ap0 = px[l] - A[0], ap1 = py[l] - A[1], ap2 = pz[l] - A[2];
+        float t = (ap0 * nx + ap1 * ny + ap2 * nz) * inv_nn;
+        float ddx, ddy, ddz;
+        qpx[l] = px[l] - nx * t;
+        qpy[l] = py[l] - ny * t;
+        qpz[l] = pz[l] - nz * t;
+        ddx = px[l] - qpx[l];
+        ddy = py[l] - qpy[l];
+        ddz = pz[l] - qpz[l];
+        dpl[l] = ddx * ddx + ddy * ddy + ddz * ddz;
+        {
+            float dp0 = qpx[l] - A[0], dp1 = qpy[l] - A[1], dp2 = qpz[l] - A[2];
+            float d20 = dp0 * abx + dp1 * aby + dp2 * abz;
+            float d21 = dp0 * acx + dp1 * acy + dp2 * acz;
+            u[l] = (d11 * d20 - d01 * d21) * inv_nn;
+            v[l] = (d00 * d21 - d01 * d20) * inv_nn;
+        }
+    }
+    for (l = 0; l < TRI_PQ_LANES; ++l) {
+        /* Relative-area guard: on near-degenerate (sliver) triangles the
+         * barycentric classification loses precision, so fall back to the
+         * edge-based answer, which is exact for any triangle. */
+        inside[l] = nn > 1e-6f * d00 * d11 && u[l] >= 0.0f && v[l] >= 0.0f &&
+                    u[l] + v[l] <= 1.0f;
+    }
+    for (l = 0; l < TRI_PQ_LANES; ++l) {
+        s0[l] = tri_seg_distsq(A, B, px[l], py[l], pz[l]);
+        s1[l] = tri_seg_distsq(B, C, px[l], py[l], pz[l]);
+        s2[l] = tri_seg_distsq(C, A, px[l], py[l], pz[l]);
+    }
+    for (l = 0; l < TRI_PQ_LANES; ++l) {
+        float sm = s0[l] < s1[l] ? s0[l] : s1[l];
+        sm = sm < s2[l] ? sm : s2[l];
+        dsq[l] = inside[l] ? dpl[l] : sm;
+    }
+}
+#endif
+
+size_t lrt_tri_closest_point_bound_batch(const lrt_tri_scene *s,
+                                         const float *points, size_t n,
+                                         float ratio, lrt_point_hit *out) {
+    if (!s || !points || !out || s->prim_kind != TRI_PRIM_TRI) return 0;
+    if (!(ratio < 1.0f)) ratio = 1.0f; /* exact */
+    if (ratio < 0.0f) ratio = 0.0f;
+    const float r2 = ratio * ratio;
+    const float inf2 = TRI_INF_F * TRI_INF_F;
+    const int width = s->layout;
+    const int vf = tri_vfmt(s);
+    size_t base, hits = 0;
+
+    for (base = 0; base < n; base += TRI_PQ_LANES) {
+        size_t nl = n - base < TRI_PQ_LANES ? n - base : TRI_PQ_LANES;
+        float px[TRI_PQ_LANES], py[TRI_PQ_LANES], pz[TRI_PQ_LANES];
+        float best2[TRI_PQ_LANES], bqx[TRI_PQ_LANES], bqy[TRI_PQ_LANES];
+        float bqz[TRI_PQ_LANES];
+        uint32_t bid[TRI_PQ_LANES];
+        tri_pq_entry stack[TRI_STACK_SIZE];
+        int sp = 0, l, overflow = 0;
+        for (l = 0; l < TRI_PQ_LANES; ++l) {
+            int act = (size_t)l < nl;
+            px[l] = act ? points[3 * (base + (size_t)l) + 0] : 0.0f;
+            py[l] = act ? points[3 * (base + (size_t)l) + 1] : 0.0f;
+            pz[l] = act ? points[3 * (base + (size_t)l) + 2] : 0.0f;
+            best2[l] = act ? inf2 : 0.0f;
+            bqx[l] = bqy[l] = bqz[l] = 0.0f;
+            bid[l] = LRT_TRI_NO_HIT;
+        }
+        stack[0].ref = s->root;
+        for (l = 0; l < TRI_PQ_LANES; ++l) stack[0].d[l] = 0.0f;
+        sp = 1;
+        while (sp > 0) {
+            tri_pq_entry e = stack[--sp];
+            unsigned lmask = 0;
+            for (l = 0; l < TRI_PQ_LANES; ++l)
+                if (e.d[l] < r2 * best2[l]) lmask |= 1u << l;
+            if (!lmask) continue;
+            if (TRI_REF_IS_LEAF(e.ref)) {
+                uint32_t blk0 = TRI_REF_BLOCK(e.ref);
+                uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
+                for (uint32_t b = 0; b < nblk; ++b) {
+                    const float *f = tri_block_floats(s->blocks, blk0 + b, width);
+                    const uint32_t *ids = (const uint32_t *)(f + 9 * width);
+                    for (int lane = 0; lane < width; ++lane) {
+                        float A[3], B[3], C[3];
+                        float dsq[TRI_PQ_LANES];
+                        if (ids[lane] == LRT_TRI_NO_HIT) continue;
+                        tri_leaf_verts(f, width, lane, A, B, C, vf);
+                        tri_point_tri_pkt(A, B, C, px, py, pz, dsq);
+                        for (l = 0; l < TRI_PQ_LANES; ++l) {
+                            float q[3], p[3];
+                            if (!(lmask & (1u << l)) || dsq[l] >= best2[l]) continue;
+                            best2[l] = dsq[l];
+                            bid[l] = ids[lane];
+                            /* Witness point only on improvement. */
+                            p[0] = px[l]; p[1] = py[l]; p[2] = pz[l];
+                            (void)tri_point_tri_distsq(A, B, C, p, q);
+                            bqx[l] = q[0];
+                            bqy[l] = q[1];
+                            bqz[l] = q[2];
+                        }
+                    }
+                }
+                continue;
+            }
+            {
+                float dec[48];
+                tri_node_view nv;
+                uint32_t cref[16];
+                float cmin[16], cd[16][TRI_PQ_LANES];
+                int m = 0;
+                tri_node_load(s, e.ref, dec, &nv);
+                for (int i = 0; i < nv.n; ++i) {
+                    float mn = inf2;
+                    int keep = 0;
+                    for (l = 0; l < TRI_PQ_LANES; ++l) {
+                        float dx, dy, dz, d;
+                        if (!(lmask & (1u << l))) {
+                            cd[i][l] = inf2;
+                            continue;
+                        }
+                        dx = nv.lo_x[i] - px[l];
+                        if (px[l] - nv.hi_x[i] > dx) dx = px[l] - nv.hi_x[i];
+                        if (dx < 0.0f) dx = 0.0f;
+                        dy = nv.lo_y[i] - py[l];
+                        if (py[l] - nv.hi_y[i] > dy) dy = py[l] - nv.hi_y[i];
+                        if (dy < 0.0f) dy = 0.0f;
+                        dz = nv.lo_z[i] - pz[l];
+                        if (pz[l] - nv.hi_z[i] > dz) dz = pz[l] - nv.hi_z[i];
+                        if (dz < 0.0f) dz = 0.0f;
+                        d = dx * dx + dy * dy + dz * dz;
+                        cd[i][l] = d;
+                        if (d < r2 * best2[l]) {
+                            keep = 1;
+                            if (d < mn) mn = d;
+                        }
+                    }
+                    if (!keep) continue;
+                    {
+                        float cdi[TRI_PQ_LANES];
+                        int j;
+                        for (l = 0; l < TRI_PQ_LANES; ++l) cdi[l] = cd[i][l];
+                        j = m++;
+                        while (j > 0 && cmin[j - 1] < mn) {
+                            cmin[j] = cmin[j - 1];
+                            cref[j] = cref[j - 1];
+                            for (l = 0; l < TRI_PQ_LANES; ++l)
+                                cd[j][l] = cd[j - 1][l];
+                            --j;
+                        }
+                        cmin[j] = mn;
+                        cref[j] = nv.child[i];
+                        for (l = 0; l < TRI_PQ_LANES; ++l) cd[j][l] = cdi[l];
+                    }
+                }
+                if (sp + m > TRI_STACK_SIZE) {
+                    /* Depth cap makes this unreachable; fall back to the
+                     * scalar query per lane rather than drop nodes. */
+                    overflow = 1;
+                    break;
+                }
+                for (int i = 0; i < m; ++i) {
+                    stack[sp].ref = cref[i];
+                    for (l = 0; l < TRI_PQ_LANES; ++l) stack[sp].d[l] = cd[i][l];
+                    ++sp;
+                }
+            }
+        }
+        if (overflow) {            /* Finish the packet with the scalar query per lane. */
+            for (l = 0; l < (int)nl; ++l) {
+                lrt_point_hit h;
+                if (lrt_tri_closest_point_bound(s, &points[3 * (base + (size_t)l)],
+                                                ratio, &h)) {
+                    out[base + (size_t)l] = h;
+                    ++hits;
+                } else {
+                    out[base + (size_t)l].dist_sq = inf2;
+                    out[base + (size_t)l].prim_id = LRT_TRI_NO_HIT;
+                }
+            }
+            continue;
+        }
+        for (l = 0; l < (int)nl; ++l) {
+            out[base + (size_t)l].dist_sq = r2 * best2[l];
+            out[base + (size_t)l].prim_id = bid[l];
+            out[base + (size_t)l].point[0] = bqx[l];
+            out[base + (size_t)l].point[1] = bqy[l];
+            out[base + (size_t)l].point[2] = bqz[l];
+            if (bid[l] != LRT_TRI_NO_HIT) ++hits;
+        }
+    }
+    return hits;
+}
+
 int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
                                 float ratio, lrt_point_hit *out) {
     if (!s || !p || s->prim_kind != TRI_PRIM_TRI) return 0;
@@ -14267,14 +14618,18 @@ int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
     sp++;
     float best = TRI_INF_F * TRI_INF_F, best_pt[3] = {0, 0, 0};
     uint32_t best_id = LRT_TRI_NO_HIT;
+    /* The walk only needs a ratio-quality bound, so a node is pruned once its
+     * box distance reaches r2 * best: every untested primitive is then at
+     * least r2 * best away and r2 * best <= d^2 <= r2 * best holds for the
+     * true distance d. Pruning at `best` instead visits every node whose box
+     * converges to the true distance from below (the deep-inside case). */
     while (sp > 0) {
         uint32_t ref = stack[sp - 1].ref;
         float bd = stack[sp - 1].d;
         sp--;
-        if (bd >= best) continue;
+        if (bd >= r2 * best) continue;
         if (TRI_REF_IS_LEAF(ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(ref), nblk = TRI_REF_NBLOCKS(ref);
-            int improved = 0;
             for (uint32_t b = 0; b < nblk; b++) {
                 const float *f = tri_block_floats(s->blocks, blk0 + b, width);
                 const uint32_t *ids = (const uint32_t *)(f + 9 * width);
@@ -14289,25 +14644,7 @@ int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
                         best_pt[0] = q[0];
                         best_pt[1] = q[1];
                         best_pt[2] = q[2];
-                        improved = 1;
                     }
-                }
-            }
-            if (improved && sp > 0) {
-                /* Every unexplored primitive lies in a pending node, so the
-                 * smallest pending box distance bounds them from below. */
-                float lb = best;
-                for (int i = 0; i < sp; i++)
-                    if (stack[i].d < lb) lb = stack[i].d;
-                if (lb >= r2 * best) {
-                    if (out) {
-                        out->dist_sq = lb;
-                        out->prim_id = best_id;
-                        out->point[0] = best_pt[0];
-                        out->point[1] = best_pt[1];
-                        out->point[2] = best_pt[2];
-                    }
-                    return 1;
                 }
             }
             continue;
@@ -14320,7 +14657,7 @@ int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
         int m = 0;
         for (int i = 0; i < nv.n; i++) {
             float d = tri_point_box_distsq(&nv, i, p);
-            if (d < best) {
+            if (d < r2 * best) {
                 int j = m++;
                 while (j > 0 && cd[j - 1] < d) {
                     cd[j] = cd[j - 1];
@@ -14347,7 +14684,7 @@ int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
     }
     if (best_id == LRT_TRI_NO_HIT) return 0;
     if (out) {
-        out->dist_sq = best;
+        out->dist_sq = r2 * best;
         out->prim_id = best_id;
         out->point[0] = best_pt[0];
         out->point[1] = best_pt[1];

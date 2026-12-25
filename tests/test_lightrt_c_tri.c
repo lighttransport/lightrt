@@ -1285,6 +1285,74 @@ static void tri_aabb(const float *tri, float lo[3], float hi[3]) {
     }
 }
 
+/* Bound queries: the documented ratio guarantee and the batched form. */
+static void test_point_bound_batch(void) {
+    enum { NT = 500, NP = 4093 }; /* NP is deliberately not a packet multiple */
+    static const float ratios[] = {0.3f, 0.5f, 0.9f, 0.99f, 1.0f};
+    lrt_tri_layout layouts[2] = {LRT_TRI_LAYOUT_BVH4, LRT_TRI_LAYOUT_BVH8};
+    g_rng = 0x5EED5EEDull;
+    float *verts = make_random_soup(NT, 0.2f);
+    float *pts = (float *)malloc(3 * NP * sizeof(float));
+    float *exact = (float *)malloc(NP * sizeof(float));
+    lrt_point_hit *hb = (lrt_point_hit *)malloc(NP * sizeof(lrt_point_hit));
+    CHECK(verts && pts && exact && hb, "point bound: alloc");
+    if (!verts || !pts || !exact || !hb) {
+        free(verts); free(pts); free(exact); free(hb);
+        return;
+    }
+    for (int i = 0; i < NP; i++) {
+        pts[3 * i] = rnd_f(-2, 2);
+        pts[3 * i + 1] = rnd_f(-2, 2);
+        pts[3 * i + 2] = rnd_f(-2, 2);
+        exact[i] = 0;
+        for (int t = 0; t < NT; t++) {
+            float d = ref_point_tri_distsq(&verts[t * 9], &pts[3 * i]);
+            if (t == 0 || d < exact[i]) exact[i] = d;
+        }
+    }
+    for (int li = 0; li < 2; li++) {
+        lrt_tri_build_options opts = {LRT_TRI_BUILD_DEFAULT, layouts[li], 0, 1};
+        lrt_result err = LRT_RESULT_OK;
+        lrt_tri_scene *s = lrt_tri_scene_build(verts, NT, &opts, &err);
+        CHECK(s != NULL, "point bound: build failed");
+        if (!s) continue;
+        size_t bad = 0, badb = 0, diff = 0;
+        for (int ri = 0; ri < 5; ri++) {
+            float ratio = ratios[ri], r2 = ratio * ratio;
+            for (int i = 0; i < NP; i++) {
+                lrt_point_hit h;
+                float ex = exact[i];
+                if (!lrt_tri_closest_point_bound(s, &pts[3 * i], ratio, &h)) {
+                    bad++;
+                    continue;
+                }
+                if (h.dist_sq > ex * (1.0f + 1e-3f) + 1e-6f) bad++;
+                if (h.dist_sq < r2 * ex * (1.0f - 1e-3f) - 1e-6f) bad++;
+                if (ratio == 1.0f && fabsf(h.dist_sq - ex) > 1e-3f * (1.0f + ex)) diff++;
+            }
+            size_t hits = lrt_tri_closest_point_bound_batch(s, pts, NP, ratio, hb);
+            CHECK(hits == NP, "point bound batch: hits %zu != %d", hits, NP);
+            for (int i = 0; i < NP; i++) {
+                float ex = exact[i];
+                if (hb[i].prim_id == LRT_TRI_NO_HIT) {
+                    badb++;
+                    continue;
+                }
+                if (hb[i].dist_sq > ex * (1.0f + 1e-3f) + 1e-6f) badb++;
+                if (hb[i].dist_sq < r2 * ex * (1.0f - 1e-3f) - 1e-6f) badb++;
+            }
+        }
+        CHECK(bad == 0, "point bound: %zu guarantee violations", bad);
+        CHECK(badb == 0, "point bound batch: %zu guarantee violations", badb);
+        CHECK(diff == 0, "point bound: %zu exact mismatches", diff);
+        lrt_tri_scene_free(s);
+    }
+    free(verts);
+    free(pts);
+    free(exact);
+    free(hb);
+}
+
 static void test_region_queries(void) {
     enum { NT = 1000 };
     g_rng = 0xCAFEF00Dull;
@@ -6584,6 +6652,7 @@ int main(void) {
     test_sdf_scene();
     test_sdf_edge_cases();
     test_closest_point_knn();
+    test_point_bound_batch();
     test_region_queries();
     test_frustum();
     test_multihit();

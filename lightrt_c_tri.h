@@ -860,6 +860,17 @@ int lrt_tri_closest_point(const lrt_tri_scene *s, const float p[3],
 int lrt_tri_closest_point_bound(const lrt_tri_scene *s, const float p[3],
                                 float ratio, lrt_point_hit *out);
 
+/* Batched form of lrt_tri_closest_point_bound: n points (3*n floats, xyz per
+ * point) are queried in packets that share one BVH traversal, with the
+ * per-lane inner loops vectorized. Each out[i] has the same guarantee as the
+ * scalar query for that point (exact nearest for ratio >= 1, otherwise
+ * ratio^2 d^2 <= dist_sq <= d^2). out[i].prim_id is LRT_TRI_NO_HIT when the
+ * scene has no primitive for that point. Returns the number of points with a
+ * result (0 when the scene is empty or not a triangle scene). */
+size_t lrt_tri_closest_point_bound_batch(const lrt_tri_scene *s,
+                                         const float *points, size_t n,
+                                         float ratio, lrt_point_hit *out);
+
 /* The k nearest primitives to p, written sorted nearest-first into out[0..cap).
  * Returns the number written (<= min(k, cap)). */
 size_t lrt_tri_knn(const lrt_tri_scene *s, const float p[3], uint32_t k,
