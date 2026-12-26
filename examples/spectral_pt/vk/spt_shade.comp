@@ -1280,7 +1280,8 @@ void shade(uint i) {
         P[i].mirror = (delta ? VIA_MIRROR : 0u) | (spec ? stay | VIA_GLASS : open);
         T.xyz *= weight;
         uint la = max(max(T.x, T.y), T.z) > 0.0 ? 1u : 0u;
-        if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 0.95)) la = 0u;
+        // clear glass is not rouletted (spt_kernel.h)
+        if (la != 0u && depth >= 2u && !roulette(T, rnd(i, pass_, d1, 5u), 1.0)) la = 0u;
         P[i].T = T;
         P[i].alive = la;
         if (la == 0u) inert_ray(i);

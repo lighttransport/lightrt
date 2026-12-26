@@ -337,6 +337,8 @@ Limits:
   them but loses light. Skies and large lights converge normally, and thin walls
   are sampled directly.
 - Nested or overlapping glass, such as a liquid in a bottle, is not handled.
+- Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
+  its rim is dark.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, with a
   warning.
 - A thin film is modelled on glass only; on a metal, a coat or an opaque surface
@@ -813,7 +815,10 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     sky's mean (−0.16 %), thick glass the same mean with and without a film, and
     a flat film's reflectance matches a computation from complex amplitudes
     within 0.81 % per 50 nm. Thick glass without a film falls 0.53 % short of a
-    constant sky at roughness 0 and 0.36 % at 0.3.
+    constant sky at roughness 0 and `--depth 32`, and 0.36 % at 0.3: that is light
+    still inside when the path ends. At `--depth 1024` a sphere with flat faces
+    returns the sky (0.000 %), one with smooth normals 0.07 % less. Clear glass is
+    not rouletted, which would make finite renders dark at its rim.
 24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
     samples, which must be closer to a 4096-sample image with `--mipmaps` than
     without, and with 4096, where both must agree (mean within 0.1 %).

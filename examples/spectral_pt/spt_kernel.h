@@ -1604,8 +1604,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         p->pdf_bsdf = b.delta ? 0.0f : b.pdf;
         p->mirror = (b.delta ? SPT_VIA_MIRROR : 0u) | (spec ? stay | SPT_VIA_GLASS : open);
         for (int j = 0; j < 3; j++) p->T[j] *= b.weight[j];
+        /* Roulette only what has lost throughput: clear glass keeps the path, or the light that
+         * stays inside for hundreds of bounces is drawn so rarely that images come out dark. */
         if (fmaxf(fmaxf(p->T[0], p->T[1]), p->T[2]) <= 0.0f ||
-            (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 0.95f))) {
+            (depth >= 2u && !spt_roulette(p, spt_rnd(i, pass, d1, 5u, s->seed), 1.0f))) {
             p->alive = 0u;
             spt_inert(r);
         }
