@@ -16,7 +16,8 @@ struct LbParams {
   float coat_weight; vec3 coat_color; float coat_roughness, coat_ior;
   bool thin_walled;
   bool compensate; // multiple scattering in thick glass
-  LbFilm film;     // on the glass interface only
+  LbFilm film;
+  float outer_ior; // 0 = air     // on the glass interface only
 };
 
 float lb_clamp01(float x) { return x > 0.0 ? (x < 1.0 ? x : 1.0) : 0.0; }
@@ -311,6 +312,8 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
   s.f0c = lb_f0(p.coat_ior);
   float n = lb_ior(p.specular_ior);
   if (p.thin_walled && lb_film_on(p.film)) n = max(1.0, min(3.0, p.specular_ior)); // a soap bubble
+  // between two media the ratio of their indices counts, which may be below 1
+  if (p.outer_ior > 0.0) n = max(1.0 / 3.0, min(3.0, max(1.0, min(3.0, p.specular_ior)) / p.outer_ior));
   s.eta = s.inside && !p.thin_walled ? n : 1.0 / n;
   s.back = lb_iface(p.film, s.eta, s.v.z);
   s.w = lb_weights(p, s.v.z);

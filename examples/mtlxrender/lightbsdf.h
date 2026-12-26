@@ -55,6 +55,7 @@ typedef struct {
     int thin_walled;
     int compensate; /* multiple scattering in thick glass */
     LbFilm film;    /* on the glass interface only */
+    float outer_ior; /* index of the medium outside the surface; 0 = air */
 } LbParams;
 
 typedef struct { float x, y, z; } LbV;
@@ -445,6 +446,9 @@ LB_FN int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
     float n = lb_ior(p->specular_ior);
     /* A thin wall of index 1 under a film is the film alone, a soap bubble. */
     if (p->thin_walled && lb_film_on(p->film)) n = fmaxf(1.0f, fminf(3.0f, p->specular_ior));
+    /* Between two media the ratio of their indices counts, which may be below 1. */
+    if (p->outer_ior > 0.0f)
+        n = fmaxf(1.0f / 3.0f, fminf(3.0f, fmaxf(1.0f, fminf(3.0f, p->specular_ior)) / p->outer_ior));
     s->eta = s->inside && !p->thin_walled ? n : 1.0f / n;
     s->back = lb_iface(p->film, s->eta, s->v.z);
     s->w = lb_weights(p, s->v.z);

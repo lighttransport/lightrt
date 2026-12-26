@@ -94,6 +94,7 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
             q->subsurface_color[i] = (1.0f - w) * v[2] + w * lbs_skin_albedo(&p->skin, disp ? nm[0] : nm[i]);
         }
     }
+    q->outer_ior = 0.0f;
 }
 
 SP_FN float lbs_absorb(const LbsParams *p, float nm) {
