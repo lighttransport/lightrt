@@ -172,7 +172,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
                      kh->k.env_n ? (size_t)kh->k.env_n + 1 : 1) &&
               (!kh->nprog ||
                (upload(&prog, kh->prog, kh->nprog) && upload(&texels, kh->k.texels, kh->ntexels) &&
-                ok_(cudaMalloc((void **)&rec, (size_t)N * SPT_GR_N * sizeof(float)), "graph records"))) &&
+                ok_(cudaMalloc((void **)&rec, (size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float)), "graph records"))) &&
               (!(d.gather > 0.0f) || !d.caustics ||
                (ok_(cudaMalloc((void **)&d.views, (size_t)N * sizeof(SptView)), "views") &&
                 ok_(cudaMalloc((void **)&d.grid, ((size_t)d.gridn + 1u) * sizeof(uint32_t)), "grid"))) &&

@@ -213,6 +213,61 @@ void spt_khost_volumes(SptKHost *o, const VdbVolumes *v) {
     light_shares(&o->k);
 }
 
+/* The thick glass the camera is inside: a ray from the eye meets such a medium's surface from
+ * within before it has met it from outside (a closed mesh). The nearest exit is the innermost. */
+static void host_camera_media(SptKHost *o) {
+    SptKScene *k = &o->k;
+    const float *eye = k->cam.eye;
+    const double dir[3] = {0.5377, 0.7071, 0.4589}; /* along no likely face */
+    struct { double t; uint32_t mat; int back; } *hit = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t t = 0; t < o->ntris; t++) {
+        const uint32_t mat = k->mat[t];
+        const SptMatK *m = &k->mats[mat];
+        if ((m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) != SPT_GF_GLASS || !m->g_n) continue;
+        const float *v = k->verts + 9 * t;
+        double e1[3], e2[3], p[3], q[3], d[3], det = 0.0, u = 0.0, w = 0.0, at = 0.0;
+        for (int c = 0; c < 3; c++) { e1[c] = v[3 + c] - v[c]; e2[c] = v[6 + c] - v[c]; d[c] = (double)eye[c] - v[c]; }
+        for (int c = 0; c < 3; c++) p[c] = dir[(c + 1) % 3] * e2[(c + 2) % 3] - dir[(c + 2) % 3] * e2[(c + 1) % 3];
+        for (int c = 0; c < 3; c++) q[c] = d[(c + 1) % 3] * e1[(c + 2) % 3] - d[(c + 2) % 3] * e1[(c + 1) % 3];
+        for (int c = 0; c < 3; c++) { det += e1[c] * p[c]; u += d[c] * p[c]; w += dir[c] * q[c]; at += e2[c] * q[c]; }
+        if (det == 0.0) continue;
+        u /= det; w /= det; at /= det;
+        if (u < 0.0 || w < 0.0 || u + w > 1.0 || !(at > 0.0)) continue;
+        if (n == cap) {
+            void *more = realloc(hit, (cap = cap ? 2 * cap : 64) * sizeof *hit);
+            if (!more) break;
+            hit = more;
+        }
+        hit[n].t = at; hit[n].mat = mat;
+        hit[n++].back = det < 0.0; /* det = -dir . (e1 x e2) */
+    }
+    uint32_t in[SPT_MED_MAX];
+    int nin = 0;
+    for (size_t done = 0; done < n; done++) {
+        size_t a = done;
+        for (size_t b = done + 1; b < n; b++) if (hit[b].t < hit[a].t) a = b;
+        const double t = hit[a].t;
+        const uint32_t mat = hit[a].mat;
+        const int back = hit[a].back;
+        hit[a] = hit[done];
+        hit[done].t = t; hit[done].mat = mat; hit[done].back = back;
+        if (!back) continue;
+        int open = 0; /* front faces of this material met before and not yet left */
+        for (size_t b = 0; b < done; b++) if (hit[b].mat == mat) open += hit[b].back ? -1 : 1;
+        if (open > 0) continue;
+        int have = 0;
+        for (int b = 0; b < nin; b++) have |= in[b] == mat;
+        if (!have && nin < SPT_MED_MAX) in[nin++] = mat;
+    }
+    free(hit);
+    while (nin > 0) { /* the outermost first */
+        const uint32_t mat = in[--nin];
+        const float ior = o->tex[k->mats[mat].lb + SPT_LB_IOR], unknown[3] = {-1.0f, -1.0f, -1.0f};
+        spt_med_cross(k->cam_med, -1, mat, fmaxf(1.0f, fminf(3.0f, ior)), unknown);
+    }
+}
+
 int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                     uint32_t h, uint32_t seed, SptKHost *o) {
     memset(o, 0, sizeof *o);
@@ -395,6 +450,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     spt_cross(c->up, c->right, c->fwd);
     c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
     c->tan_w = c->tan_h * (float)w / (float)h;
+    host_camera_media(o);
     if (!host_caustics(o, s)) { spt_khost_free(o); return 0; }
     return 1;
 }
@@ -449,7 +505,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     SptKScene kk = *k;
     kk.spp = (uint32_t)spp;
     kk.max_depth = (uint32_t)depth;
-    kk.rec = kk.prog ? (float *)malloc((size_t)N * SPT_GR_N * sizeof(float)) : NULL;
+    kk.rec = kk.prog ? (float *)malloc((size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float)) : NULL;
     ok = ok && (!kk.prog || kk.rec);
     if (ok) {
 #pragma omp parallel for

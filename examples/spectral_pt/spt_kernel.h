@@ -148,6 +148,13 @@ typedef struct SptCamK {
     float tan_h, tan_w;
 } SptCamK;
 
+/* Nested glass: the media a path is inside, at rec[pixels * SPT_GR_N + i * SPT_MED_N]: their
+ * number, then per medium its material, index and absorption at lanes 0-2 (below 0: not yet
+ * known, a medium the camera started in). */
+#define SPT_MED_MAX 4
+#define SPT_MED_W 5
+#define SPT_MED_N (1 + SPT_MED_W * SPT_MED_MAX)
+
 typedef struct SptKScene {
     const float *verts;      /* 9 per triangle */
     const float *uvs;        /* 6 per triangle */
@@ -200,7 +207,8 @@ typedef struct SptKScene {
     uint32_t gridn;
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
-    float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph */
+    float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph, then the media stacks */
+    float cam_med[SPT_MED_N]; /* the media the camera is in, laid out as a path's */
     const VdbVolumes *vol;  /* spt_volume.h, null if there are none */
     SptCamK cam;
 } SptKScene;
@@ -1024,6 +1032,41 @@ SPT_FN int spt_lb_draw(SptLb *b, float u, float x, float y, float z, LbV *l, flo
 #include "spt_graph.h"
 
 /* ---- kernels --------------------------------------------------------------- */
+SPT_FN float *spt_med(const SptKScene *s, uint32_t i) {
+    return s->glass && s->rec ? s->rec + (size_t)s->w * s->h * SPT_GR_N + (size_t)i * SPT_MED_N : (float *)0;
+}
+
+/* The index of medium k of a stack; 1 for k < 0, air. */
+SPT_FN float spt_med_ior(const float *md, int k) { return k < 0 ? 1.0f : md[2 + SPT_MED_W * k]; }
+
+/* The radiance a path brings to the camera from the medium it is in: (n camera / n there)^2,
+ * since radiance over the squared index is what a refraction preserves. */
+SPT_FN float spt_med_scale(const SptKScene *s, const float *md) {
+    if (!md) return 1.0f;
+    float q = spt_med_ior(s->cam_med, (int)s->cam_med[0] - 1) / spt_med_ior(md, (int)md[0] - 1);
+    return q * q;
+}
+
+SPT_FN void spt_med_sigma(const float *md, float sigma[3]) {
+    int k = (int)md[0] - 1;
+    for (int j = 0; j < 3; j++) sigma[j] = k < 0 ? 0.0f : fmaxf(md[3 + SPT_MED_W * k + j], 0.0f);
+}
+
+/* Enters medium mat (k < 0), or leaves entry k. A medium beyond SPT_MED_MAX is not recorded. */
+SPT_FN void spt_med_cross(float *md, int k, uint32_t mat, float ior, const float sigma[3]) {
+    int n = (int)md[0];
+    if (k < 0) {
+        if (n >= SPT_MED_MAX) return;
+        float *e = md + 1 + SPT_MED_W * n;
+        e[0] = (float)mat;
+        e[1] = ior;
+        for (int j = 0; j < 3; j++) e[2 + j] = sigma[j];
+        md[0] = (float)(n + 1);
+    } else {
+        for (int a = 1 + SPT_MED_W * k; a < 1 + SPT_MED_W * (n - 1); a++) md[a] = md[a + SPT_MED_W];
+        md[0] = (float)(n - 1);
+    }
+}
 /* Starts the path of sample p->sample of pixel i. */
 SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r) {
     uint32_t px = i % s->w, py = i / s->w, pass = p->sample;
@@ -1034,6 +1077,11 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     p->cone = 0.0f;
     p->mirror = p->mono = 0u;
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
+    float *md = spt_med(s, i);
+    if (md) {
+        for (int a = 0; a < SPT_MED_N; a++) md[a] = s->cam_med[a];
+        spt_med_sigma(md, p->sigma);
+    }
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
         p->T[j] = 1.0f;
@@ -1184,7 +1232,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             }
             float L[SPT_NLAMBDA];
             for (int j = 0; j < SPT_NLAMBDA; j++)
-                L[j] = wgt * p->T[j] * spt_env(s, rays[i].dir, p->lam[j]);
+                L[j] = wgt * p->T[j] * spt_env(s, rays[i].dir, p->lam[j]) * spt_med_scale(s, spt_med(s, i));
             if (s->clamp > 0.0f && depth > 0u && p->pdf_bsdf == 0.0f)
                 for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = fminf(L[j], s->clamp);
             spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
@@ -1195,7 +1243,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             if (d2 < 2.0f * s->sun_omc) {
                 float L[SPT_NLAMBDA];
                 for (int j = 0; j < SPT_NLAMBDA; j++) {
-                    L[j] = p->T[j] * spt_tex(s->tex, s->sun_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
+                    L[j] = p->T[j] * spt_tex(s->tex, s->sun_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]) *
+                           spt_med_scale(s, spt_med(s, i));
                     if (s->clamp > 0.0f) L[j] = fminf(L[j], s->clamp);
                 }
                 spt_accum(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, p->lam, L);
@@ -1339,7 +1388,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         }
         float L[SPT_NLAMBDA];
         for (int j = 0; j < SPT_NLAMBDA; j++)
-            L[j] = w * p->T[j] *
+            L[j] = w * p->T[j] * spt_med_scale(s, spt_med(s, i)) *
                    spt_tex(s->tex, m->ke_off, m->ke_w, m->ke_h, sp.uv[0], sp.uv[1], p->lam[j]);
         if (varying) {
             const float *g = s->rec + i * SPT_GR_N;
@@ -1385,6 +1434,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const uint32_t open = was_open || (pend && !spec) ? SPT_VIA_OPEN : 0u;
     const int polish = is_lb && (m->g_flags & SPT_GF_POLISH); /* spec at some bounces only: spt_polished */
     const uint32_t stay = was_open ? SPT_VIA_OPEN : pend && s->gather > 0.0f ? SPT_VIA_PEND : 0u; /* left by a mirror lobe */
+    float *md = (float *)0; /* the media stack, at thick glass */
+    int left = -1, matched = 0; /* left: this material's entry, when leaving it */
+    float ior = 1.0f;
     if (is_lb) {
         const float *g = m->g_n ? s->rec + i * SPT_GR_N : (const float *)0;
         const float *t = g ? g : s->tex + m->lb;
@@ -1406,6 +1458,29 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (t[SPT_LB_WAVE + 7] > 0.0f || t[SPT_LB_WAVE + 8] > 0.0f) spt_tri_du(s, tri, du);
         spt_lb_init(t, g, p->mono != 0u, k3, l3, ns, r->dir, du, &lb);
         if (glass) spt_lb_glass(&lb, g, p->mono != 0u, thin);
+        /* the other side of this surface: the medium on top, leaving out the one being left */
+        md = glass && !lobe && (m->g_flags & SPT_GF_GLASS) ? spt_med(s, i) : (float *)0;
+        if (md) {
+            int top = (int)md[0] - 1;
+            if (inside)
+                for (left = top; left >= 0 && (uint32_t)md[1 + SPT_MED_W * left] != s->mat[tri];) left--;
+            if (left >= 0 && md[3 + SPT_MED_W * left] < 0.0f) { /* the camera's medium: now its colour is known */
+                for (int j = 0; j < 3; j++) {
+                    float sig = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+                    md[3 + SPT_MED_W * left + j] = sig;
+                    p->sigma[j] = sig;
+                    p->T[j] *= expf(-sig * h->t);
+                }
+            }
+            if (top == left) top--;
+            if (top >= 0 && !(inside && left < 0)) {
+                lb.q.outer_ior = spt_med_ior(md, top);
+                lb.q.film.weight = 0.0f; /* a film is modelled against air */
+            }
+        }
+        ior = md ? fmaxf(1.0f, fminf(3.0f, lb.q.specular_ior)) : 1.0f;
+        /* no step in the index: nothing to see, the path goes straight on */
+        matched = md && lb.q.outer_ior > 0.0f && fabsf(ior - lb.q.outer_ior) < 1e-4f;
         if (lobe && lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
             spt_tri_du(s, tri, du);
             spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
@@ -1561,6 +1636,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     if (spec && open && d1 < s->max_depth && sh->valid && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light))) sh->valid = 0u;
     if (with_lb == 2 && sh->valid)
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * sr->tmax);
+    if (sh->valid)
+        for (int j = 0; j < SPT_NLAMBDA; j++) sh->L[j] *= spt_med_scale(s, spt_med(s, i));
 
     if (ggx) { /* the reflected ray is already set */
         for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] *= bt[j];
@@ -1593,12 +1670,36 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             spt_normalize(wi);
             ok = spt_dot(wi, n) * b.wi.z > 0.0f; /* the normals agree on the side */
         }
+        if (matched) {
+            ok = 1;
+            sh->valid = 0u;
+            float o2[3];
+            for (int c = 0; c < 3; c++) { wi[c] = r->dir[c]; o2[c] = org[c] - 2.0f * s->eps * n[c]; }
+            if (!thin) {
+                float sig[3];
+                for (int j = 0; j < 3; j++)
+                    sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], s->rec[i * SPT_GR_N + SPT_GR_TDEPTH],
+                                                             s->rec[i * SPT_GR_N + SPT_GR_TSCAT]);
+                if (!(inside && left < 0)) spt_med_cross(md, left, s->mat[tri], ior, sig);
+                spt_med_sigma(md, p->sigma);
+            }
+            spt_set_ray(r, o2, wi, 1e30f);
+            return;
+        }
         if (!ok) { p->alive = 0u; spt_inert(r); return; }
         if (b.wi.z < 0.0f) {
             const float *g = s->rec + i * SPT_GR_N;
             for (int c = 0; c < 3; c++) org[c] -= 2.0f * s->eps * n[c];
-            for (int j = 0; j < 3 && !thin && !lobe; j++)
-                p->sigma[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+            if (!thin && !lobe) {
+                float sig[3];
+                for (int j = 0; j < 3; j++)
+                    sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+                if (md && !(inside && left < 0)) {
+                    spt_med_cross(md, left, s->mat[tri], ior, sig);
+                    spt_med_sigma(md, p->sigma);
+                } else
+                    for (int j = 0; j < 3; j++) p->sigma[j] = sig[j];
+            }
         }
         spt_set_ray(r, org, wi, 1e30f);
         p->pdf_bsdf = b.delta ? 0.0f : b.pdf;

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Nested glass in spectral_pt, against results known without a second renderer.
+
+Under a constant sky: nested clear spheres return the sky; a sphere inside glass
+of its own index changes nothing; flat layers seen head on reflect the sum of
+the reflection series; a camera inside a glass sphere sees n^2 times the sky; and
+clear ice in coloured water absorbs as that much less water.
+
+usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
+"""
+import argparse
+import pathlib
+import subprocess
+import sys
+
+from check_thin_film import quad, sphere
+from spectral_exr import read
+
+
+def ball(mtl, r):
+    out = []
+    for line in sphere(64, 128).split("\n"):
+        if line.startswith("v "):
+            line = "v " + " ".join(f"{r * float(x):.6f}" for x in line.split()[1:])
+        if line.startswith("f "):  # relative to the end, so that meshes can be joined
+            line = "f " + " ".join("%d//%d" % ((int(t.split("/")[0]) - 1 - 65 * 128,) * 2) for t in line.split()[1:])
+        out.append(line.replace("usemtl m", f"usemtl {mtl}"))
+    return "\n".join(out)
+
+
+def box(mtl, half, depth):
+    """A closed box about the origin, normals out, faces toward +-z."""
+    v = [(half * (1 if i & 1 else -1), half * (1 if i & 2 else -1), depth * (1 if i & 4 else -1)) for i in range(8)]
+    f = [(1, 3, 4, 2), (5, 6, 8, 7), (1, 2, 6, 5), (3, 7, 8, 4), (1, 5, 7, 3), (2, 4, 8, 6)]
+    return f"usemtl {mtl}\n" + "".join("v %g %g %g\n" % p for p in v) + "".join(
+        "f %d %d %d\nf %d %d %d\n" % (a - 9, b - 9, c - 9, a - 9, c - 9, d - 9) for a, b, c, d in f)
+
+
+def glass(name, ior, extra=""):
+    return f"newmtl {name}\nlb_transmission 1\nlb_roughness 0\nlb_ior {ior}\n{extra}"
+
+
+BLACK = "newmtl black\nKd 0 0 0\nlb_specular 0\n"
+
+
+def render(a, name, mesh, mtl, fov=35, spp=64, eye="0 0 4", target="0 0 0"):
+    d = a.out
+    (d / f"{name}.mtl").write_text(mtl)
+    (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n{mesh}\n")
+    (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov {fov}\n")
+    (d / "s.env").write_text("env_constant 380 400 1 1\n")
+    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / f"{name}.cam"), "--env", str(d / "s.env"),
+                    "--w", "64", "--h", "64", "--spp", str(spp), "--depth", "1024", "--backend", a.backend,
+                    "--out", str(d / name)], check=True, capture_output=True)
+    w, h, rows = read(d / f"{name}.exr")
+    return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
+
+
+def stack(indices):
+    """Reflectance head on of the interfaces between these media, incoherently added."""
+    r = 0.0
+    for a, b in reversed(list(zip(indices, indices[1:]))):
+        top = ((a - b) / (a + b)) ** 2
+        r = top + (1 - top) ** 2 * r / (1 - top * r)
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", required=True, type=pathlib.Path)
+    ap.add_argument("--out", required=True, type=pathlib.Path)
+    ap.add_argument("--backend", default="cpu")
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    good = True
+
+    def check(name, got, want, limit):
+        nonlocal good
+        off = got / want - 1
+        print(f"    {name:8} {got:.5f}, expected {want:.5f}: {100 * off:+.3f} % (limit {100 * limit:g} %)")
+        good &= abs(off) < limit
+
+    sky = render(a, "sky", quad("black", 10, 0.001), BLACK)
+    mtl = glass("g", 1.5) + glass("w", 1.33) + glass("air", 1.0)
+    check("furnace", render(a, "furnace", ball("g", 1) + "\n" + ball("w", 0.7) + "\n" + ball("air", 0.3), mtl), sky, 3e-3)
+    alone = render(a, "alone", ball("g", 1), glass("g", 1.5))
+    check("matched", render(a, "matched", ball("g", 1) + "\n" + ball("h", 0.6), glass("g", 1.5) + glass("h", 1.5)),
+          alone, 2e-3)
+    mesh = box("g", 1, 0.3) + box("w", 0.9, 0.2) + quad("black", -0.5, 3)
+    check("layers", render(a, "layers", mesh, mtl + BLACK, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1.5, 1]), 1e-2)
+    check("inside", render(a, "inside", ball("g", 1), glass("g", 1.5), eye="0 0 0", target="0 0 -1"), 2.25 * sky, 5e-3)
+
+    tint = "lb_transmission_color 0.3 0.8 0.5\nlb_transmission_depth 1\n"
+    water = glass("w", 1.33, tint) + glass("ice", 1.33)
+    thick = render(a, "ice", box("w", 1, 0.5) + box("ice", 0.9, 0.2), water, fov=3, spp=1024)
+    thin = render(a, "less", box("w", 1, 0.3), water, fov=3, spp=1024)
+    check("ice", thick, thin, 5e-3)
+    print("check_nested:", "passed" if good else "FAILED")
+    return 0 if good else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
