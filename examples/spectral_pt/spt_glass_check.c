@@ -208,7 +208,7 @@ static int prism(void) {
             p.alive = 1u; p.sample = (uint32_t)i;
             SptRay r = {{-3, 0, 0}, 0, {1, 0, 0}, 1e30f}, sr;
             SptShadow sh;
-            float xyz[3], bands[SPT_NBANDS], rec[SPT_GR_N];
+            float xyz[3], bands[SPT_NBANDS], rec[SPT_GR_N + SPT_MED_N] = {0}; /* and the media stack */
             SptKScene k = kh.k;
             k.rec = rec;
             int v = 0;
@@ -278,7 +278,7 @@ static int vertex(void) {
                     SptRay r = {{0, inside ? -1.0f : 1.0f, 0}, 0, {dir[0], dir[1], dir[2]}, 1e30f}, sr;
                     SptHit h = {1, .25f, .25f, 0u}, miss = {0, 0, 0, SPT_NO_HIT};
                     SptShadow sh, sh2;
-                    float xyz[3] = {0}, bands[SPT_NBANDS] = {0}, rec[SPT_GR_N];
+                    float xyz[3] = {0}, bands[SPT_NBANDS] = {0}, rec[SPT_GR_N + SPT_MED_N] = {0};
                     SptKScene k = k0;
                     k.rec = rec;
                     spt_k_graph(&k, 0u, &q, &r, &h);
@@ -304,7 +304,7 @@ static int vertex(void) {
                 rel = fmax(rel, d / a);
             }
             if (thin) {
-                float rec[SPT_GR_N];
+                float rec[SPT_GR_N + SPT_MED_N] = {0};
                 SptPath pt;
                 memset(&pt, 0, sizeof pt);
                 pt.alive = 1u;

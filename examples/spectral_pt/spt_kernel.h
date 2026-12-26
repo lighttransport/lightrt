@@ -1030,7 +1030,8 @@ SPT_FN int spt_lb_draw(SptLb *b, float u, float x, float y, float z, LbV *l, flo
 
 /* ---- kernels --------------------------------------------------------------- */
 SPT_FN float *spt_med(const SptKScene *s, uint32_t i) {
-    return s->glass && s->rec ? s->rec + (size_t)s->w * s->h * SPT_GR_N + (size_t)i * SPT_MED_N : (float *)0;
+    if (!s->glass || !s->rec) return (float *)0;
+    return s->rec + (size_t)s->w * s->h * SPT_GR_N + (size_t)i * SPT_MED_N;
 }
 
 /* The index of medium k of a stack; 1 for k < 0, air. */
