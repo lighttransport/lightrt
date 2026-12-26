@@ -91,6 +91,10 @@ void spec_surface_from_rgb(SpecSurface *s, const OpenPBRParams *p) {
     l->subsurface_weight = p->subsurface;
     l->coat_weight = p->coat_weight; l->coat_roughness = p->coat_roughness; l->coat_ior = p->coat_ior;
     l->thin_walled = p->thin_walled;
+    if (p->transmission > 0.0f) { /* a film is modelled on glass only */
+        l->film_weight = p->thin_film_weight; l->film_ior = p->thin_film_ior;
+        l->film_thickness = p->thin_film_thickness;
+    }
     l->compensate = bsdf_energy_mode() >= 1;
     float c[3];
     clamp3(p->base_color, c); sp_s8_from_rgb(c, l->base_color);

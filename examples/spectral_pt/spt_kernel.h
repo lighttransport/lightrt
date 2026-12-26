@@ -579,7 +579,8 @@ enum {
     SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the first 9 fields of LbsWave */
     SPT_LB_BRUSH = SPT_LB_WAVE + 9,  /* turns from the texture's u direction to the first length */
     SPT_LB_FINE = SPT_LB_BRUSH + 1,  /* the last two fields of LbsWave */
-    SPT_LB_N = SPT_LB_FINE + 2
+    SPT_LB_FILM = SPT_LB_FINE + 2,  /* thin film on glass: weight, index, thickness in nm */
+    SPT_LB_N = SPT_LB_FILM + 3
 };
 typedef char spt_record_layout[(int)SPT_LB_N == (int)SPT_GR_BASEW ? 1 : -1]; /* the graph record continues it */
 typedef struct SptLb {
@@ -638,6 +639,8 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
         b->nm[c] = lam[c];
         b->ns[c] = ns[c];
     }
+    b->p.film_weight = t[SPT_LB_FILM]; b->p.film_ior = t[SPT_LB_FILM + 1];
+    b->p.film_thickness = t[SPT_LB_FILM + 2];
     const float *u = t + SPT_LB_WAVE;
     LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], t[SPT_LB_FINE], t[SPT_LB_FINE + 1]};
     b->w = w;
@@ -1390,7 +1393,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (!(spt_dot(ns, r->dir) < 0.0f)) for (int c = 0; c < 3; c++) ns[c] = n[c];
         if (!p->mono && (t[SPT_LB_B] != 0.0f || t[SPT_LB_B + 1] != 0.0f || t[SPT_LB_B + 2] != 0.0f ||
                          t[SPT_LB_COAT_B] != 0.0f || t[SPT_LB_COAT_B + 1] != 0.0f ||
-                         t[SPT_LB_COAT_B + 2] != 0.0f)) {
+                         t[SPT_LB_COAT_B + 2] != 0.0f ||
+                         (t[SPT_LB_FILM] > 0.0f && t[SPT_LB_FILM + 2] > 0.0f))) {
             p->mono = 1u;
             p->T[0] *= 3.0f;
             p->T[1] = p->T[2] = 0.0f;

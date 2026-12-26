@@ -485,7 +485,7 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tr
     b.p.thin_walled = false; b.p.compensate = false;
     b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
     b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
-    b.p.film_weight = 0.0; b.p.film_ior = 0.0; b.p.film_thickness = 0.0;
+    b.p.film_weight = lbf(31u); b.p.film_ior = lbf(32u); b.p.film_thickness = lbf(33u);
     b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u), lbf(29u), lbf(30u));
     b.nm = lam3; b.ns = ns;
     b.q = lbs_lane_params(b.p, lam3);
@@ -1085,7 +1085,7 @@ void shade(uint i) {
             if ((mats(mb + 23u) & SPT_GF_KD) == 0u) kd.xyz = rec3(SPT_GR_BASE);
         }
         if (!(dot(ns, rdir) < 0.0)) ns = n;
-        if (P[i].mono == 0u && (lbf3(4u) != vec3(0.0) || lbf3(13u) != vec3(0.0))) {
+        if (P[i].mono == 0u && (lbf3(4u) != vec3(0.0) || lbf3(13u) != vec3(0.0) || (lbf(31u) > 0.0 && lbf(33u) > 0.0))) {
             P[i].mono = 1u;
             T = vec4(3.0 * T.x, 0.0, 0.0, T.w);
         }

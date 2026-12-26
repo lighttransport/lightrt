@@ -38,7 +38,10 @@ CASES = {
     "thin": (PBR, dict(transmission_weight=1, specular_roughness=0.3, transmission_color="0.9, 0.7, 0.4",
                        geometry_thin_walled=True)),
     "dispersive": (PBR, dict(transmission_weight=1, specular_roughness=0, transmission_dispersion_scale=1,
-                             transmission_dispersion_abbe_number=20))}
+                             transmission_dispersion_abbe_number=20)),
+    "film": (STD, dict(transmission=1, specular_roughness=0.1, thin_film_thickness=450, thin_film_IOR=1.4)),
+    "bubble": (PBR, dict(transmission_weight=1, specular_roughness=0, specular_ior=1.0, thin_film_weight=1,
+                         thin_film_thickness=0.5, thin_film_ior=1.4, geometry_thin_walled=True))}
 
 
 def surface(name, node, inputs):

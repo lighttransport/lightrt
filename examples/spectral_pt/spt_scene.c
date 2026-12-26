@@ -214,7 +214,9 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         {"lb_wave_length_v", SPT_LB_WAVE + 7, 1, 0, 1e6f}, {"lb_coat_wave_length_v", SPT_LB_WAVE + 8, 1, 0, 1e6f},
         {"lb_wave_rotation", SPT_LB_BRUSH, 1, -1, 1},
         {"lb_wave_fine_height", SPT_LB_FINE, 1, 0, 1e6f}, {"lb_wave_fine_length", SPT_LB_FINE + 1, 1, 0, 1e6f},
-        {"lb_transmission", SPT_GR_TRANS, 1, 0, 1}, {"lb_transmission_depth", SPT_GR_TDEPTH, 1, 0, 1e30f}};
+        {"lb_transmission", SPT_GR_TRANS, 1, 0, 1}, {"lb_transmission_depth", SPT_GR_TDEPTH, 1, 0, 1e30f},
+        {"lb_thin_film_weight", SPT_LB_FILM, 1, 0, 1}, {"lb_thin_film_ior", SPT_LB_FILM + 1, 1, 1, 3},
+        {"lb_thin_film_thickness", SPT_LB_FILM + 2, 1, 0, 1e5f}}; /* nm */
     enum { NK = sizeof K / sizeof K[0] };
     float v[SPT_GR_N] = {0};
     const char *tcol = "1";
@@ -224,6 +226,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
     v[SPT_LB_ROUGH] = 0.3f; v[SPT_LB_SPEC] = 1.0f; v[SPT_LB_IOR] = 1.5f; v[SPT_LB_COAT_IOR] = 1.6f;
     v[SPT_LB_WAVE + 1] = 27.0f; v[SPT_LB_WAVE + 2] = 1000.0f; /* lightbsdf_wave_surface's defaults */
     v[SPT_LB_WAVE + 4] = 20.0f; v[SPT_LB_WAVE + 5] = 1000.0f;
+    v[SPT_LB_FILM] = 1.0f; v[SPT_LB_FILM + 1] = 1.4f;
     for (size_t i = 0; i < m->num_unknown_params; i++) {
         const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
         if (key && !strncmp(key, "map_lb_", 7)) { maps = 1; continue; }
@@ -254,6 +257,8 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
                 "lb_metalness 0 and a coat; ignored\n", d->name);
     memcpy(d->lb, v, sizeof d->lb);
     int glass = v[SPT_GR_TRANS] > 0.0f;
+    if (!glass && v[SPT_LB_FILM] > 0.0f && v[SPT_LB_FILM + 2] > 0.0f)
+        fprintf(stderr, "warning: material %s: a thin film is only on glass; ignored\n", d->name);
     if (!maps && !glass) return 1;
     spt_graph_begin(g, NULL);
     memcpy(d->rec0, v, sizeof d->rec0);
@@ -266,7 +271,8 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         snprintf(file, sizeof file, "%s", m->unknown_params[i].value ? m->unknown_params[i].value : "");
         for (size_t n = strlen(file); n && strchr(" \t\r", file[n - 1]); n--) file[n - 1] = '\0';
         int k = 0, ok = 0;
-        while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1)) k++;
+        while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1 ||
+                          (K[k].at >= SPT_LB_FILM && K[k].at < SPT_LB_N))) k++; /* a film is constant */
         if (!strcmp(key, "map_lb_normal")) ok = spt_graph_map_normal(g, file, why, sizeof why);
         else if (k < NK)
             ok = spt_graph_map(g, file, K[k].at, given >> k & 1u ? v[K[k].at] : 1.0f, K[k].lo, K[k].hi, why, sizeof why);

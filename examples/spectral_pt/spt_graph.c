@@ -1517,7 +1517,7 @@ void spt_graph_dump(const SptGraph *g, const char *name, FILE *f) {
 
 /* Inputs of the RGB surface models as LightBSDF parameters, as mtlx_eval_surface
  * and spec_surface_from_rgb read them. alt: a second name for the input. */
-enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5, THIN = -6, ABBE = -7, DISP = -8 };
+enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5, THIN = -6, ABBE = -7, DISP = -8, FILMW = -9, FILMT = -10, FILMI = -11 };
 /* slot: must be 0, emission, ignored, must be 1, 1 - roughness, thin walls, Abbe number and its scale */
 typedef struct { const char *cat, *name, *alt; int slot; float def; } SurfIn;
 static const SurfIn surf_in[] = {
@@ -1536,7 +1536,10 @@ static const SurfIn surf_in[] = {
     {"open_pbr_surface", "transmission_dispersion_abbe_number", 0, ABBE, 20},
     {"open_pbr_surface", "transmission_dispersion_scale", 0, DISP, 0},
     {"open_pbr_surface", "base_diffuse_roughness", 0, DROP, 0}, {"open_pbr_surface", "specular_color", 0, DROP, 1},
-    {"open_pbr_surface", "fuzz_weight", 0, DROP, 0}, {"open_pbr_surface", "thin_film_weight", 0, DROP, 0},
+    {"open_pbr_surface", "fuzz_weight", 0, DROP, 0},
+    {"open_pbr_surface", "thin_film_weight", 0, FILMW, 0},
+    {"open_pbr_surface", "thin_film_thickness", 0, FILMT, 0.5f},
+    {"open_pbr_surface", "thin_film_ior", 0, FILMI, 1.4f},
     BOTH("lightbsdf_surface"), {"lightbsdf_surface", "specular_roughness", 0, SPT_LB_ROUGH, 0.3f},
 #undef BOTH
 #define C "gltf_pbr"
@@ -1569,7 +1572,7 @@ static const SurfIn surf_in[] = {
     {C, "coat_IOR", "coat_ior", SPT_LB_COAT_IOR, 1.5f}, {C, "emission", 0, EMIT, 0}, {C, "opacity", 0, OPAQUE, 1},
     {C, "normal", 0, SPT_GR_NORMAL, 0}, {C, "diffuse_roughness", 0, DROP, 0}, {C, "specular_color", 0, DROP, 1},
     {C, "specular_anisotropy", 0, DROP, 0}, {C, "coat_anisotropy", 0, DROP, 0}, {C, "sheen", 0, DROP, 0},
-    {C, "thin_film_thickness", 0, DROP, 0}, {C, "thin_walled", 0, THIN, 0}};
+    {C, "thin_film_thickness", 0, FILMT, 0}, {C, "thin_film_IOR", 0, FILMI, 1.5f}, {C, "thin_walled", 0, THIN, 0}};
 #undef C
 
 static int is_col(int slot) {
@@ -1656,6 +1659,9 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     weight[0] = weight[1] = weight[2] = flt(g, 0.0f);
     float abbe = 0.0f, disp = 1.0f;
     int thin = 0;
+    /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight */
+    const int pbr = !strcmp(cat, "open_pbr_surface");
+    float filmw = pbr ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
     char dropped[256] = "";
     V emit = flt(g, gltf || usd ? 1.0f : 0.0f);
     rec[SPT_GR_BASEW] = 1.0f;
@@ -1699,10 +1705,13 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         float x = fixed ? cval(g, v)[0] : e->def;
         if (e->slot == EMIT) {
             emit = v;
-        } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP) {
+        } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot <= FILMW) {
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
             if (e->slot == THIN) thin = x != 0.0f;
             else if (e->slot == ABBE) abbe = x;
+            else if (e->slot == FILMW) filmw = x;
+            else if (e->slot == FILMT) filmt = x;
+            else if (e->slot == FILMI) filmi = x;
             else disp = x;
         } else if ((e->slot == DROP || e->slot == OPAQUE) && (!fixed || x != e->def)) {
             size_t k = strlen(dropped);
@@ -1711,7 +1720,13 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     }
     for (int k = 0; k < 3; k++) /* a layer that is absent everywhere needs no colour */
         if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
+    if (pbr) filmt *= 1000.0f;
+    if (filmw > 0.0f && filmt > 0.0f && !present(g, weight[2]))
+        fprintf(stderr, "warning: material %s: a thin film is only on glass; ignored\n", m->name);
     if (present(g, weight[2])) {
+        rec[SPT_LB_FILM] = fminf(fmaxf(filmw, 0.0f), 1.0f);
+        rec[SPT_LB_FILM + 1] = fminf(fmaxf(filmi, 1.0f), 3.0f);
+        rec[SPT_LB_FILM + 2] = fminf(fmaxf(filmt, 0.0f), 1e5f);
         g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
         put(g, rec, SPT_GR_TDEPTH, tdepth, 1);
         put(g, rec, SPT_GR_TSCAT, tscat, 1);

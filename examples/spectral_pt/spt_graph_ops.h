@@ -86,24 +86,24 @@
 #define SPT_GT_LOD 64u
 
 /* The record of a hit, in floats: the SPT_LB_* parameters, then */
-#define SPT_GR_BASEW 31u /* base_weight */
-#define SPT_GR_SSW 32u   /* subsurface_weight */
-#define SPT_GR_BASE 33u  /* colours at the path's first three wavelengths */
-#define SPT_GR_COATC 36u
-#define SPT_GR_SSC 39u
-#define SPT_GR_NORMAL 42u /* unit shading normal, on the viewer's side */
-#define SPT_GR_TRANS 45u  /* glass: transmission_weight, transmission_depth, */
-#define SPT_GR_TDEPTH 46u
-#define SPT_GR_TSCAT 47u  /* the mean of transmission_scatter, */
-#define SPT_GR_TRANSC 48u /* and transmission_color at the first three wavelengths */
-#define SPT_GR_EMIT 51u  /* emission: factors of the material's ke spectrum at the first */
-#define SPT_GR_EMITS 54u /* three wavelengths, and the strength */
-#define SPT_GR_SCALE 55u /* factor of the whole BSDF at the first three wavelengths, */
-#define SPT_GR_SCALES 58u /* and its scalar part */
-#define SPT_GR_LOBE 59u  /* SPT_LOBE_*: the hit has this lobe instead of LightBSDF, */
-#define SPT_GR_AX 60u    /* and SPT_LOBE_ANISO's GGX widths along the uv tangent and across */
-#define SPT_GR_AY 61u
-#define SPT_GR_N 62u
+#define SPT_GR_BASEW 34u /* base_weight */
+#define SPT_GR_SSW 35u   /* subsurface_weight */
+#define SPT_GR_BASE 36u  /* colours at the path's first three wavelengths */
+#define SPT_GR_COATC 39u
+#define SPT_GR_SSC 42u
+#define SPT_GR_NORMAL 45u /* unit shading normal, on the viewer's side */
+#define SPT_GR_TRANS 48u  /* glass: transmission_weight, transmission_depth, */
+#define SPT_GR_TDEPTH 49u
+#define SPT_GR_TSCAT 50u  /* the mean of transmission_scatter, */
+#define SPT_GR_TRANSC 51u /* and transmission_color at the first three wavelengths */
+#define SPT_GR_EMIT 54u  /* emission: factors of the material's ke spectrum at the first */
+#define SPT_GR_EMITS 57u /* three wavelengths, and the strength */
+#define SPT_GR_SCALE 58u /* factor of the whole BSDF at the first three wavelengths, */
+#define SPT_GR_SCALES 61u /* and its scalar part */
+#define SPT_GR_LOBE 62u  /* SPT_LOBE_*: the hit has this lobe instead of LightBSDF, */
+#define SPT_GR_AX 63u    /* and SPT_LOBE_ANISO's GGX widths along the uv tangent and across */
+#define SPT_GR_AY 64u
+#define SPT_GR_N 65u
 
 /* Lobes that LightBSDF lacks. Their colour is the base colour, their roughness SPT_LB_ROUGH. The
  * sheen lobes are divided by the albedo fits that weight them against what lies below. */
