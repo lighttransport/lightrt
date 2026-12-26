@@ -323,6 +323,7 @@ for be in cpu cuda vk; do
             python3 "$HERE/scripts/check_glass_mtlx.py" --bin "$BIN" --mtlxrender "$MTLXRENDER" \
                 "${RES[@]}" --out "$OUT/glass" --backend "$be" --jobs 4
         fi
+        python3 "$HERE/scripts/check_thin_film.py" --bin "$BIN" --out "$OUT/film" --backend "$be"
         [ "$be" = cpu ] || python3 "$HERE/scripts/check_glass_mtlx.py" --bin "$BIN" --lights --spp 64 \
             --out "$OUT/glass_lights" --backend "$be" --jobs 2
     fi

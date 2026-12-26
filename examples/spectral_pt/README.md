@@ -241,6 +241,7 @@ spectrum or map; the other parameters are constants or
 | `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
 | `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
 | `lb_thin_walled` | 0 | 1: a sheet without an inside |
+| `lb_thin_film_thickness`, `lb_thin_film_ior`, `lb_thin_film_weight` | 0, 1.4, 1 | a film on glass, thickness in nm |
 
 ```
 newmtl etched
@@ -322,6 +323,13 @@ lb_transmission_depth 0.5
 - **Use `--depth 32` or more.** The default of 8 cuts off long paths inside
   glass and darkens it.
 
+A thin film (`lb_thin_film_thickness` above 0, or the `thin_film` inputs of
+`open_pbr_surface` and `standard_surface`) replaces the glass's Fresnel
+reflectance with the Airy reflectance of a lossless film at each wavelength, so
+a film material traces one wavelength per path and is noisier. A thin wall is one
+interface, which carries the film; with `lb_ior` 1 it is the film alone, a soap
+bubble. The film's inputs are constants.
+
 Limits:
 
 - Light that a small lamp or the sun sends through *thick* glass is found only
@@ -329,8 +337,10 @@ Limits:
   them but loses light. Skies and large lights converge normally, and thin walls
   are sampled directly.
 - Nested or overlapping glass, such as a liquid in a bottle, is not handled.
-- Scattering inside glass (OpenPBR honey) only reduces the absorption, and thin
-  films (the soap bubble) lose their colours. Both print a warning.
+- Scattering inside glass (OpenPBR honey) only reduces the absorption, with a
+  warning.
+- A thin film is modelled on glass only; on a metal, a coat or an opaque surface
+  it is ignored with a warning.
 - `gltf_pbr`'s attenuation distance and dispersion are ignored with a warning.
 - Glass cannot be combined with diffraction (`lb_wave`, `lb_coat_wave`).
 - Radiance is not scaled by the squared index inside glass, so a camera or lamp
@@ -424,7 +434,7 @@ spectral_pt mesh.glb --mtlx materials.mtlx --backend vk --out image     # or mes
 
 Materials bind by name, as in `mtlxrender`. A LightBSDF surface is used as it
 is; `standard_surface`, `open_pbr_surface`, `gltf_pbr`, `disney_principled` and
-`UsdPreviewSurface` are converted to it, which drops sheen, thin film, specular
+`UsdPreviewSurface` are converted to it, which drops sheen, thin film on anything but glass, specular
 colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
@@ -498,7 +508,7 @@ may also be the output of a `nodegraph`.
 - What lies below a sheen gets 1 − albedo(view), as in MaterialX: this is not
   reciprocal. The Conty-Kulla albedo is a fit that is up to 6 % too low in the
   tested cases, so that mode can return slightly more light than arrives.
-- Ignored with a warning: thin film, diffuse roughness, sheen below another layer,
+- Ignored with a warning: thin film on anything but glass, diffuse roughness, sheen below another layer,
   anisotropic roughness of a dielectric or below a layer, the subsurface radius, the tint of a dielectric reflection, opacity.
 - Errors: more than two dielectrics over a body, more than 16 stacks, a
   multiplied BSDF on top of a layer, a coloured, translucent or hair one below it,
@@ -798,6 +808,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     tinted, rough, mixed and thin glass, 0.93 % for dispersive glass, 0.57 % for
     MaterialX's unmodified chess set (limit 1 %). With a lamp and a sun, CUDA and
     Vulkan match the CPU (rel RMSE < 1e-2).
+    Glass with a film and a soap bubble are two of the cases (0.63 and 0.60 %).
+    `scripts/check_thin_film.py`: a soap bubble under a constant sky keeps the
+    sky's mean (−0.16 %), thick glass the same mean with and without a film, and
+    a flat film's reflectance matches a computation from complex amplitudes
+    within 0.81 % per 50 nm. Thick glass without a film falls 0.53 % short of a
+    constant sky at roughness 0 and 0.36 % at 0.3.
 24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
     samples, which must be closer to a 4096-sample image with `--mipmaps` than
     without, and with 4096, where both must agree (mean within 0.1 %).

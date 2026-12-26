@@ -1662,6 +1662,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight */
     const int pbr = !strcmp(cat, "open_pbr_surface");
     float filmw = pbr ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
+    int filmvaries = 0;
     char dropped[256] = "";
     V emit = flt(g, gltf || usd ? 1.0f : 0.0f);
     rec[SPT_GR_BASEW] = 1.0f;
@@ -1706,6 +1707,12 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (e->slot == EMIT) {
             emit = v;
         } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot <= FILMW) {
+            if (!fixed && e->slot <= FILMW) { /* a film is constant: one that varies is left out */
+                size_t k = strlen(dropped);
+                snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
+                filmvaries = 1;
+                continue;
+            }
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
             if (e->slot == THIN) thin = x != 0.0f;
             else if (e->slot == ABBE) abbe = x;
@@ -1721,6 +1728,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     for (int k = 0; k < 3; k++) /* a layer that is absent everywhere needs no colour */
         if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
     if (pbr) filmt *= 1000.0f;
+    if (filmvaries) filmw = 0.0f;
     if (filmw > 0.0f && filmt > 0.0f && !present(g, weight[2]))
         fprintf(stderr, "warning: material %s: a thin film is only on glass; ignored\n", m->name);
     if (present(g, weight[2])) {

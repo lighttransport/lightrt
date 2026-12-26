@@ -158,6 +158,7 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
         [SPT_GR_BASE] = "base_color", [SPT_GR_BASE + 1] = "base_color", [SPT_GR_BASE + 2] = "base_color",
         [SPT_GR_COATC] = "coat_color", [SPT_GR_COATC + 1] = "coat_color", [SPT_GR_COATC + 2] = "coat_color",
         [SPT_GR_SSC] = "subsurface_color", [SPT_GR_SSC + 1] = "subsurface_color", [SPT_GR_SSC + 2] = "subsurface_color",
+        [SPT_LB_FILM] = "film_weight", [SPT_LB_FILM + 1] = "film_ior", [SPT_LB_FILM + 2] = "film_thickness",
         [SPT_LB_B] = "sellmeier", [SPT_LB_C] = "sellmeier", [SPT_GR_TRANS] = "transmission", [SPT_GR_TDEPTH] = "transmission_depth",
         [SPT_GR_TSCAT] = "transmission_scatter", [SPT_GR_TRANSC] = "transmission_color",
         [SPT_GR_TRANSC + 1] = "transmission_color", [SPT_GR_TRANSC + 2] = "transmission_color",
@@ -245,6 +246,12 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
                 if (p->abbe > 0.0f) lb_sellmeier_from_abbe(lb_ior(p->specular_ior), p->abbe, want + SPT_LB_B, want + SPT_LB_C);
             }
             const v3 col[4] = {p->base_color, p->coat_color, p->subsurface_color, p->transmission_color};
+            /* a film is kept on glass only, and one that is off in both has no other parameters */
+            const float *f = rec + i * SPT_GR_N + SPT_LB_FILM;
+            const int here = p->transmission > 0.0f && p->thin_film_weight > 0.0f && p->thin_film_thickness > 0.0f;
+            want[SPT_LB_FILM] = here ? p->thin_film_weight : (f[2] > 0.0f ? 0.0f : f[0]);
+            want[SPT_LB_FILM + 1] = here ? p->thin_film_ior : f[1];
+            want[SPT_LB_FILM + 2] = here ? p->thin_film_thickness : f[2];
             const uint32_t cat[4] = {SPT_GR_BASE, SPT_GR_COATC, SPT_GR_SSC, SPT_GR_TRANSC};
             for (int q = 0; q < 4; q++) {
                 float c[3] = {col[q].x, col[q].y, col[q].z}, s8[8];
