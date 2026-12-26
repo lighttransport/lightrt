@@ -1363,6 +1363,7 @@ void shade(uint i) {
             set_ray(mr, org - 2.0 * pc.eps * n, rdir, 0.0, 1e30);
             store_ray(i, mr);
             P[i].T = T;
+            P[i].mirror = mirror; // not a vertex: the path is what it was
             if (P[i].pdf_bsdf > 0.0) { // light sampling from before was blocked by this surface
                 P[i].pdf_bsdf = 0.0;
                 P[i].mirror |= VIA_MIRROR;

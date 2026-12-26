@@ -5,7 +5,9 @@ Under a constant sky: nested clear spheres return the sky; a sphere inside glass
 of its own index changes nothing; flat layers seen head on reflect the sum of
 the reflection series; a camera inside a glass sphere sees n^2 times the sky;
 clear ice in coloured water absorbs as that much less water; and water that
-overlaps into glass of higher priority is not there.
+overlaps into glass of higher priority is not there. Under a lamp with caustics,
+a hidden surface changes nothing and a camera in a water tank sees what camera
+paths alone see.
 
 usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
 """
@@ -57,6 +59,22 @@ def render(a, name, mesh, mtl, fov=35, spp=64, eye="0 0 4", target="0 0 0"):
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
 
 
+def lit(a, name, mesh, mtl, eye, target, caustics, spp):
+    """A matte floor under a lamp; the mean of the image."""
+    d = a.out
+    floor = "usemtl floor\nv -3 -1.05 -3\nv -3 -1.05 3\nv 3 -1.05 3\nv 3 -1.05 -3\nf -4 -3 -2\nf -4 -2 -1\n"
+    lamp = "usemtl lamp\nv -0.7 3 -0.7\nv 0.7 3 -0.7\nv 0.7 3 0.7\nv -0.7 3 0.7\nf -4 -3 -2\nf -4 -2 -1\n"
+    mtl += "newmtl floor\nKd 0.7 0.7 0.7\nlb_specular 0\nnewmtl lamp\nKd 0 0 0\nKe 6 6 6\n"
+    (d / f"{name}.mtl").write_text(mtl)
+    (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n{floor}{lamp}{mesh}\n")
+    (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov 40\n")
+    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / f"{name}.cam"), "--w", "32", "--h", "24",
+                    "--spp", str(spp), "--depth", "24", "--caustics", str(caustics), "--backend", a.backend,
+                    "--out", str(d / name)], check=True, capture_output=True)
+    w, h, rows = read(d / f"{name}.exr")
+    return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
+
+
 def stack(indices):
     """Reflectance head on of the interfaces between these media, incoherently added."""
     r = 0.0
@@ -100,6 +118,14 @@ def main():
     over = box("g", 1, 0.2, 0.2) + box("w", 0.9, 0.25, -0.15) + quad("black", -0.6, 3)
     mtl = glass("g", 1.5, "lb_priority 1\n") + glass("w", 1.33) + BLACK
     check("overlap", render(a, "overlap", over, mtl, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1]), 1e-2)
+    # caustics: the particles keep the media too, and a hidden surface changes nothing for them
+    rough = lambda name, ior: glass(name, ior).replace("lb_roughness 0\n", "lb_roughness 0.15\n")
+    look = ("0 1.2 4.5", "0 -0.6 0")
+    one = lit(a, "one", ball("g", 1), rough("g", 1.5), *look, 8, 128)
+    check("through", lit(a, "through", ball("g", 1) + "\n" + ball("h", 0.7), rough("g", 1.5) + rough("h", 1.5),
+                         *look, 8, 128), one, 4e-2)
+    tank = (box("w", 2, 2), rough("w", 1.33), "0 0.5 1.6", "0 -1 -0.3")
+    check("tank", lit(a, "tank_lt", *tank, 8, 128), lit(a, "tank_pt", *tank, 0, 1024), 4e-2)
     print("check_nested:", "passed" if good else "FAILED")
     return 0 if good else 1
 

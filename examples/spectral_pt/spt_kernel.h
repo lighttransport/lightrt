@@ -1699,6 +1699,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             }
             spt_set_ray(r, o2, wi, 1e30f);
             /* light sampling from before was blocked by this surface: the ray alone finds lamps and sun */
+            p->mirror = mirror; /* not a vertex: the path is what it was */
             if (p->pdf_bsdf > 0.0f) {
                 p->pdf_bsdf = 0.0f;
                 p->mirror |= SPT_VIA_MIRROR;

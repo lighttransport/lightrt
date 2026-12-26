@@ -37,7 +37,7 @@ void view_start(uint i) {
     const vec3 x = pc.hero + vec3(0.0, 1.0, 2.0) / 3.0;
     P[i].T = vec4(1.0, 1.0, 1.0, 0.0);
     P[i].lam = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)).xyzx;
-    P[i].sigma = vec4(0.0);
+    P[i].sigma = GLASS ? vec4(med_sigma(med_base(i)), 0.0) : vec4(0.0); // .w: distance so far
 }
 
 void view_insert(uint i) {
@@ -55,6 +55,7 @@ uint cdf_find(uint at, uint n, float u) {
 }
 
 void light_start(uint i) {
+    if (GLASS) REC[med_base(i)] = 0.0; // a lamp or the sun is outside all glass
     const uint pass_ = P[i].sample_;
     P[i].alive = 1u;
     P[i].depth = 0u;
@@ -134,6 +135,7 @@ uint h_mb, h_tri;
 vec3 h_n, h_ns;
 vec4 h_kd, h_lam;
 bool h_mono, h_thin, h_lobe, h_polish;
+float h_outer; // nested glass: the index on the other side, 0 = air
 
 void light_normals(vec3 dir, out vec3 n, out vec3 ns) {
     const float side = dot(h_n, dir) < 0.0 ? 1.0 : -1.0;
@@ -147,6 +149,10 @@ Lb light_view(vec3 dir, vec3 ns) {
     Lb b = lb_init(h_mb, h_mono, h_mono ? h_kd.xxx : h_kd.xyz, h_mono ? h_lam.xxx : h_lam.xyz, ns, dir, h_tri);
 #if SPT_LB == 2
     lb_glass(b, h_mono, h_thin);
+    if (h_outer > 0.0) {
+        b.q.outer_ior = h_outer;
+        b.q.film.weight = 0.0;
+    }
     if (h_lobe && REC[g_rec + SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
         lb_brush(ns, tri_du(h_tri), 0.0, b.tx, b.ty);
         b.v = lb_normalize(-vec3(dot(dir, b.tx), dot(dir, b.ty), dot(dir, ns)));
@@ -179,6 +185,18 @@ bool light_eval(vec3 dir, vec3 wi, int sharp, out vec4 f) {
     f = h_kd / PI * cs;
     return true;
 #endif
+}
+
+float light_camera() { // spt_light_camera
+    if (!GLASS) return 1.0;
+    int c = -1;
+    uint at = 0u;
+    for (int k = 0; k < int(cam_med(0)); k++) {
+        uint p = med_prio(uint(cam_med(1 + SPT_MED_W * k)));
+        if (p >= at) { c = k; at = p; }
+    }
+    float n = c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c);
+    return n * n;
 }
 
 void light_gather(vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
@@ -260,6 +278,19 @@ void light_shade(uint i) {
     const bool thick = false;
 #endif
     const bool spec = thick || (gf & SPT_GF_MIRROR) != 0u;
+    // nested glass, as the camera paths: this material's entry when leaving, and the other side
+    const bool med = GLASS && thick;
+    uint mb_med = 0u;
+    int left = -1, top = -1;
+    h_outer = 0.0;
+    if (med) {
+        mb_med = med_base(i);
+        top = int(REC[mb_med]) - 1;
+        if (back)
+            for (left = top; left >= 0 && uint(REC[mb_med + 1u + uint(SPT_MED_W * left)]) != mat(tri);) left--;
+        top = med_top(mb_med, left);
+        if (top >= 0 && !(back && left < 0)) h_outer = med_ior(mb_med, top);
+    }
     if (!view && depth == 0u && !spec && !h_polish) return;
     if (GRAPH != 0u && (gf & SPT_GF_SCALE) != 0u && (!view || spec || sharp)) {
         const uint g = i * SPT_GR_N;
@@ -298,7 +329,7 @@ void light_shade(uint i) {
         if (depth != 0u) T.xyz /= here ? end : 1.0 - end;
         if (here) {
             const float r = pc.gather * P[i].sigma.w;
-            views[i] = View(sp.p, r, -wi, 0u, T.xyz, VIEW_VALID | depth << 1 | P[i].mono, sp.ng, 0.0);
+            views[i] = View(sp.p, r, -wi, 0u, T.xyz * light_camera(), VIEW_VALID | depth << 1 | P[i].mono, sp.ng, 0.0);
             atomicMax(grid[0], floatBitsToUint(r));
             return;
         }
@@ -321,7 +352,7 @@ void light_shade(uint i) {
         const float y = 0.5 * (1.0 - dot(o, vec3(pc.up_x, pc.up_y, pc.up_z)) / (z * pc.tan_h)) * float(pc.h);
         if (z > 0.0 && x >= 0.0 && y >= 0.0 && x < float(pc.w) && y < float(pc.h) && light_eval(o, wi, 0, f)) {
             const float w = abs(dot(sp.ng, o)) / cg / d2 / (4.0 * pc.tan_w * pc.tan_h * z * z * z) * float(pc.spp) / pc.perpix;
-            S[i].L = T * f * w * vec4(exp(-sigma * dist), 1.0);
+            S[i].L = T * f * w * light_camera() * vec4(exp(-sigma * dist), 1.0);
             S[i].valid = 1u;
             S[i].light = uint(y) * pc.w + uint(x);
             set_ray(sr, org, -o, 0.0, dist * (1.0 - 1e-4));
@@ -336,6 +367,34 @@ void light_shade(uint i) {
     uint how = 1u; // 2: weight is complete
 #if SPT_LB == 2
     bool crossed = false, delta;
+    vec3 sig = vec3(0.0); // of this glass
+    float ior = 1.0;
+    if (thick) {
+        light_normals(-wi, n, ns);
+        Lb g = light_view(-wi, ns);
+        sig = glass_sigma(g.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+        if (med) {
+            uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
+            if (left >= 0 && REC[e] < 0.0) { // the camera's medium: now its colour is known
+                REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z;
+                P[i].sigma.xyz = sig;
+                T.xyz *= exp(-sig * ht);
+            }
+            ior = max(1.0, min(3.0, g.q.specular_ior));
+            // no step in the index, or inside a medium of higher priority: straight on
+            if (h_outer > 0.0 && (abs(ior - h_outer) < 1e-4 ||
+                                  med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))) {
+                if (!(back && left < 0)) med_cross(mb_med, left, mat(tri), ior, back ? vec3(0.0) : sig);
+                P[i].sigma.xyz = med_sigma(mb_med);
+                float on[8];
+                set_ray(on, sp.p - pc.eps * h_n, -wi, 0.0, 1e30);
+                store_ray(i, on);
+                P[i].T = T;
+                P[i].alive = 1u;
+                return;
+            }
+        }
+    }
     if (thick) {
         const bool smooth_ = !view && dot(h_n, h_ns) < 0.999999;
         const bool flat_ = smooth_ && rnd(i, pass_, d1, 11u) < 0.1;
@@ -359,7 +418,11 @@ void light_shade(uint i) {
             if (!lb_prepare(b.q, a, si) || !lb_prepare(b.q, le, so)) return;
             if (!view) w *= si.eta * si.eta;
             for (int j = 0; j < 3 && !view; j++) T[j] *= si.w.coat_through[j] > 0.0 ? so.w.coat_through[j] / si.w.coat_through[j] : 0.0;
-            P[i].sigma.xyz = back ? vec3(0.0) : glass_sigma(b.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+            P[i].sigma.xyz = back ? vec3(0.0) : sig;
+            if (med && !(back && left < 0)) {
+                med_cross(mb_med, left, mat(tri), ior, P[i].sigma.xyz);
+                P[i].sigma.xyz = med_sigma(mb_med);
+            }
         }
         T.xyz *= w * weight;
     } else

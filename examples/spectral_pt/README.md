@@ -330,13 +330,25 @@ a film material traces one wavelength per path and is noisier. A thin wall is on
 interface, which carries the film; with `lb_ior` 1 it is the film alone, a soap
 bubble. The film's inputs are constants.
 
+**Nested glass**, such as a liquid in a bottle or ice in water, needs no
+settings when the surfaces do not cross: each surface refracts against the
+medium around it, absorption returns to that medium behind it, and a camera may
+start inside. Where two meshes overlap, give the one that should win a higher
+priority: `lb_priority 1` in the `.mtl`, a `priority` input on
+`lightbsdf_surface`, or `--priority material=1`. The other's surfaces inside it
+are passed through. Model a filled bottle this way, with the liquid reaching
+slightly into the glass, not with two surfaces at the same place. A thin film is
+left out where glass meets glass.
+
 Limits:
 
 - Light that a small lamp or the sun sends through *thick* glass is found only
   by chance, so caustics are noisy without `--caustics` (below). `--clamp` calms
   them but loses light. Skies and large lights converge normally, and thin walls
   are sampled directly.
-- Nested or overlapping glass, such as a liquid in a bottle, is not handled.
+- Lamps and the sun must be outside all glass: particles, and the brightness a
+  camera inside glass sees, take them to be in air.
+- A path keeps four media; a fifth is not recorded.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, with a

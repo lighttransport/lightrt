@@ -97,6 +97,8 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
     p->depth = p->medium = p->mirror = p->mono = 0u;
     p->pdf_bsdf = p->cone = 0.0f;
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
+    float *md = spt_med(s, i);
+    if (md) md[0] = 0.0f; /* a lamp or the sun is outside all glass */
     sh->valid = 0u;
     float hero = s->gather > 0.0f ? s->hero : spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
@@ -214,7 +216,15 @@ typedef struct SptLHit {
     uint32_t tri;
     float n[3], ns[3], kd[SPT_NLAMBDA];
     int thin;
+    float outer; /* nested glass: the index on the other side, 0 = air */
 } SptLHit;
+
+/* A particle's weight is flux over n^2 of where it is, from the squared index at each refraction:
+ * the radiance it gives a camera inside glass needs that glass's n^2. */
+SPT_FN float spt_light_camera(const SptKScene *s) {
+    const float n = spt_med_ior(s->cam_med, spt_med_top(s, s->cam_med, -1));
+    return n * n;
+}
 
 /* What spt_k_shade_mode sets up for a viewer along dir: normals (n, ns) that face it, and the BSDF. */
 SPT_FN void spt_light_view(const SptKScene *s, const SptPath *p, const SptLHit *h, const float *dir, float *n, float *ns, SptLb *b) {
@@ -228,6 +238,10 @@ SPT_FN void spt_light_view(const SptKScene *s, const SptPath *p, const SptLHit *
     if (h->t[SPT_LB_WAVE + 7] > 0.0f || h->t[SPT_LB_WAVE + 8] > 0.0f) spt_tri_du(s, h->tri, du);
     spt_lb_init(h->t, h->g, one, k3, l3, ns, dir, du, b);
     if (h->m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE)) spt_lb_glass(b, h->g, one, h->thin);
+    if (h->outer > 0.0f) {
+        b->q.outer_ior = h->outer;
+        b->q.film.weight = 0.0f;
+    }
     if (h->lobe && h->lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
         spt_tri_du(s, h->tri, du);
         spt_lb_brush(ns, du, 0.0f, b->tx, b->ty);
@@ -327,6 +341,17 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                     : (m->g_flags & SPT_GF_GLASS) && (m->g_flags & SPT_GF_THIN);
     const int thick = !h.lobe && !h.thin && (m->g_flags & SPT_GF_GLASS) != 0;
     const int spec = thick || (m->g_flags & SPT_GF_MIRROR);
+    /* nested glass, as spt_k_shade_mode: this material's entry when leaving, and the other side */
+    float *md = thick ? spt_med(s, i) : (float *)0;
+    int left = -1, top = -1;
+    h.outer = 0.0f;
+    if (md) {
+        top = (int)md[0] - 1;
+        if (back)
+            for (left = top; left >= 0 && (uint32_t)md[1 + SPT_MED_W * left] != s->mat[tri];) left--;
+        top = spt_med_top(s, md, left);
+        if (top >= 0 && !(back && left < 0)) h.outer = spt_med_ior(md, top);
+    }
     const int polish = (m->g_flags & SPT_GF_POLISH) != 0;
     int sharp = polish && depth == 0u; /* the bounce must be by the sharp lobe of a polished surface */
     if (!view && depth == 0u && !spec && !polish) return;
@@ -355,7 +380,8 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         if (depth) for (int j = 0; j < 3; j++) p->T[j] /= here ? end : 1.0f - end;
         if (here) {
             SptView *q = &s->views[i];
-            for (int c = 0; c < 3; c++) { q->p[c] = sp.p[c]; q->dir[c] = -wi[c]; q->ng[c] = sp.ng[c]; q->T[c] = p->T[c]; }
+            const float to_camera = spt_light_camera(s);
+            for (int c = 0; c < 3; c++) { q->p[c] = sp.p[c]; q->dir[c] = -wi[c]; q->ng[c] = sp.ng[c]; q->T[c] = p->T[c] * to_camera; }
             q->r = s->gather * p->dist;
             q->info = SPT_VIEW_VALID | depth << 1 | p->mono;
             spt_umax(&s->grid[0], spt_float_uint(q->r));
@@ -383,7 +409,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
             const float w = fabsf(spt_dot(sp.ng, o)) / cg / d2 / (4.0f * s->cam.tan_w * s->cam.tan_h * z * z * z) *
                             (float)s->spp / s->perpix;
             for (int j = 0; j < SPT_NLAMBDA; j++) {
-                sh->L[j] = p->T[j] * f[j] * w;
+                sh->L[j] = p->T[j] * f[j] * w * spt_light_camera(s);
                 if (j < 3 && p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * dist);
             }
             sh->valid = 1u;
@@ -396,6 +422,35 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     float n[3], ns[3], w = 1.0f, side;
     SptLb b;
     LbSample q;
+    float ior = 1.0f, sig[3] = {0.0f, 0.0f, 0.0f}; /* of this glass */
+    if (thick) {
+        float back_dir[3];
+        for (int c = 0; c < 3; c++) back_dir[c] = -wi[c];
+        spt_light_view(s, p, &h, back_dir, n, ns, &b);
+        for (int j = 0; j < 3; j++)
+            sig[j] = spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_TSCAT]);
+        if (md) {
+            if (left >= 0 && md[3 + SPT_MED_W * left] < 0.0f) /* the camera's medium: now its colour is known */
+                for (int j = 0; j < 3; j++) {
+                    md[3 + SPT_MED_W * left + j] = sig[j];
+                    p->sigma[j] = sig[j];
+                    p->T[j] *= expf(-sig[j] * hits[i].t);
+                }
+            ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
+            /* no step in the index, or inside a medium of higher priority: straight on */
+            if (h.outer > 0.0f && (fabsf(ior - h.outer) < 1e-4f ||
+                                   spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * top]) > spt_med_prio(s, s->mat[tri]))) {
+                const float none[3] = {0.0f, 0.0f, 0.0f};
+                if (!(back && left < 0)) spt_med_cross(md, left, s->mat[tri], ior, back ? none : sig);
+                spt_med_sigma(s, md, p->sigma);
+                float on[3], to[3];
+                for (int c = 0; c < 3; c++) { on[c] = sp.p[c] - s->eps * h.n[c]; to[c] = -wi[c]; }
+                spt_set_ray(r, on, to, 1e30f);
+                p->alive = 1u;
+                return;
+            }
+        }
+    }
     const float u = spt_rnd(i, pass, d1, 13u, s->seed), x = spt_rnd(i, pass, d1, 3u, s->seed), y = spt_rnd(i, pass, d1, 4u, s->seed);
     const float v = spt_rnd(i, pass, d1, 14u, s->seed);
     if (thick) {
@@ -427,7 +482,11 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
             if (!view) w *= si.eta * si.eta;
             for (int j = 0; j < 3; j++) {
                 if (!view) p->T[j] *= si.w.coat_through[j] > 0.0f ? so.w.coat_through[j] / si.w.coat_through[j] : 0.0f;
-                p->sigma[j] = back ? 0.0f : spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_TSCAT]);
+                p->sigma[j] = back ? 0.0f : sig[j];
+            }
+            if (md && !(back && left < 0)) {
+                spt_med_cross(md, left, s->mat[tri], ior, p->sigma);
+                spt_med_sigma(s, md, p->sigma);
             }
         }
         for (int j = 0; j < 3; j++) p->T[j] *= w * q.weight[j];
