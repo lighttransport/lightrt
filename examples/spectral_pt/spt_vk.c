@@ -22,7 +22,7 @@
 #define SHADE_BINDINGS 15
 #define VOLUME_BINDINGS 17 /* those of the shading shaders, VolumeInfo and VolumeData */
 #define GRAPH_BINDINGS 9
-#define SU_HEAD 35
+#define SU_HEAD (35 + SPT_MED_N) /* the last words: the camera's media */
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -94,6 +94,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[32], &k->far, sizeof(float));
     memcpy(&hd[33], &k->cast_polish, sizeof(float));
     memcpy(&hd[34], &k->p_fire, sizeof(float));
+    memcpy(&hd[35], k->cam_med, sizeof k->cam_med);
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (nlc == 0 && i == 2) (*pu)[ou] = 0;
@@ -284,7 +285,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * sizeof(SptShadow), (VkDeviceSize)N * sizeof(SptHit),
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
         (VkDeviceSize)N * sizeof(int32_t), 4u,
-        kh->nprog ? (VkDeviceSize)N * SPT_GR_N * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u,
+        kh->nprog ? (VkDeviceSize)N * (SPT_GR_N + SPT_MED_N) * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u,
         gather ? (VkDeviceSize)N * sizeof(SptView) : 4u, gather ? (VkDeviceSize)(1u + kh->k.gridn) * 4u : 4u,
         vol ? sizeof *vinfo : 4u, vol ? (VkDeviceSize)vwords * 4u : 4u};
     /* Everything lives in device-local memory: the wavefront state is read and

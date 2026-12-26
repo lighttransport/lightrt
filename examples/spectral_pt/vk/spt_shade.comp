@@ -103,7 +103,7 @@ layout(std430, binding = 14) buffer Grid { uint grid[]; };
 
 layout(constant_id = 0) const uint GRAPH = 0u; // 1: some material has a graph program, 2: and one is glass
 #define GLASS (GRAPH == 2u)
-layout(std430, binding = 12) readonly buffer Records { float REC[]; }; // of spt_graph.comp
+layout(std430, binding = 12) buffer Records { float REC[]; }; // of spt_graph.comp, then the media stacks
 layout(constant_id = 2) const uint CAUSTIC = 0u; // the scene may have caustics to leave to the particles
 const uint VIA_MIRROR = 1u, VIA_OPEN = 2u, VIA_GLASS = 4u, VIA_CAUSTIC = 6u, VIA_PEND = 8u; // SPT_VIA_*
 #ifdef SPT_LB
@@ -275,6 +275,38 @@ void store_ray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) rays[i * 8u 
 void store_sray(uint i, float r[8]) { for (uint k = 0u; k < 8u; k++) srays[i * 8u + k] = r[k]; }
 void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
 
+// the media stacks of nested glass (spt_med and on in spt_kernel.h); only if GLASS
+uint med_base(uint i) { return pc.w * pc.h * SPT_GR_N + i * uint(SPT_MED_N); }
+float cam_med(int a) { return uintBitsToFloat(SU[35 + a]); }
+float med_ior(uint b, int k) { return k < 0 ? 1.0 : REC[b + 2u + uint(SPT_MED_W * k)]; }
+float med_scale(uint i) {
+    if (!GLASS) return 1.0;
+    uint b = med_base(i);
+    int c = int(cam_med(0)) - 1;
+    float q = (c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c)) / med_ior(b, int(REC[b]) - 1);
+    return q * q;
+}
+vec3 med_sigma(uint b) {
+    int k = int(REC[b]) - 1;
+    if (k < 0) return vec3(0.0);
+    uint e = b + 3u + uint(SPT_MED_W * k);
+    return max(vec3(REC[e], REC[e + 1u], REC[e + 2u]), 0.0);
+}
+void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, else leave entry k
+    int n = int(REC[b]);
+    if (k < 0) {
+        if (n >= SPT_MED_MAX) return;
+        uint e = b + 1u + uint(SPT_MED_W * n);
+        REC[e] = float(m);
+        REC[e + 1u] = ior;
+        REC[e + 2u] = sigma.x; REC[e + 3u] = sigma.y; REC[e + 4u] = sigma.z;
+        REC[b] = float(n + 1);
+    } else {
+        for (int a = 1 + SPT_MED_W * k; a < 1 + SPT_MED_W * (n - 1); a++) REC[b + uint(a)] = REC[b + uint(a + SPT_MED_W)];
+        REC[b] = float(n - 1);
+    }
+}
+
 void start_path(uint i) {
     uint px = i % pc.w, py = i / pc.w, pass_ = P[i].sample_;
     P[i].alive = 1u;
@@ -310,6 +342,11 @@ void start_path(uint i) {
     set_ray(r, vec3(pc.eye_x, pc.eye_y, pc.eye_z), safe_normalize(fwd + a * right + b * up),
             0.0, 1e30);
     store_ray(i, r);
+    if (GLASS) {
+        uint b = med_base(i);
+        for (int a = 0; a < SPT_MED_N; a++) REC[b + uint(a)] = cam_med(a);
+        P[i].sigma.xyz = med_sigma(b);
+    }
 }
 
 void raygen(uint i) {
@@ -908,7 +945,7 @@ void shade(uint i) {
                 wgt = pb * pb / (pb * pb + pe * pe);
             }
             vec4 L;
-            for (uint j = 0u; j < NL; j++) L[j] = wgt * T[j] * env_eval(rdir, lam[j]);
+            for (uint j = 0u; j < NL; j++) L[j] = wgt * T[j] * env_eval(rdir, lam[j]) * med_scale(i);
             if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
                 for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
             accum(i, lam, L);
@@ -918,7 +955,7 @@ void shade(uint i) {
             if (dot(ds, ds) < 2.0 * SUN_OMC) {
                 vec4 L;
                 for (uint j = 0u; j < NL; j++) {
-                    L[j] = T[j] * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]);
+                    L[j] = T[j] * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]) * med_scale(i);
                     if (CLAMP > 0.0) L[j] = min(L[j], CLAMP);
                 }
                 accum(i, lam, L);
@@ -1040,6 +1077,7 @@ void shade(uint i) {
             const uint g = i * SPT_GR_N;
             L *= vec4(vec3(REC[g + SPT_GR_EMIT], REC[g + SPT_GR_EMIT + 1u], REC[g + SPT_GR_EMIT + 2u]) * REC[g + SPT_GR_EMITS], 0.0);
         }
+        L *= med_scale(i);
         if (CLAMP > 0.0 && depth > 0u && P[i].pdf_bsdf == 0.0)
             for (uint j = 0u; j < NL; j++) L[j] = min(L[j], CLAMP);
         accum(i, lam, L);
@@ -1072,6 +1110,10 @@ void shade(uint i) {
 #else
     const bool thin = false, thick = false, inside = false;
 #endif
+    bool med = false, matched = false; // the media stack, at thick glass
+    uint mb_med = 0u;
+    int left = -1; // this material's entry, when leaving it
+    float ior = 1.0;
     const bool spec = thick || (mats(mb + 23u) & SPT_GF_MIRROR) != 0u;
     const bool polish = (mats(mb + 23u) & SPT_GF_POLISH) != 0u;
     const uint was_open = leave && !exiting && !ggx ? mirror & VIA_OPEN : 0u;
@@ -1094,6 +1136,29 @@ void shade(uint i) {
         g_alb = mats(mb + 17u);
 #if SPT_LB == 2
         lb_glass(lbs, mono, thin);
+        // the other side of this surface: the medium on top, leaving out the one being left
+        med = GLASS && !lobe && (gf & SPT_GF_GLASS) != 0u;
+        if (med) {
+            mb_med = med_base(i);
+            int top = int(REC[mb_med]) - 1;
+            if (inside)
+                for (left = top; left >= 0 && uint(REC[mb_med + 1u + uint(SPT_MED_W * left)]) != mat(tri);) left--;
+            uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
+            if (left >= 0 && REC[e] < 0.0) { // the camera's medium: now its colour is known
+                vec3 sig = glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+                REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z;
+                P[i].sigma.xyz = sig;
+                T.xyz *= exp(-sig * ht);
+            }
+            if (top == left) top--;
+            if (top >= 0 && !(inside && left < 0)) {
+                lbs.q.outer_ior = med_ior(mb_med, top);
+                lbs.q.film.weight = 0.0; // a film is modelled against air
+            }
+            ior = max(1.0, min(3.0, lbs.q.specular_ior));
+            // no step in the index: nothing to see, the path goes straight on
+            matched = lbs.q.outer_ior > 0.0 && abs(ior - lbs.q.outer_ior) < 1e-4;
+        }
         if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
             lbs.v = lb_normalize(-vec3(dot(rdir, lbs.tx), dot(rdir, lbs.ty), dot(rdir, ns)));
@@ -1234,6 +1299,7 @@ void shade(uint i) {
 #endif
     if (GLASS && S[i].valid != 0u)
         for (int j = 0; j < 3; j++) if (P[i].sigma[j] > 0.0) S[i].L[j] *= exp(-P[i].sigma[j] * sr[7]);
+    if (S[i].valid != 0u) S[i].L *= med_scale(i);
 
 #ifndef SPT_LB
     if (ggx) { // the reflected ray is already stored
@@ -1267,11 +1333,32 @@ void shade(uint i) {
                                  uint(rnd(i, pass_, d1, 15u) * 16777216.0), l, weight, lpdf, crossed, delta);
         if (inside) l.z = -l.z;
         vec3 wi = safe_normalize(l.x * lbs.tx + l.y * lbs.ty + l.z * ns);
+        if (matched) {
+            S[i].valid = 0u;
+            if (!thin) {
+                vec3 sig = inside ? vec3(0.0)
+                    : glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+                if (!(inside && left < 0)) med_cross(mb_med, left, mat(tri), ior, sig);
+                P[i].sigma.xyz = med_sigma(mb_med);
+            }
+            float mr[8];
+            set_ray(mr, org - 2.0 * pc.eps * n, rdir, 0.0, 1e30);
+            store_ray(i, mr);
+            P[i].T = T;
+            return;
+        }
         if (!ok || !(dot(wi, n) * l.z > 0.0)) { kill(i, T); return; }
         if (l.z < 0.0) {
             org -= 2.0 * pc.eps * n;
-            if (!thin && !lobe) P[i].sigma.xyz = inside ? vec3(0.0)
-                : glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+            if (!thin && !lobe) {
+                vec3 sig = inside ? vec3(0.0)
+                    : glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+                if (med && !(inside && left < 0)) {
+                    med_cross(mb_med, left, mat(tri), ior, sig);
+                    P[i].sigma.xyz = med_sigma(mb_med);
+                } else
+                    P[i].sigma.xyz = sig;
+            }
         }
         float lr[8];
         set_ray(lr, org, wi, 0.0, 1e30);

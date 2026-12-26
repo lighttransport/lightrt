@@ -151,9 +151,6 @@ typedef struct SptCamK {
 /* Nested glass: the media a path is inside, at rec[pixels * SPT_GR_N + i * SPT_MED_N]: their
  * number, then per medium its material, index and absorption at lanes 0-2 (below 0: not yet
  * known, a medium the camera started in). */
-#define SPT_MED_MAX 4
-#define SPT_MED_W 5
-#define SPT_MED_N (1 + SPT_MED_W * SPT_MED_MAX)
 
 typedef struct SptKScene {
     const float *verts;      /* 9 per triangle */

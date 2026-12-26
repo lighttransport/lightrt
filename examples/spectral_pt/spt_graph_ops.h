@@ -105,6 +105,11 @@
 #define SPT_GR_AY 64u
 #define SPT_GR_N 65u
 
+/* Nested glass: the media a path is inside (spt_med in spt_kernel.h). */
+#define SPT_MED_MAX 4
+#define SPT_MED_W 5
+#define SPT_MED_N (1 + SPT_MED_W * SPT_MED_MAX)
+
 /* Lobes that LightBSDF lacks. Their colour is the base colour, their roughness SPT_LB_ROUGH. The
  * sheen lobes are divided by the albedo fits that weight them against what lies below. */
 #define SPT_LOBE_TRANSLUCENT 1.0f /* Lambertian to the other side */
