@@ -17,6 +17,7 @@ struct LbsParams {
   float fluor_yield; vec4 ex_lo, ex_hi, em_lo, em_hi;
   LbsSkin skin; // skin.weight = 0: off
   float fluor_norm;
+  float film_weight, film_ior, film_thickness; // thin film on the glass interface, nm; 0 = off
 };
 
 void sp_s8_basis(float x, out vec4 tlo, out vec4 thi) {
@@ -41,7 +42,9 @@ float sp_sellmeier(vec3 b, vec3 c, float nm) {
   return n2 > 0.0 ? sqrt(n2) : 0.0;
 }
 float lbs_index(float scalar, vec3 b, vec3 c, float nm) { return sp_sellmeier_on(b) ? sp_sellmeier(b, c, nm) : scalar; }
-bool lbs_dispersive(LbsParams p) { return sp_sellmeier_on(p.specular_b) || sp_sellmeier_on(p.coat_b); }
+bool lbs_dispersive(LbsParams p) {
+  return sp_sellmeier_on(p.specular_b) || sp_sellmeier_on(p.coat_b) || (p.film_weight > 0.0 && p.film_thickness > 0.0);
+}
 
 // The RGB parameter block for wavelengths nm (channel i holds nm[i], or nm.x when dispersive).
 LbParams lbs_lane_params(LbsParams p, vec3 nm) {
@@ -64,7 +67,8 @@ LbParams lbs_lane_params(LbsParams p, vec3 nm) {
   return LbParams(p.base_weight, bc, p.base_metalness, p.specular_weight, p.specular_roughness,
       lbs_index(p.specular_ior, p.specular_b, p.specular_c, nm.x), p.transmission_weight, tc,
       p.transmission_depth, p.subsurface_weight, sc, p.coat_weight, cc, p.coat_roughness,
-      lbs_index(p.coat_ior, p.coat_b, p.coat_c, nm.x), p.thin_walled, p.compensate);
+      lbs_index(p.coat_ior, p.coat_b, p.coat_c, nm.x), p.thin_walled, p.compensate,
+      LbFilm(p.film_weight, p.film_ior, p.film_thickness, nm.x));
 }
 
 float lbs_absorb(LbsParams p, float nm) {

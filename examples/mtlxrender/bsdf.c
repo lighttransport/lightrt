@@ -1403,7 +1403,7 @@ static LbParams lb_from_params(const OpenPBRParams *p) {
         p->subsurface, {p->subsurface_color.x, p->subsurface_color.y, p->subsurface_color.z},
         p->coat_weight, {p->coat_color.x, p->coat_color.y, p->coat_color.z},
         p->coat_roughness, p->coat_ior, p->thin_walled,
-        g_energy_mode >= 1};
+        g_energy_mode >= 1, {0.0f, 0.0f, 0.0f, 0.0f}};
     return q;
 }
 

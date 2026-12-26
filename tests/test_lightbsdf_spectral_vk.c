@@ -13,7 +13,7 @@
 #include "lightbsdf_spectral.h"
 #include "lightbsdf_spectral_vk_test.spv.h"
 
-#define ROW 96
+#define ROW 100
 #define RES 16
 #define N 16384
 
@@ -67,6 +67,9 @@ int main(void) {
         }
         /* half of the skin rows: full coat weight, view (and for some, light) on the grazing strip
          * [1/16384, 1/32], where the coat's own certified pass reaches the skin */
+        if (i % 7 == 3) { /* a thin film on the glass */
+            p.film_weight = rnd() < 0.5f ? 1.0f : rnd(); p.film_ior = 1.0f + rnd(); p.film_thickness = 50.0f + 1000.0f * rnd();
+        }
         int coat_strip = i % 10 == 2;
         if (coat_strip) p.coat_weight = 1.0f;
         lbs_prepare(&p);
@@ -81,9 +84,9 @@ int main(void) {
         float *row = in + (size_t)i * ROW;
         memcpy(row, &p, sizeof p);
         const float tail[13] = {wo.x, wo.y, wo.z, wi.x, wi.y, wi.z, nm[0], nm[1], nm[2], r[0], r[1], r[2], r[3]};
-        _Static_assert(sizeof(LbsParams) == 81 * 4, "row layout: LbsParams is 81 words");
-        memcpy(row + 81, tail, sizeof tail);
-        memcpy(row + 94, &seed, 4);
+        _Static_assert(sizeof(LbsParams) == 84 * 4, "row layout: LbsParams is 84 words");
+        memcpy(row + 84, tail, sizeof tail);
+        memcpy(row + 97, &seed, 4);
         float *w = want + (size_t)i * RES;
         w[3] = lbs_eval(&p, wo, wi, nm, w);
         LbSample s;

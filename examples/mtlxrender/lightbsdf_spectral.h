@@ -36,6 +36,7 @@ typedef struct {
     float fluor_emission[8];            /* shape E(l), decoded to >= 0 */
     LbsSkin skin;                       /* skin.weight = 0: off */
     float fluor_norm;                   /* 1 / sum of E over the 400 one-nm cells; lbs_prepare */
+    float film_weight, film_ior, film_thickness; /* thin film on the glass interface, nm; 0 = off */
 } LbsParams;
 
 /* Call after filling the parameters and before any other lbs_ function. */
@@ -45,8 +46,10 @@ SP_FN void lbs_prepare(LbsParams *p) {
     p->fluor_norm = sum > 0.0f ? 1.0f / sum : 0.0f;
 }
 
+/* One wavelength per path: an index or a film that varies with it. */
 SP_FN int lbs_dispersive(const LbsParams *p) {
-    return sp_sellmeier_on(p->specular_b) || sp_sellmeier_on(p->coat_b);
+    return sp_sellmeier_on(p->specular_b) || sp_sellmeier_on(p->coat_b) ||
+           (p->film_weight > 0.0f && p->film_thickness > 0.0f);
 }
 /* Wavelengths carried by one call: 3 for a non-dispersive material, else 1 (nm[0]). */
 SP_FN int lbs_lanes(const LbsParams *p) { return lbs_dispersive(p) ? 1 : SP_NWL; }
@@ -67,6 +70,8 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
     q->coat_weight = p->coat_weight; q->coat_roughness = p->coat_roughness;
     q->coat_ior = lbs_index(p->coat_ior, p->coat_b, p->coat_c, nm[0]);
     q->thin_walled = p->thin_walled; q->compensate = p->compensate;
+    q->film.weight = p->film_weight; q->film.ior = p->film_ior;
+    q->film.thickness = p->film_thickness; q->film.nm = nm[0];
     float x[3], T[3][8], v[4];
     int inband[3];
     for (int i = 0; i < 3; ++i) {

@@ -485,6 +485,7 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tr
     b.p.thin_walled = false; b.p.compensate = false;
     b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
     b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
+    b.p.film_weight = 0.0; b.p.film_ior = 0.0; b.p.film_thickness = 0.0;
     b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u), lbf(29u), lbf(30u));
     b.nm = lam3; b.ns = ns;
     b.q = lbs_lane_params(b.p, lam3);

@@ -85,6 +85,9 @@ int main(void) {
         }
         /* half of the skin rows: full coat weight with the view on the grazing strip
          * [1/16384, 1/32], where the coat's own certified pass reaches the skin */
+        if (i % 7 == 3) { /* a thin film on the glass */
+            p->film_weight = rnd() < 0.5f ? 1.0f : rnd(); p->film_ior = 1.0f + rnd(); p->film_thickness = 50.0f + 1000.0f * rnd();
+        }
         int coat_strip = i % 10 == 2;
         if (coat_strip) p->coat_weight = 1.0f;
         lbs_prepare(p);

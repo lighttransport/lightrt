@@ -53,6 +53,7 @@ static void random_params(LbParams *p) {
     p->subsurface_weight = range(); p->coat_weight = range(); p->coat_roughness = range();
     p->coat_ior = 0.8f + 2.6f * rnd(); p->thin_walled = rnd() < 0.3f;
     p->compensate = 0;
+    p->film.weight = p->film.ior = p->film.thickness = p->film.nm = 0.0f;
     for (int i = 0; i < 3; ++i) {
         p->base_color[i] = range(); p->transmission_color[i] = range();
         p->subsurface_color[i] = range(); p->coat_color[i] = range();

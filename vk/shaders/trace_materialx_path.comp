@@ -412,7 +412,7 @@ void main(){
         vec3 T=normalize(abs(N.z)<0.9?cross(N,vec3(0,0,1)):cross(N,vec3(0,1,0))),B=cross(N,T);
         LbParams lp=LbParams(materials[mb+3u],vec3(materials[mb],materials[mb+1u],materials[mb+2u]),metal,
             specWeight,rough,ior,transmission,transmissionColor,transmissionDepth,subsurface,subsurfaceColor,
-            coatWeight,coatColor,coatRough,coatIor,materials[mb+51u]!=0.0,lbModel==2);
+            coatWeight,coatColor,coatRough,coatIor,materials[mb+51u]!=0.0,lbModel==2,LbFilm(0.0,0.0,0.0,0.0));
         // A graph drives the weighted base colour directly.
         if(graphs[gb]>0.0&&graphs[gb+1u]>=0.0){lp.base_color=base;lp.base_weight=1.0;}
         vec3 wo=vec3(dot(-d,T),dot(-d,B),dot(-d,N));

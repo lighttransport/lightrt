@@ -11,7 +11,7 @@ typedef struct {
     float nm[3], r[4];
     uint32_t seed;
     LbsWave w;
-} WaveRow;                      /* 106 words */
+} WaveRow;                      /* 109 words */
 static void wave_row(int i, WaveRow *o) {
     memset(o, 0, sizeof *o);
     LbsParams *p = &o->p;
