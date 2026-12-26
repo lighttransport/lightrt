@@ -42,6 +42,7 @@ typedef struct SptMaterial {
     float *tabs;            /* ntab floats: spectra of SPT_NB bins */
     size_t ncode, nconst, ntab;
     uint32_t g_flags;
+    int priority; /* nested glass: where media overlap, the higher one is there (0..255) */
     float rec0[SPT_GR_N];
 } SptMaterial;
 

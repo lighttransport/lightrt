@@ -3,8 +3,9 @@
 
 Under a constant sky: nested clear spheres return the sky; a sphere inside glass
 of its own index changes nothing; flat layers seen head on reflect the sum of
-the reflection series; a camera inside a glass sphere sees n^2 times the sky; and
-clear ice in coloured water absorbs as that much less water.
+the reflection series; a camera inside a glass sphere sees n^2 times the sky;
+clear ice in coloured water absorbs as that much less water; and water that
+overlaps into glass of higher priority is not there.
 
 usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
 """
@@ -28,9 +29,9 @@ def ball(mtl, r):
     return "\n".join(out)
 
 
-def box(mtl, half, depth):
-    """A closed box about the origin, normals out, faces toward +-z."""
-    v = [(half * (1 if i & 1 else -1), half * (1 if i & 2 else -1), depth * (1 if i & 4 else -1)) for i in range(8)]
+def box(mtl, half, depth, z=0.0):
+    """A closed box about (0, 0, z), normals out, faces toward +-z."""
+    v = [(half * (1 if i & 1 else -1), half * (1 if i & 2 else -1), z + depth * (1 if i & 4 else -1)) for i in range(8)]
     f = [(1, 3, 4, 2), (5, 6, 8, 7), (1, 2, 6, 5), (3, 7, 8, 4), (1, 5, 7, 3), (2, 4, 8, 6)]
     return f"usemtl {mtl}\n" + "".join("v %g %g %g\n" % p for p in v) + "".join(
         "f %d %d %d\nf %d %d %d\n" % (a - 9, b - 9, c - 9, a - 9, c - 9, d - 9) for a, b, c, d in f)
@@ -95,6 +96,10 @@ def main():
     thick = render(a, "ice", box("w", 1, 0.5) + box("ice", 0.9, 0.2), water, fov=3, spp=1024)
     thin = render(a, "less", box("w", 1, 0.3), water, fov=3, spp=1024)
     check("ice", thick, thin, 5e-3)
+    # water overlapping into glass: where both are, the glass of higher priority is
+    over = box("g", 1, 0.2, 0.2) + box("w", 0.9, 0.25, -0.15) + quad("black", -0.6, 3)
+    mtl = glass("g", 1.5, "lb_priority 1\n") + glass("w", 1.33) + BLACK
+    check("overlap", render(a, "overlap", over, mtl, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1]), 1e-2)
     print("check_nested:", "passed" if good else "FAILED")
     return 0 if good else 1
 

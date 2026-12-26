@@ -333,7 +333,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                 off += m->ntab;
                 d->g_off = (uint32_t)pc;
                 d->g_n = (uint32_t)m->ncode;
-                d->g_flags = m->g_flags;
+                d->g_flags = m->g_flags | (uint32_t)m->priority << 16; /* above the SPT_GF_* */
                 if (m->g_flags & SPT_GF_ANISO) d->e_off = aniso_off;
                 if (m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE)) o->k.glass = 1u;
                 pc += 4 * m->ncode;
@@ -451,6 +451,14 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
     c->tan_w = c->tan_h * (float)w / (float)h;
     host_camera_media(o);
+    int thick = 0, film = 0;
+    for (size_t i = 0; i < s->nmats; i++) {
+        const SptMatK *m = &o->mats[i];
+        if ((m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) != SPT_GF_GLASS || !m->g_n) continue;
+        thick++;
+        film |= o->tex[m->lb + SPT_LB_FILM] > 0.0f;
+    }
+    if (thick > 1 && film) fprintf(stderr, "note: a thin film is left out where its glass meets other glass\n");
     if (!host_caustics(o, s)) { spt_khost_free(o); return 0; }
     return 1;
 }

@@ -279,15 +279,30 @@ void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
 uint med_base(uint i) { return pc.w * pc.h * SPT_GR_N + i * uint(SPT_MED_N); }
 float cam_med(int a) { return uintBitsToFloat(SU[35 + a]); }
 float med_ior(uint b, int k) { return k < 0 ? 1.0 : REC[b + 2u + uint(SPT_MED_W * k)]; }
+uint med_prio(uint m) { return mats(m * 24u + 23u) >> 16; }
+int med_top(uint b, int skip) { // highest priority, then latest entered
+    int best = -1;
+    uint at = 0u;
+    for (int k = 0; k < int(REC[b]); k++) {
+        uint p = med_prio(uint(REC[b + 1u + uint(SPT_MED_W * k)]));
+        if (k != skip && p >= at) { best = k; at = p; }
+    }
+    return best;
+}
 float med_scale(uint i) {
     if (!GLASS) return 1.0;
     uint b = med_base(i);
-    int c = int(cam_med(0)) - 1;
-    float q = (c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c)) / med_ior(b, int(REC[b]) - 1);
+    int c = -1; // the camera's medium, as med_top
+    uint at = 0u;
+    for (int k = 0; k < int(cam_med(0)); k++) {
+        uint p = med_prio(uint(cam_med(1 + SPT_MED_W * k)));
+        if (p >= at) { c = k; at = p; }
+    }
+    float q = (c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c)) / med_ior(b, med_top(b, -1));
     return q * q;
 }
 vec3 med_sigma(uint b) {
-    int k = int(REC[b]) - 1;
+    int k = med_top(b, -1);
     if (k < 0) return vec3(0.0);
     uint e = b + 3u + uint(SPT_MED_W * k);
     return max(vec3(REC[e], REC[e + 1u], REC[e + 2u]), 0.0);
@@ -1150,7 +1165,7 @@ void shade(uint i) {
                 P[i].sigma.xyz = sig;
                 T.xyz *= exp(-sig * ht);
             }
-            if (top == left) top--;
+            top = med_top(mb_med, left);
             if (top >= 0 && !(inside && left < 0)) {
                 lbs.q.outer_ior = med_ior(mb_med, top);
                 lbs.q.film.weight = 0.0; // a film is modelled against air
@@ -1158,6 +1173,9 @@ void shade(uint i) {
             ior = max(1.0, min(3.0, lbs.q.specular_ior));
             // no step in the index: nothing to see, the path goes straight on
             matched = lbs.q.outer_ior > 0.0 && abs(ior - lbs.q.outer_ior) < 1e-4;
+            // nor inside a medium of higher priority: the surface is not there
+            if (lbs.q.outer_ior > 0.0 && med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))
+                matched = true;
         }
         if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
@@ -1345,6 +1363,10 @@ void shade(uint i) {
             set_ray(mr, org - 2.0 * pc.eps * n, rdir, 0.0, 1e30);
             store_ray(i, mr);
             P[i].T = T;
+            if (P[i].pdf_bsdf > 0.0) { // light sampling from before was blocked by this surface
+                P[i].pdf_bsdf = 0.0;
+                P[i].mirror |= VIA_MIRROR;
+            }
             return;
         }
         if (!ok || !(dot(wi, n) * l.z > 0.0)) { kill(i, T); return; }

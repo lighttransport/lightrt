@@ -1036,16 +1036,29 @@ SPT_FN float *spt_med(const SptKScene *s, uint32_t i) {
 /* The index of medium k of a stack; 1 for k < 0, air. */
 SPT_FN float spt_med_ior(const float *md, int k) { return k < 0 ? 1.0f : md[2 + SPT_MED_W * k]; }
 
+SPT_FN uint32_t spt_med_prio(const SptKScene *s, uint32_t mat) { return s->mats[mat].g_flags >> 16; }
+
+/* The entry, other than skip, that is there: of the highest priority, the latest entered. */
+SPT_FN int spt_med_top(const SptKScene *s, const float *md, int skip) {
+    int best = -1;
+    uint32_t at = 0u;
+    for (int k = 0; k < (int)md[0]; k++) {
+        uint32_t p = spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * k]);
+        if (k != skip && p >= at) { best = k; at = p; }
+    }
+    return best;
+}
+
 /* The radiance a path brings to the camera from the medium it is in: (n camera / n there)^2,
  * since radiance over the squared index is what a refraction preserves. */
 SPT_FN float spt_med_scale(const SptKScene *s, const float *md) {
     if (!md) return 1.0f;
-    float q = spt_med_ior(s->cam_med, (int)s->cam_med[0] - 1) / spt_med_ior(md, (int)md[0] - 1);
+    float q = spt_med_ior(s->cam_med, spt_med_top(s, s->cam_med, -1)) / spt_med_ior(md, spt_med_top(s, md, -1));
     return q * q;
 }
 
-SPT_FN void spt_med_sigma(const float *md, float sigma[3]) {
-    int k = (int)md[0] - 1;
+SPT_FN void spt_med_sigma(const SptKScene *s, const float *md, float sigma[3]) {
+    int k = spt_med_top(s, md, -1);
     for (int j = 0; j < 3; j++) sigma[j] = k < 0 ? 0.0f : fmaxf(md[3 + SPT_MED_W * k + j], 0.0f);
 }
 
@@ -1077,7 +1090,7 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     float *md = spt_med(s, i);
     if (md) {
         for (int a = 0; a < SPT_MED_N; a++) md[a] = s->cam_med[a];
-        spt_med_sigma(md, p->sigma);
+        spt_med_sigma(s, md, p->sigma);
     }
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
@@ -1469,7 +1482,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                     p->T[j] *= expf(-sig * h->t);
                 }
             }
-            if (top == left) top--;
+            top = spt_med_top(s, md, left);
             if (top >= 0 && !(inside && left < 0)) {
                 lb.q.outer_ior = spt_med_ior(md, top);
                 lb.q.film.weight = 0.0f; /* a film is modelled against air */
@@ -1478,6 +1491,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         ior = md ? fmaxf(1.0f, fminf(3.0f, lb.q.specular_ior)) : 1.0f;
         /* no step in the index: nothing to see, the path goes straight on */
         matched = md && lb.q.outer_ior > 0.0f && fabsf(ior - lb.q.outer_ior) < 1e-4f;
+        /* nor inside a medium of higher priority: the surface is not there */
+        if (md && lb.q.outer_ior > 0.0f && spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * spt_med_top(s, md, left)]) >
+                                             spt_med_prio(s, s->mat[tri]))
+            matched = 1;
         if (lobe && lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
             spt_tri_du(s, tri, du);
             spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
@@ -1678,9 +1695,14 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                     sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], s->rec[i * SPT_GR_N + SPT_GR_TDEPTH],
                                                              s->rec[i * SPT_GR_N + SPT_GR_TSCAT]);
                 if (!(inside && left < 0)) spt_med_cross(md, left, s->mat[tri], ior, sig);
-                spt_med_sigma(md, p->sigma);
+                spt_med_sigma(s, md, p->sigma);
             }
             spt_set_ray(r, o2, wi, 1e30f);
+            /* light sampling from before was blocked by this surface: the ray alone finds lamps and sun */
+            if (p->pdf_bsdf > 0.0f) {
+                p->pdf_bsdf = 0.0f;
+                p->mirror |= SPT_VIA_MIRROR;
+            }
             return;
         }
         if (!ok) { p->alive = 0u; spt_inert(r); return; }
@@ -1693,7 +1715,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                     sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
                 if (md && !(inside && left < 0)) {
                     spt_med_cross(md, left, s->mat[tri], ior, sig);
-                    spt_med_sigma(md, p->sigma);
+                    spt_med_sigma(s, md, p->sigma);
                 } else
                     for (int j = 0; j < 3; j++) p->sigma[j] = sig[j];
             }

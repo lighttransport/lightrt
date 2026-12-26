@@ -233,6 +233,12 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         if (!key || strncmp(key, "lb_", 3) != 0) continue;
         if (!strcmp(key, "lb_transmission_color") && p) { tcol = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_thin_walled") && p) { thin = atoi(p) != 0; d->has_lb = 1; continue; }
+        if (!strcmp(key, "lb_priority") && p) {
+            const int v = atoi(p);
+            d->priority = v < 0 ? 0 : v > 255 ? 255 : v;
+            d->has_lb = 1;
+            continue;
+        }
         int k = 0;
         while (k < NK && strcmp(key, K[k].key) != 0) k++;
         int ok = k < NK && p;

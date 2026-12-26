@@ -1825,6 +1825,9 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         else if (P[i].slot == THIN && is_const(g, v.id)) thin = cval(g, v)[0] != 0.0f;
         else if (!is_const(g, v.id) || cval(g, v)[0] != 0.0f) fail(g, "input '%s' is not supported", P[i].name);
     }
+    V prio = in_or(g, n, "priority", flt(g, 0.0f)); /* nested glass */
+    if (!is_const(g, prio.id)) fail(g, "input '%s' must be constant", "priority");
+    else m->priority = (int)fminf(fmaxf(cval(g, prio)[0], 0.0f), 255.0f);
     spectral_colour(g, n, "base_color", SPT_GR_BASE, 0.8f, dir);
     spectral_colour(g, n, "subsurface_color", SPT_GR_SSC, 0.8f, dir);
     spectral_colour(g, n, "coat_color", SPT_GR_COATC, 1.0f, dir);

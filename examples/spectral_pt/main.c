@@ -1084,6 +1084,8 @@ int main(int argc, char **argv) {
     }
     const char *obj = NULL, *camfile = NULL, *backend = "cpu", *outp = "spectral_pt";
     int check = 0, auto_exp = 0, caustics = 0;
+    const char *prio[64];
+    int nprio = 0;
     float gather = 2.0f;
     const char *mtlx = NULL, *envfile = NULL, *rgbref = NULL;
     VdbSpec vdb[LV_MAX];
@@ -1105,6 +1107,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--seed") && more) o.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(a, "--exposure") && more) o.exposure = (float)atof(argv[++i]);
         else if (!strcmp(a, "--mipmaps")) mipmaps = 1;
+        else if (!strcmp(a, "--priority") && more) {
+            if (nprio < 64) prio[nprio++] = argv[++i];
+            else ++i;
+        }
         else if (!strcmp(a, "--clamp") && more) o.clamp = (float)atof(argv[++i]);
         else if (!strcmp(a, "--caustics") && more) caustics = atoi(argv[++i]);
         else if (!strcmp(a, "--caustic-blur") && more) gather = (float)atof(argv[++i]);
@@ -1133,7 +1139,7 @@ int main(int argc, char **argv) {
                 "       spectral_pt [scene] --vdb volume.vdb ... [--vram-mb MB]\n"
                 "       [--backend cpu|cuda|vk|cuda-trace|vk-trace]\n"
                 "       [--w W] [--h H] [--depth D] [--seed S] [--exposure E]\n"
-                "       [--clamp V] [--caustics K] [--caustic-blur PIXELS] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
+                "       [--clamp V] [--priority material=N] [--caustics K] [--caustic-blur PIXELS] [--mipmaps] [--out prefix] [--check-uniform|--check-sunsky|--check-sss|--check-normals]\n"
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
                 "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb|--check-lobes\n"
@@ -1218,6 +1224,17 @@ int main(int argc, char **argv) {
     else if (!strcmp(backend, "cuda-trace")) rr = spt_renderer_host(spt_tracer_cuda(&scene));
     else if (!strcmp(backend, "vk-trace")) rr = spt_renderer_host(spt_tracer_vk(&scene));
     SptKHost kh;
+    for (int i = 0; i < nprio; i++) { /* --priority material=N */
+        const char *eq = strrchr(prio[i], '=');
+        int found = 0, v = eq ? atoi(eq + 1) : -1;
+        for (size_t k = 0; eq && v >= 0 && v <= 255 && k < scene.nmats; k++)
+            if (strlen(scene.mats[k].name) == (size_t)(eq - prio[i]) &&
+                !strncmp(scene.mats[k].name, prio[i], (size_t)(eq - prio[i]))) {
+                scene.mats[k].priority = v;
+                found = 1;
+            }
+        if (!found) fprintf(stderr, "warning: --priority %s: no such material, or not 0..255\n", prio[i]);
+    }
     if (!rr || !spt_khost_build(&scene, &o.cam, (uint32_t)o.w, (uint32_t)o.h, o.seed, &kh)) {
         fprintf(stderr, "backend '%s' unavailable (not built or no device)\n", backend);
         if (rr) rr->destroy(rr);
