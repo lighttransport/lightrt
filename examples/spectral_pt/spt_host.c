@@ -269,6 +269,40 @@ static void host_media(const SptKHost *o, const uint32_t *tris, size_t ntris, co
     }
 }
 
+/* The absorption spectrum of each thick glass that is the same everywhere, for paths that start
+ * inside it: its program, run here. */
+static int host_med_sigma(SptKHost *o, const uint32_t *tris, size_t n) {
+    SptKScene *k = &o->k;
+    size_t nmats = 0;
+    for (size_t t = 0; t < n; t++)
+        if (k->mat[tris[t]] >= nmats) nmats = k->mat[tris[t]] + 1u;
+    float *tex = (float *)realloc(o->tex, (o->ntex + nmats * SPT_NB) * sizeof(float));
+    if (!tex) return 0;
+    o->tex = tex;
+    k->tex = tex;
+    float *tab = tex + o->ntex;
+    for (size_t m = 0; m < nmats; m++) tab[m * SPT_NB] = -1.0f;
+    for (size_t t = 0; t < n; t++) {
+        const size_t mat = k->mat[tris[t]];
+        const SptMatK *m = &k->mats[mat];
+        float *row = tab + mat * SPT_NB;
+        if (row[0] >= 0.0f || (m->g_flags & SPT_GF_VARY) || !m->g_n) continue;
+        for (int b = 0; b < SPT_NB; b += 3) {
+            float lam[SPT_NLAMBDA], rec[SPT_GR_N];
+            SptGHit g;
+            memset(&g, 0, sizeof g);
+            for (int j = 0; j < SPT_NLAMBDA; j++) lam[j] = SPT_LAMBDA0 + 5.0f * (float)(b + j < SPT_NB ? b + j : SPT_NB - 1);
+            memcpy(rec, tex + m->lb, sizeof rec);
+            spt_g_run(k->prog + m->g_off, m->g_n, tex + m->g_const, k->texels, tex, lam, &g, rec);
+            for (int j = 0; j < 3 && b + j < SPT_NB; j++)
+                row[b + j] = spt_glass_sigma(rec[SPT_GR_TRANSC + j], rec[SPT_GR_TDEPTH], rec[SPT_GR_TSCAT]);
+        }
+    }
+    k->med_sig = (uint32_t)o->ntex;
+    o->ntex += nmats * SPT_NB;
+    return 1;
+}
+
 /* The media of the camera and, for the particles, of each lamp triangle. */
 static int host_nested(SptKHost *o) {
     SptKScene *k = &o->k;
@@ -304,6 +338,7 @@ static int host_nested(SptKHost *o) {
         } else
             ok = 0;
     }
+    if (ok && (k->cam_med[0] > 0.0f || any)) ok = host_med_sigma(o, tris, n);
     free(lamps);
     free(tris);
     return ok;

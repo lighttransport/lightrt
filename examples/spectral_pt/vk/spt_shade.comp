@@ -279,6 +279,7 @@ void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
 uint med_base(uint i) { return pc.w * pc.h * SPT_GR_N + i * uint(SPT_MED_N); }
 float cam_med(int a) { return uintBitsToFloat(SU[35 + a]); }
 #define LAMP_MED SU[35 + SPT_MED_N] // SptKScene.lamp_med
+#define MED_SIG SU[36 + SPT_MED_N]  // SptKScene.med_sig
 float med_ior(uint b, int k) { return k < 0 ? 1.0 : REC[b + 2u + uint(SPT_MED_W * k)]; }
 uint med_prio(uint m) { return mats(m * 24u + 23u) >> 16; }
 int med_top(uint b, int skip) { // highest priority, then latest entered
@@ -326,6 +327,19 @@ void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, 
     }
 }
 
+// what the media of record b absorb at these wavelengths, as spt_med_begin; 81u is SPT_NB
+void med_resolve(uint b, vec3 lam) {
+    for (int k = 0; MED_SIG != 0u && k < int(REC[b]); k++) {
+        uint e = b + 1u + uint(SPT_MED_W * k), row = MED_SIG + uint(REC[e]) * 81u;
+        if (!(REC[e + 2u] < 0.0) || tex(row) < 0.0) continue;
+        for (uint j = 0u; j < 3u; j++) {
+            float x = clamp((lam[j] - LAMBDA0) / 5.0, 0.0, 80.0);
+            uint at = min(uint(x), 79u);
+            REC[e + 2u + j] = tex(row + at) + (tex(row + at + 1u) - tex(row + at)) * (x - float(at));
+        }
+    }
+}
+
 void start_path(uint i) {
     uint px = i % pc.w, py = i / pc.w, pass_ = P[i].sample_;
     P[i].alive = 1u;
@@ -364,6 +378,7 @@ void start_path(uint i) {
     if (GLASS) {
         uint b = med_base(i);
         for (int a = 0; a < SPT_MED_NOTE; a++) REC[b + uint(a)] = cam_med(a);
+        med_resolve(b, P[i].lam.xyz);
         P[i].sigma.xyz = med_sigma(b);
     }
 }

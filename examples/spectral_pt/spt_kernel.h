@@ -206,6 +206,7 @@ typedef struct SptKScene {
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph, then the media stacks */
     float cam_med[SPT_MED_N]; /* the media the camera is in, laid out as a path's */
+    uint32_t med_sig; /* tex offset, 0 = none: per material SPT_NB absorptions over the range, -1 first if not known */
     uint32_t lamp_med;        /* per lamp triangle the media it is in, at tex[lamp_med]; 0 = all in air */
     const VdbVolumes *vol;  /* spt_volume.h, null if there are none */
     SptCamK cam;
@@ -1083,6 +1084,23 @@ SPT_FN void spt_med_cross(float *md, int k, uint32_t mat, float ior, const float
     }
 }
 
+/* The media of src, which the camera or a lamp is in, for a path of wavelengths lam: what each
+ * absorbs, where the material is the same everywhere. A path learns the others at their glass. */
+SPT_FN void spt_med_begin(const SptKScene *s, float *md, const float *src, const float *lam, float sigma[3]) {
+    for (int a = 0; a < SPT_MED_NOTE; a++) md[a] = src[a];
+    for (int k = 0; s->med_sig && k < (int)md[0]; k++) {
+        float *e = md + 1 + SPT_MED_W * k;
+        const float *row = s->tex + s->med_sig + (size_t)e[0] * SPT_NB;
+        if (!(e[2] < 0.0f) || row[0] < 0.0f) continue;
+        for (int j = 0; j < 3; j++) {
+            float x = fminf(fmaxf((lam[j] - SPT_LAMBDA0) / 5.0f, 0.0f), (float)(SPT_NB - 1));
+            int at = (int)x < SPT_NB - 2 ? (int)x : SPT_NB - 2;
+            e[2 + j] = row[at] + (row[at + 1] - row[at]) * (x - (float)at);
+        }
+    }
+    spt_med_sigma(s, md, sigma);
+}
+
 /* The path goes through the surface: in, or out of entry left. Leaving a medium that was never
  * recorded changes nothing. The model's `cross`. */
 SPT_FN void spt_med_pass(float *md, int inside, int left, uint32_t mat, float ior, const float sigma[3]) {
@@ -1124,11 +1142,6 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     p->cone = 0.0f;
     p->mirror = p->mono = 0u;
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
-    float *md = spt_med(s, i);
-    if (md) {
-        for (int a = 0; a < SPT_MED_NOTE; a++) md[a] = s->cam_med[a];
-        spt_med_sigma(s, md, p->sigma);
-    }
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
         p->T[j] = 1.0f;
@@ -1144,6 +1157,8 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
         p->T[3] = 0.0f;
         p->lam[3] = p->lam[0];
     }
+    float *md = spt_med(s, i);
+    if (md) spt_med_begin(s, md, s->cam_med, p->lam, p->sigma);
     float sx = ((float)px + spt_rnd(i, pass, 0u, 1u, s->seed)) / (float)s->w;
     float sy = ((float)py + spt_rnd(i, pass, 0u, 2u, s->seed)) / (float)s->h;
     float a = (2.0f * sx - 1.0f) * s->cam.tan_w, b = (1.0f - 2.0f * sy) * s->cam.tan_h;

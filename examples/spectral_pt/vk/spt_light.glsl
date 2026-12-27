@@ -37,6 +37,10 @@ void view_start(uint i) {
     const vec3 x = pc.hero + vec3(0.0, 1.0, 2.0) / 3.0;
     P[i].T = vec4(1.0, 1.0, 1.0, 0.0);
     P[i].lam = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)).xyzx;
+    if (GLASS) { // start_path filled the media for other wavelengths
+        for (int a = 0; a < SPT_MED_NOTE; a++) REC[med_base(i) + uint(a)] = cam_med(a);
+        med_resolve(med_base(i), P[i].lam.xyz);
+    }
     P[i].sigma = GLASS ? vec4(med_sigma(med_base(i)), 0.0) : vec4(0.0); // .w: distance so far
 }
 
@@ -110,6 +114,7 @@ void light_start(uint i) {
         if (GLASS && LAMP_MED != 0u) { // a lamp inside glass: its media, and its weight is flux over n^2 there
             const uint mb_ = med_base(i), in_ = LAMP_MED + li * uint(SPT_MED_N);
             for (int a = 0; a < SPT_MED_NOTE; a++) REC[mb_ + uint(a)] = tex(in_ + uint(a));
+            med_resolve(mb_, lam.xyz);
             const float n = med_ior(mb_, med_top(mb_, -1));
             T.xyz /= n * n;
             P[i].sigma.xyz = med_sigma(mb_);

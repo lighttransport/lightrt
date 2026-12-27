@@ -1439,6 +1439,23 @@ int spt_graph_finish(SptGraph *g, SptMaterial *m, char *err, size_t errlen) {
         for (int k = 0; k < v->nsrc; k++)
             if (v->src[k] >= 0 && g->v[v->src[k]].last < 0) g->v[v->src[k]].last = i;
     }
+    /* does the absorption depend on the hit? From geometry or a texture to the three outputs */
+    unsigned char *vary = (unsigned char *)calloc((size_t)g->nv + 1, 1);
+    for (int i = 0; i < g->nv; i++) {
+        const Val *v = &g->v[i];
+        int w = v->op == SPT_G_GEOM || v->op == SPT_G_TEX || v->op == SPT_G_TEXS;
+        for (int k = 0; k < v->nsrc; k++) w |= v->src[k] >= 0 && vary && vary[v->src[k]];
+        if (vary) vary[i] = (unsigned char)w;
+        if (!w && vary) continue;
+        const int at = v->op == SPT_G_OUT ? (int)v->imm
+                     : v->op == SPT_G_OUTRGB || v->op == SPT_G_OUTS8 ? (int)v->ext : -1;
+        const int n = v->op == SPT_G_OUT ? (int)v->ext : 3;
+        if (at >= 0 && ((at < (int)SPT_GR_TRANSC + 3 && at + n > (int)SPT_GR_TRANSC) ||
+                        (at <= (int)SPT_GR_TDEPTH && at + n > (int)SPT_GR_TDEPTH) ||
+                        (at <= (int)SPT_GR_TSCAT && at + n > (int)SPT_GR_TSCAT)))
+            g->flags |= SPT_GF_VARY;
+    }
+    free(vary);
     g->code = (uint32_t *)malloc((size_t)(used + 1) * 16);
     g->ncode = 0;
     uint32_t busy = 0u;

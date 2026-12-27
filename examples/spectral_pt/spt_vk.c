@@ -22,7 +22,7 @@
 #define SHADE_BINDINGS 15
 #define VOLUME_BINDINGS 17 /* those of the shading shaders, VolumeInfo and VolumeData */
 #define GRAPH_BINDINGS 9
-#define SU_HEAD (36 + SPT_MED_N) /* the last words: the camera's media, the lamps' media offset */
+#define SU_HEAD (37 + SPT_MED_N) /* the last words: the camera's media, the lamps' media and absorption offsets */
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -96,6 +96,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[34], &k->p_fire, sizeof(float));
     memcpy(&hd[35], k->cam_med, sizeof k->cam_med);
     hd[35 + SPT_MED_N] = k->lamp_med;
+    hd[36 + SPT_MED_N] = k->med_sig;
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (nlc == 0 && i == 2) (*pu)[ou] = 0;

@@ -8,7 +8,8 @@ clear ice in coloured water absorbs as that much less water; and water that
 overlaps into glass of higher priority is not there. Under a lamp with caustics,
 crossing meshes of one priority are reported and others are not; a hidden
 surface changes nothing and a camera in a water tank sees what camera
-paths alone see; a lamp inside glass lights the floor as camera paths say, and is
+paths alone see; a lamp inside glass lights the floor as camera paths say, a camera in tinted
+glass sees through what it should, a sun outside lights a room in glass, and a lamp is
 seen through one face at (1 - R) / n^2; and what a render leaves out it says.
 
 usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
@@ -71,7 +72,7 @@ def render(a, name, mesh, mtl, fov=35, spp=64, eye="0 0 4", target="0 0 0"):
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
 
 
-def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True):
+def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True, env=None):
     """A matte floor under a lamp (if room); the mean of the image."""
     d = a.out
     floor = "usemtl floor\nv -3 -1.05 -3\nv -3 -1.05 3\nv 3 -1.05 3\nv 3 -1.05 -3\nf -4 -3 -2\nf -4 -2 -1\n"
@@ -82,7 +83,7 @@ def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True):
     (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov 40\n")
     done = subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / f"{name}.cam"), "--w", "32", "--h", "24",
                     "--spp", str(spp), "--depth", "24", "--caustics", str(caustics), "--backend", a.backend,
-                    "--out", str(d / name)], check=True, capture_output=True, text=True)
+                    "--out", str(d / name)] + (["--env", str(env)] if env else []), check=True, capture_output=True, text=True)
     a.log = done.stderr
     w, h, rows = read(d / f"{name}.exr")
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
@@ -149,6 +150,29 @@ def main():
     tinted = housing[1].replace("newmtl glow", "lb_transmission_color 0.3 0.8 0.5\nlb_transmission_depth 0.5\nnewmtl glow")
     check("tinted", lit(a, "tint_lt", housing[0], tinted, *housing[2:], 16, 256),
           lit(a, "tint_pt", housing[0], tinted, *housing[2:], 0, 4096), 4e-2)
+    # a clear flat bead of the same index well under the lamp, inside the tinted glass: particles meet it before
+    # any surface of the tinted one, and have to know its colour from the start
+    dark = tinted.replace("lb_transmission_depth 0.5", "lb_transmission_depth 0.2")
+    flat = "\n".join("v {} {:.6f} {}".format(t[1], 0.15 * float(t[2]) + 0.66, t[3]) if t[:1] == ["v"] else " ".join(t)
+                     for t in (line.split() for line in ball("h", 0.34).split("\n")))
+    bead = (flat + "\n" + housing[0], dark + rough("h", 1.5), *housing[2:])
+    check("bead", lit(a, "bead_lt", *bead, 16, 256), lit(a, "bead_pt", *bead, 0, 4096), 4e-2)
+    # the camera and a lamp in the same tinted glass: one unit of it halves the lamp at distance one
+    near = ("usemtl glow\nv -0.5 -0.5 0\nv 0.5 -0.5 0\nv 0.5 0.5 0\nv -0.5 0.5 0\nf -4 -3 -2\nf -4 -2 -1\n"
+            + box("g", 2, 2))
+    ke1 = "newmtl glow\nKd 0 0 0\nKe 6 6 6\n"
+    half = "lb_transmission_color 0.5 0.5 0.5\nlb_transmission_depth 1\n"
+    through = lambda name, extra: render(a, name, near, glass("g", 1.5, extra) + ke1, fov=3, spp=256, eye="0 0 1")
+    check("immersed", through("in_tint", half), 0.5 * through("in_clear", ""), 1e-2)
+    # the sun is outside all glass: it enters a closed box with the camera and the floor in it
+    (a.out / "sun.env").write_text("sun_constant 380 400 8 8\nsun_dir 0.3 1 0.2\nsun_half_angle 0.3\n")
+    room = ("usemtl white\nv -1.5 -1 -1.5\nv -1.5 -1 1.5\nv 1.5 -1 1.5\nv 1.5 -1 -1.5\nf -4 -3 -2\nf -4 -2 -1\n"
+            + box("g", 2, 2))
+    sunny = (room, glass("g", 1.5, "lb_transmission_color 0.6 0.8 0.7\nlb_transmission_depth 2\n")
+             + "newmtl white\nKd 0.7 0.7 0.7\nlb_specular 0\n", "0 0.5 1.6", "0 -1 -0.3")
+    sun = dict(room=False, env=a.out / "sun.env")
+    # (the sun's particles are noisy here: 256 of them per pixel give about 1.5 %)
+    check("sunlit", lit(a, "sun_lt", *sunny, 256, 256, **sun), lit(a, "sun_pt", *sunny, 0, 4096, **sun), 4e-2)
     # head on, a lamp under one face of glass is (1 - R) / n^2 of the bare lamp
     glow = "usemtl glow\nv -3 -3 0\nv 3 -3 0\nv 3 3 0\nv -3 3 0\nf -4 -3 -2\nf -4 -2 -1\n"  # fills the frame
     seen = ("0 0 4", "0 0 0", 0, 4096, False)

@@ -152,10 +152,9 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
             p->T[j] *= w * spt_tex(s->tex, lm->ke_off, lm->ke_w, lm->ke_h, x.uv[0], x.uv[1], p->lam[j]);
         if (s->lamp_med && md) { /* a lamp inside glass: its media, and its weight is flux over n^2 there */
             const float *in = s->tex + s->lamp_med + (size_t)li * SPT_MED_N;
-            for (int a = 0; a < SPT_MED_NOTE; a++) md[a] = in[a];
+            spt_med_begin(s, md, in, p->lam, p->sigma);
             const float n = spt_med_ior(md, spt_med_top(s, md, -1));
             for (int j = 0; j < 3; j++) p->T[j] /= n * n;
-            spt_med_sigma(s, md, p->sigma);
         }
     }
     spt_set_ray(r, o, d, 1e30f);
@@ -201,6 +200,8 @@ SPT_FN void spt_k_view_start(const SptKScene *s, uint32_t i, SptPath *P, SptRay 
         p->T[j] = j < 3 ? 1.0f : 0.0f; /* the particle has the weight of its wavelengths */
         p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
     }
+    float *md = spt_med(s, i);
+    if (md) spt_med_begin(s, md, s->cam_med, p->lam, p->sigma); /* for these wavelengths */
 }
 
 SPT_FN uint32_t spt_grid_slot(const SptKScene *s, const int32_t *c) {

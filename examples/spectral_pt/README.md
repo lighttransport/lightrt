@@ -351,9 +351,14 @@ Limits:
   around it, or open air. The sun and the sky are outside all glass.
 - A path keeps four media; a fifth is left out, and the render says in how many
   pixels that happened.
-- A lamp inside a solid tinted glass is absorbed correctly; with a matte object
-  between the lamp and the tinted surface, particles miss the absorption on the
-  way to it.
+- A camera or lamp inside tinted glass has that glass's absorption from the
+  start of the path when its colour, depth and scattering are the same
+  everywhere. When a texture or the position drives them, a path learns the
+  colour at the first surface of that glass it meets, and what it met before is
+  not absorbed.
+- The camera's and lamps' media are found by a ray cast, so glass meshes must be
+  closed with normals outward; an open or inside-out mesh puts the far side "in
+  glass", and particles and camera paths then disagree.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, with a
