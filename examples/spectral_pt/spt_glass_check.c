@@ -5,7 +5,9 @@
  *   vertex    one vertex under a varying sky: light sampling plus bounce
  *             against bounce rays alone, and thin glass, both sides, against
  *             direct integration
- * Furnace and plate run on any backend; the others call the kernel on the CPU. */
+ *   media     the nested-glass media stack against the Lean model's sequences
+ * Furnace and plate run on any backend, media on CPU and CUDA; the others call
+ * the kernel on the CPU. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +16,7 @@
 #include "../mtlxrender/dispersion.h"
 #include "spt_graph_build.h"
 #include "spt_kernel.h"
+#include "spt_media_check.h"
 #include "spt_mtlx.h"
 
 #define PI_D 3.14159265358979323846
@@ -357,11 +360,41 @@ static int vertex(void) {
 }
 
 /* part: furnace, plate, prism or vertex; NULL for all */
+static const SptMedEv med_ev[] = {
+#define MED_EV(mat, inside, sent, left, outer, through, stack, top) {mat, inside, sent, left, outer, through, stack, top},
+#include "generated/nested_media.inc"
+#undef MED_EV
+};
+static const SptMedSeq med_seq[] = {
+#define MED_SEQ(first, count, p0, p1, p2) {first, count, {p0, p1, p2}},
+#include "generated/nested_media.inc"
+#undef MED_SEQ
+};
+#ifdef SPT_HAVE_CUDA
+int spt_cuda_check_media(const SptMedSeq *seq, int nseq, const SptMedEv *ev, int nev);
+#endif
+
+static int media(const char *backend) {
+    const int nseq = (int)(sizeof med_seq / sizeof med_seq[0]), nev = (int)(sizeof med_ev / sizeof med_ev[0]);
+    int bad = 0;
+    if (!strcmp(backend, "cpu"))
+        for (int i = 0; i < nseq; i++) bad += spt_med_replay(&med_seq[i], med_ev);
+#ifdef SPT_HAVE_CUDA
+    else if (!strcmp(backend, "cuda"))
+        bad = spt_cuda_check_media(med_seq, nseq, med_ev, nev);
+#endif
+    else
+        return 1; /* the GLSL copy is not replayed */
+    printf("media (%s): %d of %d events differ from the model\n", backend, bad, nev);
+    return bad == 0;
+}
+
 int spt_check_glass(const char *backend, const char *part) {
     const int cpu = !strcmp(backend, "cpu"), all = !part;
     int ok = 1;
     if (all || !strcmp(part, "furnace")) ok &= furnace(backend);
     if (all || !strcmp(part, "plate")) ok &= plate(backend);
+    if (all ? strcmp(backend, "vk") != 0 : !strcmp(part, "media")) ok &= media(backend);
     if (cpu && (all || !strcmp(part, "prism"))) ok &= prism();
     if (cpu && (all || !strcmp(part, "vertex"))) ok &= vertex();
     printf("check-glass (%s): %s\n", backend, ok ? "passed" : "FAILED");

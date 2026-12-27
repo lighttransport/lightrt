@@ -1082,6 +1082,35 @@ SPT_FN void spt_med_cross(float *md, int k, uint32_t mat, float ior, const float
         md[0] = (float)(n - 1);
     }
 }
+
+/* The path goes through the surface: in, or out of entry left. Leaving a medium that was never
+ * recorded changes nothing. The model's `cross`. */
+SPT_FN void spt_med_pass(float *md, int inside, int left, uint32_t mat, float ior, const float sigma[3]) {
+    if (!(inside && left < 0)) spt_med_cross(md, left, mat, ior, sigma);
+}
+
+/* A surface of nested glass of material mat and index ior, met from inside or not: the entry
+ * being left (-1 none), the entry on the other side (-1 air), its index (0: against air, as a
+ * lone surface), and whether the path goes straight through: no step in the index, or a medium
+ * of higher priority on the other side, so that the surface is not there. The Lean model of
+ * this is `surface` in materialx-conformance's NestedMedia.lean; spt_media_check replays it. */
+typedef struct SptMedSurf {
+    int left, top, through;
+    float outer;
+} SptMedSurf;
+
+SPT_FN SptMedSurf spt_med_surface(const SptKScene *s, const float *md, uint32_t mat, int inside, float ior) {
+    SptMedSurf f = {-1, -1, 0, 0.0f};
+    if (inside)
+        for (f.left = (int)md[0] - 1; f.left >= 0 && (uint32_t)md[1 + SPT_MED_W * f.left] != mat;) f.left--;
+    f.top = spt_med_top(s, md, f.left);
+    if (f.top >= 0 && !(inside && f.left < 0)) {
+        f.outer = spt_med_ior(md, f.top);
+        f.through = fabsf(ior - f.outer) < 1e-4f ||
+                    spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * f.top]) > spt_med_prio(s, mat);
+    }
+    return f;
+}
 /* Starts the path of sample p->sample of pixel i. */
 SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r) {
     uint32_t px = i % s->w, py = i / s->w, pass = p->sample;
@@ -1475,10 +1504,10 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (glass) spt_lb_glass(&lb, g, p->mono != 0u, thin);
         /* the other side of this surface: the medium on top, leaving out the one being left */
         md = glass && !lobe && (m->g_flags & SPT_GF_GLASS) ? spt_med(s, i) : (float *)0;
+        ior = md ? fmaxf(1.0f, fminf(3.0f, lb.q.specular_ior)) : 1.0f;
         if (md) {
-            int top = (int)md[0] - 1;
-            if (inside)
-                for (left = top; left >= 0 && (uint32_t)md[1 + SPT_MED_W * left] != s->mat[tri];) left--;
+            const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], inside, ior);
+            left = f.left;
             if (left >= 0 && md[3 + SPT_MED_W * left] < 0.0f) { /* the camera's medium: now its colour is known */
                 for (int j = 0; j < 3; j++) {
                     float sig = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
@@ -1487,20 +1516,13 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                     p->T[j] *= expf(-sig * h->t);
                 }
             }
-            top = spt_med_top(s, md, left);
-            if (top >= 0 && !(inside && left < 0)) {
-                lb.q.outer_ior = spt_med_ior(md, top);
+            if (f.outer > 0.0f) {
+                lb.q.outer_ior = f.outer;
                 if (lb.q.film.weight > 0.0f) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_FILM);
                 lb.q.film.weight = 0.0f; /* a film is modelled against air */
             }
+            matched = f.through;
         }
-        ior = md ? fmaxf(1.0f, fminf(3.0f, lb.q.specular_ior)) : 1.0f;
-        /* no step in the index: nothing to see, the path goes straight on */
-        matched = md && lb.q.outer_ior > 0.0f && fabsf(ior - lb.q.outer_ior) < 1e-4f;
-        /* nor inside a medium of higher priority: the surface is not there */
-        if (md && lb.q.outer_ior > 0.0f && spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * spt_med_top(s, md, left)]) >
-                                             spt_med_prio(s, s->mat[tri]))
-            matched = 1;
         if (lobe && lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
             spt_tri_du(s, tri, du);
             spt_lb_brush(ns, du, 0.0f, lb.tx, lb.ty);
@@ -1700,7 +1722,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                 for (int j = 0; j < 3; j++)
                     sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], s->rec[i * SPT_GR_N + SPT_GR_TDEPTH],
                                                              s->rec[i * SPT_GR_N + SPT_GR_TSCAT]);
-                if (!(inside && left < 0)) spt_med_cross(md, left, s->mat[tri], ior, sig);
+                spt_med_pass(md, inside, left, s->mat[tri], ior, sig);
                 spt_med_sigma(s, md, p->sigma);
             }
             spt_set_ray(r, o2, wi, 1e30f);
@@ -1721,7 +1743,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                 for (int j = 0; j < 3; j++)
                     sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
                 if (md && !(inside && left < 0)) {
-                    spt_med_cross(md, left, s->mat[tri], ior, sig);
+                    spt_med_pass(md, inside, left, s->mat[tri], ior, sig);
                     spt_med_sigma(s, md, p->sigma);
                 } else
                     for (int j = 0; j < 3; j++) p->sigma[j] = sig[j];

@@ -350,14 +350,12 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     const int spec = thick || (m->g_flags & SPT_GF_MIRROR);
     /* nested glass, as spt_k_shade_mode: this material's entry when leaving, and the other side */
     float *md = thick ? spt_med(s, i) : (float *)0;
-    int left = -1, top = -1;
+    int left = -1;
     h.outer = 0.0f;
-    if (md) {
-        top = (int)md[0] - 1;
-        if (back)
-            for (left = top; left >= 0 && (uint32_t)md[1 + SPT_MED_W * left] != s->mat[tri];) left--;
-        top = spt_med_top(s, md, left);
-        if (top >= 0 && !(back && left < 0)) h.outer = spt_med_ior(md, top);
+    if (md) { /* the index does not bear on left and outer */
+        const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], back, 1.0f);
+        left = f.left;
+        h.outer = f.outer;
     }
     const int polish = (m->g_flags & SPT_GF_POLISH) != 0;
     int sharp = polish && depth == 0u; /* the bounce must be by the sharp lobe of a polished surface */
@@ -445,10 +443,9 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                 }
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
             /* no step in the index, or inside a medium of higher priority: straight on */
-            if (h.outer > 0.0f && (fabsf(ior - h.outer) < 1e-4f ||
-                                   spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * top]) > spt_med_prio(s, s->mat[tri]))) {
+            if (md && spt_med_surface(s, md, s->mat[tri], back, ior).through) {
                 const float none[3] = {0.0f, 0.0f, 0.0f};
-                if (!(back && left < 0)) spt_med_cross(md, left, s->mat[tri], ior, back ? none : sig);
+                spt_med_pass(md, back, left, s->mat[tri], ior, back ? none : sig);
                 spt_med_sigma(s, md, p->sigma);
                 float on[3], to[3];
                 for (int c = 0; c < 3; c++) { on[c] = sp.p[c] - s->eps * h.n[c]; to[c] = -wi[c]; }
@@ -492,7 +489,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                 p->sigma[j] = back ? 0.0f : sig[j];
             }
             if (md && !(back && left < 0)) {
-                spt_med_cross(md, left, s->mat[tri], ior, p->sigma);
+                spt_med_pass(md, back, left, s->mat[tri], ior, p->sigma);
                 spt_med_sigma(s, md, p->sigma);
             }
         }
