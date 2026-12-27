@@ -22,7 +22,7 @@
 #define SHADE_BINDINGS 15
 #define VOLUME_BINDINGS 17 /* those of the shading shaders, VolumeInfo and VolumeData */
 #define GRAPH_BINDINGS 9
-#define SU_HEAD (35 + SPT_MED_N) /* the last words: the camera's media */
+#define SU_HEAD (36 + SPT_MED_N) /* the last words: the camera's media, the lamps' media offset */
 
 typedef struct ShadePush {
     uint32_t mode, spp, max_depth, w, h, seed, nlights, write_pm;
@@ -95,6 +95,7 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     memcpy(&hd[33], &k->cast_polish, sizeof(float));
     memcpy(&hd[34], &k->p_fire, sizeof(float));
     memcpy(&hd[35], k->cam_med, sizeof k->cam_med);
+    hd[35 + SPT_MED_N] = k->lamp_med;
     for (int i = 0; i < 4; i++) {
         (*pu)[i == 3 ? 26 : 7 + i] = (uint32_t)ou;
         if (nlc == 0 && i == 2) (*pu)[ou] = 0;
@@ -312,6 +313,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
             vkCmdFillBuffer(cb, b[B_XYZ].buf, 0, VK_WHOLE_SIZE, 0u);
             vkCmdFillBuffer(cb, b[B_BANDS].buf, 0, VK_WHOLE_SIZE, 0u);
             vkCmdFillBuffer(cb, b[B_PM].buf, 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
+            vkCmdFillBuffer(cb, b[B_REC].buf, 0, VK_WHOLE_SIZE, 0u);
             VkMemoryBarrier mb;
             memset(&mb, 0, sizeof mb);
             mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -456,6 +458,12 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
     ok = ok && read_device(e, &b[B_XYZ], xyz, (size_t)N * 3 * sizeof(float)) &&
          read_device(e, &b[B_BANDS], bands, (size_t)N * SPT_NBANDS * sizeof(float)) &&
          (!prim_mat || read_device(e, &b[B_PM], prim_mat, N * sizeof(int32_t)));
+    if (ok && kh->nprog && kh->k.glass) { /* what the media records say was left out */
+        const size_t bytes = (size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float);
+        float *rec = (float *)malloc(bytes);
+        if (rec && read_device(e, &b[B_REC], rec, bytes)) spt_med_notes(rec + (size_t)N * SPT_GR_N, N, rr->notes);
+        free(rec);
+    }
 
     for (int i = 0; i < 5; i++)
         if (pools[i]) vkDestroyDescriptorPool(e->device, pools[i], NULL);

@@ -213,21 +213,21 @@ void spt_khost_volumes(SptKHost *o, const VdbVolumes *v) {
     light_shares(&o->k);
 }
 
-/* The thick glass the camera is inside: a ray from the eye meets such a medium's surface from
- * within before it has met it from outside (a closed mesh). The nearest exit is the innermost. */
-static void host_camera_media(SptKHost *o) {
-    SptKScene *k = &o->k;
-    const float *eye = k->cam.eye;
+static int host_thick(const SptMatK *m) { return (m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS && m->g_n; }
+
+/* The thick glass a point is inside, as a media record md: a ray from it meets such a medium's
+ * surface from within before it has met it from outside (a closed mesh). The nearest exit is the
+ * innermost. tris: the ntris triangles of thick glass. */
+static void host_media(const SptKHost *o, const uint32_t *tris, size_t ntris, const float *from, float *md) {
+    const SptKScene *k = &o->k;
     const double dir[3] = {0.5377, 0.7071, 0.4589}; /* along no likely face */
     struct { double t; uint32_t mat; int back; } *hit = NULL;
     size_t n = 0, cap = 0;
-    for (size_t t = 0; t < o->ntris; t++) {
-        const uint32_t mat = k->mat[t];
-        const SptMatK *m = &k->mats[mat];
-        if ((m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) != SPT_GF_GLASS || !m->g_n) continue;
-        const float *v = k->verts + 9 * t;
+    for (size_t q_ = 0; q_ < ntris; q_++) {
+        const uint32_t mat = k->mat[tris[q_]];
+        const float *v = k->verts + 9 * (size_t)tris[q_];
         double e1[3], e2[3], p[3], q[3], d[3], det = 0.0, u = 0.0, w = 0.0, at = 0.0;
-        for (int c = 0; c < 3; c++) { e1[c] = v[3 + c] - v[c]; e2[c] = v[6 + c] - v[c]; d[c] = (double)eye[c] - v[c]; }
+        for (int c = 0; c < 3; c++) { e1[c] = v[3 + c] - v[c]; e2[c] = v[6 + c] - v[c]; d[c] = (double)from[c] - v[c]; }
         for (int c = 0; c < 3; c++) p[c] = dir[(c + 1) % 3] * e2[(c + 2) % 3] - dir[(c + 2) % 3] * e2[(c + 1) % 3];
         for (int c = 0; c < 3; c++) q[c] = d[(c + 1) % 3] * e1[(c + 2) % 3] - d[(c + 2) % 3] * e1[(c + 1) % 3];
         for (int c = 0; c < 3; c++) { det += e1[c] * p[c]; u += d[c] * p[c]; w += dir[c] * q[c]; at += e2[c] * q[c]; }
@@ -261,10 +261,60 @@ static void host_camera_media(SptKHost *o) {
         if (!have && nin < SPT_MED_MAX) in[nin++] = mat;
     }
     free(hit);
+    md[0] = 0.0f;
     while (nin > 0) { /* the outermost first */
         const uint32_t mat = in[--nin];
         const float ior = o->tex[k->mats[mat].lb + SPT_LB_IOR], unknown[3] = {-1.0f, -1.0f, -1.0f};
-        spt_med_cross(k->cam_med, -1, mat, fmaxf(1.0f, fminf(3.0f, ior)), unknown);
+        spt_med_cross(md, -1, mat, fmaxf(1.0f, fminf(3.0f, ior)), unknown);
+    }
+}
+
+/* The media of the camera and, for the particles, of each lamp triangle. */
+static int host_nested(SptKHost *o) {
+    SptKScene *k = &o->k;
+    size_t n = 0;
+    for (size_t t = 0; t < o->ntris; t++) n += host_thick(&k->mats[k->mat[t]]);
+    if (!n) return 1;
+    uint32_t *tris = (uint32_t *)malloc(n * sizeof *tris);
+    if (!tris) return 0;
+    for (size_t t = 0, at = 0; t < o->ntris; t++)
+        if (host_thick(&k->mats[k->mat[t]])) tris[at++] = (uint32_t)t;
+    host_media(o, tris, n, k->cam.eye, k->cam_med);
+    float *lamps = k->caustics && k->nlights ? (float *)calloc(k->nlights, SPT_MED_N * sizeof(float)) : NULL;
+    int any = 0, ok = 1;
+    for (uint32_t i = 0; lamps && i < k->nlights; i++) {
+        const float *v = k->verts + 9 * (size_t)k->light_tris[i];
+        float e1[3], e2[3], at[3], ng[3] = {0.0f, 0.0f, 0.0f};
+        for (int c = 0; c < 3; c++) { e1[c] = v[3 + c] - v[c]; e2[c] = v[6 + c] - v[c]; at[c] = (v[c] + v[3 + c] + v[6 + c]) / 3.0f; }
+        spt_cross(e1, e2, ng);
+        spt_normalize(ng);
+        for (int c = 0; c < 3; c++) at[c] += k->eps * ng[c]; /* the side that emits */
+        host_media(o, tris, n, at, lamps + (size_t)i * SPT_MED_N);
+        any |= lamps[(size_t)i * SPT_MED_N] > 0.0f;
+    }
+    if (any) {
+        const size_t add = (size_t)k->nlights * SPT_MED_N;
+        float *tex = (float *)realloc(o->tex, (o->ntex + add) * sizeof(float));
+        if (tex) {
+            memcpy(tex + o->ntex, lamps, add * sizeof(float));
+            k->lamp_med = (uint32_t)o->ntex;
+            o->tex = tex;
+            k->tex = tex;
+            o->ntex += add;
+        } else
+            ok = 0;
+    }
+    free(lamps);
+    free(tris);
+    return ok;
+}
+
+void spt_med_notes(const float *med, size_t n, uint32_t notes[2]) {
+    notes[0] = notes[1] = 0u;
+    for (size_t i = 0; med && i < n; i++) {
+        const uint32_t bits = (uint32_t)med[i * SPT_MED_N + SPT_MED_NOTE];
+        notes[0] += (bits & SPT_NOTE_DEEP) != 0u;
+        notes[1] += (bits & SPT_NOTE_FILM) != 0u;
     }
 }
 
@@ -450,16 +500,8 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     spt_cross(c->up, c->right, c->fwd);
     c->tan_h = tanf(cam->fov_deg * SPT_PI / 360.0f);
     c->tan_w = c->tan_h * (float)w / (float)h;
-    host_camera_media(o);
-    int thick = 0, film = 0;
-    for (size_t i = 0; i < s->nmats; i++) {
-        const SptMatK *m = &o->mats[i];
-        if ((m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) != SPT_GF_GLASS || !m->g_n) continue;
-        thick++;
-        film |= o->tex[m->lb + SPT_LB_FILM] > 0.0f;
-    }
-    if (thick > 1 && film) fprintf(stderr, "note: a thin film is left out where its glass meets other glass\n");
     if (!host_caustics(o, s)) { spt_khost_free(o); return 0; }
+    if (!host_nested(o)) { spt_khost_free(o); return 0; }
     return 1;
 }
 
@@ -513,7 +555,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     SptKScene kk = *k;
     kk.spp = (uint32_t)spp;
     kk.max_depth = (uint32_t)depth;
-    kk.rec = kk.prog ? (float *)malloc((size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float)) : NULL;
+    kk.rec = kk.prog ? (float *)calloc((size_t)N * (SPT_GR_N + SPT_MED_N), sizeof(float)) : NULL;
     ok = ok && (!kk.prog || kk.rec);
     if (ok) {
 #pragma omp parallel for
@@ -581,6 +623,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
 #pragma omp parallel for
       for (long i = 0; i < (long)N; i++) spt_k_view_insert(&kk, (uint32_t)i);
     }
+    if (ok && kk.glass && kk.rec) spt_med_notes(kk.rec + (size_t)N * SPT_GR_N, N, rr->notes);
     free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(kk.grid);
     return ok;
 }

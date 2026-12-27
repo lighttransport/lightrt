@@ -184,7 +184,8 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               ok_(cudaMalloc((void **)&dalive, sizeof(unsigned int)), "alive") &&
               ok_(cudaMemset(dxyz, 0, (size_t)N * 3 * sizeof(float)), "memset") &&
               ok_(cudaMemset(dbands, 0, (size_t)N * SPT_NBANDS * sizeof(float)), "memset") &&
-              ok_(cudaMemset(dpm, 0xff, N * sizeof(int32_t)), "memset");
+              ok_(cudaMemset(dpm, 0xff, N * sizeof(int32_t)), "memset") &&
+              (!rec || ok_(cudaMemset(rec, 0, (size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float)), "memset"));
     VolumeCopy volume;
     ok = ok && (!d.vol || volume.make(d.vol));
     d.vol = volume.dev;
@@ -263,6 +264,13 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
          ok_(cudaMemcpy(xyz, dxyz, (size_t)N * 3 * sizeof(float), cudaMemcpyDeviceToHost), "download") &&
          ok_(cudaMemcpy(bands, dbands, (size_t)N * SPT_NBANDS * sizeof(float), cudaMemcpyDeviceToHost), "download") &&
          (!prim_mat || ok_(cudaMemcpy(prim_mat, dpm, N * sizeof(int32_t), cudaMemcpyDeviceToHost), "download"));
+    if (ok && rec && d.glass) {
+        float *med = (float *)malloc((size_t)N * SPT_MED_N * sizeof(float));
+        if (med && ok_(cudaMemcpy(med, rec + (size_t)N * SPT_GR_N, (size_t)N * SPT_MED_N * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "download"))
+            spt_med_notes(med, N, rr->notes);
+        free(med);
+    }
 
     if (b_rays) lrt_cuda_dbuffer_free(c->e, b_rays);
     if (b_srays) lrt_cuda_dbuffer_free(c->e, b_srays);

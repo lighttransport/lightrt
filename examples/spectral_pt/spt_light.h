@@ -98,7 +98,7 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
     p->pdf_bsdf = p->cone = 0.0f;
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
     float *md = spt_med(s, i);
-    if (md) md[0] = 0.0f; /* a lamp or the sun is outside all glass */
+    if (md) md[0] = 0.0f; /* the sun is outside all glass; a lamp may not be, below */
     sh->valid = 0u;
     float hero = s->gather > 0.0f ? s->hero : spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
@@ -150,6 +150,13 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
         w = !(cx > 0.0f) || (lm->g_flags & SPT_GF_EMIT) ? 0.0f : x.area / (s->light_pmf[li] * (1.0f - ps)) * cx;
         for (int j = 0; j < 3; j++)
             p->T[j] *= w * spt_tex(s->tex, lm->ke_off, lm->ke_w, lm->ke_h, x.uv[0], x.uv[1], p->lam[j]);
+        if (s->lamp_med && md) { /* a lamp inside glass: its media, and its weight is flux over n^2 there */
+            const float *in = s->tex + s->lamp_med + (size_t)li * SPT_MED_N;
+            for (int a = 0; a < SPT_MED_NOTE; a++) md[a] = in[a];
+            const float n = spt_med_ior(md, spt_med_top(s, md, -1));
+            for (int j = 0; j < 3; j++) p->T[j] /= n * n;
+            spt_med_sigma(s, md, p->sigma);
+        }
     }
     spt_set_ray(r, o, d, 1e30f);
     if (!(p->T[0] + p->T[1] + p->T[2] > 0.0f)) { p->alive = 0u; spt_inert(r); }

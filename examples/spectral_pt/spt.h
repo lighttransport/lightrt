@@ -140,7 +140,10 @@ struct SptRenderer {
     int (*graph)(SptRenderer *, const SptKHost *, uint32_t n, const SptPath *, const SptRay *, const SptHit *,
                  float *rec);
     const char *name;
+    uint32_t notes[2]; /* after render: pixels with SPT_NOTE_DEEP, with SPT_NOTE_FILM */
 };
+/* Counts the notes of n media records (SPT_MED_N floats each). */
+void spt_med_notes(const float *med, size_t n, uint32_t notes[2]);
 /* Host shading over any tracer (cpu, cuda-trace, vk-trace); takes ownership. */
 SptRenderer *spt_renderer_host(SptTracer *tr);
 SptRenderer *spt_renderer_cuda(const SptScene *s); /* NULL if not built/no device */

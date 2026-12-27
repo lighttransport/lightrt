@@ -206,6 +206,7 @@ typedef struct SptKScene {
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph, then the media stacks */
     float cam_med[SPT_MED_N]; /* the media the camera is in, laid out as a path's */
+    uint32_t lamp_med;        /* per lamp triangle the media it is in, at tex[lamp_med]; 0 = all in air */
     const VdbVolumes *vol;  /* spt_volume.h, null if there are none */
     SptCamK cam;
 } SptKScene;
@@ -1067,7 +1068,10 @@ SPT_FN void spt_med_sigma(const SptKScene *s, const float *md, float sigma[3]) {
 SPT_FN void spt_med_cross(float *md, int k, uint32_t mat, float ior, const float sigma[3]) {
     int n = (int)md[0];
     if (k < 0) {
-        if (n >= SPT_MED_MAX) return;
+        if (n >= SPT_MED_MAX) {
+            md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_DEEP);
+            return;
+        }
         float *e = md + 1 + SPT_MED_W * n;
         e[0] = (float)mat;
         e[1] = ior;
@@ -1090,7 +1094,7 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     p->sigma[0] = p->sigma[1] = p->sigma[2] = 0.0f;
     float *md = spt_med(s, i);
     if (md) {
-        for (int a = 0; a < SPT_MED_N; a++) md[a] = s->cam_med[a];
+        for (int a = 0; a < SPT_MED_NOTE; a++) md[a] = s->cam_med[a];
         spt_med_sigma(s, md, p->sigma);
     }
     float hero = spt_rnd(i, pass, 0u, 0u, s->seed);
@@ -1486,6 +1490,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             top = spt_med_top(s, md, left);
             if (top >= 0 && !(inside && left < 0)) {
                 lb.q.outer_ior = spt_med_ior(md, top);
+                if (lb.q.film.weight > 0.0f) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_FILM);
                 lb.q.film.weight = 0.0f; /* a film is modelled against air */
             }
         }

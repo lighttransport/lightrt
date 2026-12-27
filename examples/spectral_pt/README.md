@@ -338,7 +338,7 @@ priority: `lb_priority 1` in the `.mtl`, a `priority` input on
 `lightbsdf_surface`, or `--priority material=1`. The other's surfaces inside it
 are passed through. Model a filled bottle this way, with the liquid reaching
 slightly into the glass, not with two surfaces at the same place. A thin film is
-left out where glass meets glass.
+left out where glass meets glass, and the render says so.
 
 Limits:
 
@@ -346,9 +346,13 @@ Limits:
   by chance, so caustics are noisy without `--caustics` (below). `--clamp` calms
   them but loses light. Skies and large lights converge normally, and thin walls
   are sampled directly.
-- Lamps and the sun must be outside all glass: particles, and the brightness a
-  camera inside glass sees, take them to be in air.
-- A path keeps four media; a fifth is not recorded.
+- A lamp may be inside glass, such as a bulb in a globe; give it a closed mesh
+  around it, or open air. The sun and the sky are outside all glass.
+- A path keeps four media; a fifth is left out, and the render says in how many
+  pixels that happened.
+- A lamp inside a solid tinted glass is absorbed correctly; with a matte object
+  between the lamp and the tinted surface, particles miss the absorption on the
+  way to it.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, with a

@@ -278,6 +278,7 @@ void inert_ray(uint i) { rays[i * 8u + 3u] = 0.0; rays[i * 8u + 7u] = -1.0; }
 // the media stacks of nested glass (spt_med and on in spt_kernel.h); only if GLASS
 uint med_base(uint i) { return pc.w * pc.h * SPT_GR_N + i * uint(SPT_MED_N); }
 float cam_med(int a) { return uintBitsToFloat(SU[35 + a]); }
+#define LAMP_MED SU[35 + SPT_MED_N] // SptKScene.lamp_med
 float med_ior(uint b, int k) { return k < 0 ? 1.0 : REC[b + 2u + uint(SPT_MED_W * k)]; }
 uint med_prio(uint m) { return mats(m * 24u + 23u) >> 16; }
 int med_top(uint b, int skip) { // highest priority, then latest entered
@@ -310,7 +311,10 @@ vec3 med_sigma(uint b) {
 void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, else leave entry k
     int n = int(REC[b]);
     if (k < 0) {
-        if (n >= SPT_MED_MAX) return;
+        if (n >= SPT_MED_MAX) {
+            REC[b + uint(SPT_MED_NOTE)] = float(uint(REC[b + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_DEEP));
+            return;
+        }
         uint e = b + 1u + uint(SPT_MED_W * n);
         REC[e] = float(m);
         REC[e + 1u] = ior;
@@ -359,7 +363,7 @@ void start_path(uint i) {
     store_ray(i, r);
     if (GLASS) {
         uint b = med_base(i);
-        for (int a = 0; a < SPT_MED_N; a++) REC[b + uint(a)] = cam_med(a);
+        for (int a = 0; a < SPT_MED_NOTE; a++) REC[b + uint(a)] = cam_med(a);
         P[i].sigma.xyz = med_sigma(b);
     }
 }
@@ -1168,6 +1172,7 @@ void shade(uint i) {
             top = med_top(mb_med, left);
             if (top >= 0 && !(inside && left < 0)) {
                 lbs.q.outer_ior = med_ior(mb_med, top);
+                if (lbs.q.film.weight > 0.0) REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_FILM));
                 lbs.q.film.weight = 0.0; // a film is modelled against air
             }
             ior = max(1.0, min(3.0, lbs.q.specular_ior));

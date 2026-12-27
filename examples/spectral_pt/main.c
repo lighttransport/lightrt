@@ -1282,6 +1282,10 @@ int main(int argc, char **argv) {
         if (ymean > 0.0) o.exposure = (float)(0.18 / ymean);
         printf("auto exposure: %.4g\n", o.exposure);
     }
+    if (rr->notes[0])
+        fprintf(stderr, "note: %u pixels had paths inside more than %d media at once; the rest were left out\n", rr->notes[0], SPT_MED_MAX);
+    if (rr->notes[1])
+        fprintf(stderr, "note: a thin film was left out where its glass meets other glass (%u pixels)\n", rr->notes[1]);
     snprintf(path, sizeof path, "%s.ppm", outp);
     ok = write_ppm(path, xyz, o.w, o.h, o.spp, o.exposure) && ok;
     printf("%s %s\n", ok ? "wrote" : "FAILED to write", path);

@@ -107,6 +107,13 @@ void light_start(uint i) {
         w = !(cx > 0.0) || (mats(lb + 23u) & SPT_GF_EMIT) != 0u ? 0.0 : l.area / (light_pmf(li) * (1.0 - ps)) * cx;
         for (uint j = 0u; j < 3u; j++)
             T[j] *= w * tex_eval(mats(lb + 3u), mats(lb + 4u), mats(lb + 5u), l.uv.x, l.uv.y, lam[j]);
+        if (GLASS && LAMP_MED != 0u) { // a lamp inside glass: its media, and its weight is flux over n^2 there
+            const uint mb_ = med_base(i), in_ = LAMP_MED + li * uint(SPT_MED_N);
+            for (int a = 0; a < SPT_MED_NOTE; a++) REC[mb_ + uint(a)] = tex(in_ + uint(a));
+            const float n = med_ior(mb_, med_top(mb_, -1));
+            T.xyz /= n * n;
+            P[i].sigma.xyz = med_sigma(mb_);
+        }
     }
     P[i].T = T;
     P[i].lam = lam;

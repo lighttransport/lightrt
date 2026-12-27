@@ -7,7 +7,8 @@ the reflection series; a camera inside a glass sphere sees n^2 times the sky;
 clear ice in coloured water absorbs as that much less water; and water that
 overlaps into glass of higher priority is not there. Under a lamp with caustics,
 a hidden surface changes nothing and a camera in a water tank sees what camera
-paths alone see.
+paths alone see; a lamp inside glass lights the floor as camera paths say, and is
+seen through one face at (1 - R) / n^2; and what a render leaves out it says.
 
 usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
 """
@@ -29,6 +30,11 @@ def ball(mtl, r):
             line = "f " + " ".join("%d//%d" % ((int(t.split("/")[0]) - 1 - 65 * 128,) * 2) for t in line.split()[1:])
         out.append(line.replace("usemtl m", f"usemtl {mtl}"))
     return "\n".join(out)
+
+
+def raised(mesh, by):
+    return "\n".join("v {} {:.6f} {}".format(t[1], float(t[2]) + by, t[3]) if t[:1] == ["v"] else " ".join(t)
+                     for t in (line.split() for line in mesh.split("\n")))
 
 
 def box(mtl, half, depth, z=0.0):
@@ -59,18 +65,19 @@ def render(a, name, mesh, mtl, fov=35, spp=64, eye="0 0 4", target="0 0 0"):
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
 
 
-def lit(a, name, mesh, mtl, eye, target, caustics, spp):
-    """A matte floor under a lamp; the mean of the image."""
+def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True):
+    """A matte floor under a lamp (if room); the mean of the image."""
     d = a.out
     floor = "usemtl floor\nv -3 -1.05 -3\nv -3 -1.05 3\nv 3 -1.05 3\nv 3 -1.05 -3\nf -4 -3 -2\nf -4 -2 -1\n"
     lamp = "usemtl lamp\nv -0.7 3 -0.7\nv 0.7 3 -0.7\nv 0.7 3 0.7\nv -0.7 3 0.7\nf -4 -3 -2\nf -4 -2 -1\n"
     mtl += "newmtl floor\nKd 0.7 0.7 0.7\nlb_specular 0\nnewmtl lamp\nKd 0 0 0\nKe 6 6 6\n"
     (d / f"{name}.mtl").write_text(mtl)
-    (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n{floor}{lamp}{mesh}\n")
+    (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n{floor + lamp if room else ''}{mesh}\n")
     (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov 40\n")
-    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / f"{name}.cam"), "--w", "32", "--h", "24",
+    done = subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / f"{name}.cam"), "--w", "32", "--h", "24",
                     "--spp", str(spp), "--depth", "24", "--caustics", str(caustics), "--backend", a.backend,
-                    "--out", str(d / name)], check=True, capture_output=True)
+                    "--out", str(d / name)], check=True, capture_output=True, text=True)
+    a.log = done.stderr
     w, h, rows = read(d / f"{name}.exr")
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
 
@@ -126,6 +133,35 @@ def main():
                          *look, 8, 128), one, 4e-2)
     tank = (box("w", 2, 2), rough("w", 1.33), "0 0.5 1.6", "0 -1 -0.3")
     check("tank", lit(a, "tank_lt", *tank, 8, 128), lit(a, "tank_pt", *tank, 0, 1024), 4e-2)
+    # a lamp inside glass, above the frame: the floor is lit through the glass alone, so by particles.
+    # Camera paths are the reference.
+    bulb = ("usemtl glow\nv -0.15 0.9 -0.15\nv 0.15 0.9 -0.15\nv 0.15 0.9 0.15\nv -0.15 0.9 0.15\n"
+            "f -4 -3 -2\nf -4 -2 -1\n")
+    housing = (bulb + raised(ball("g", 0.5), 1.0), rough("g", 1.5) + "newmtl glow\nKd 0 0 0\nKe 100 100 100\n",
+               "0 0 3.5", "0 -1.05 0.8")
+    check("bulb", lit(a, "bulb_lt", *housing, 16, 256), lit(a, "bulb_pt", *housing, 0, 4096), 4e-2)
+    tinted = housing[1].replace("newmtl glow", "lb_transmission_color 0.3 0.8 0.5\nlb_transmission_depth 0.5\nnewmtl glow")
+    check("tinted", lit(a, "tint_lt", housing[0], tinted, *housing[2:], 16, 256),
+          lit(a, "tint_pt", housing[0], tinted, *housing[2:], 0, 4096), 4e-2)
+    # head on, a lamp under one face of glass is (1 - R) / n^2 of the bare lamp
+    glow = "usemtl glow\nv -3 -3 0\nv 3 -3 0\nv 3 3 0\nv -3 3 0\nf -4 -3 -2\nf -4 -2 -1\n"  # fills the frame
+    seen = ("0 0 4", "0 0 0", 0, 4096, False)
+    ke = "newmtl glow\nKd 0 0 0\nKe 6 6 6\n"
+    check("lamp", lit(a, "under", glow + box("g", 4, 0.5), glass("g", 1.5) + ke, *seen),
+          lit(a, "bare", glow, ke, *seen) * 0.96 / 2.25, 5e-3)
+    # what is left out is said
+    deep = "\n".join(ball(f"m{k}", 1 - 0.15 * k) for k in range(5))
+    lit(a, "deep", deep, "".join(rough(f"m{k}", 1.5 + 0.01 * k) for k in range(5)), *look, 0, 4)
+    said = "more than" in a.log
+    print(f"    deep     five nested media {'reported' if said else 'NOT reported'}")
+    good &= said
+    film = "lb_thin_film_weight 1\nlb_thin_film_thickness 400\nlb_thin_film_ior 1.3\n"
+    for name, inner, want in (("apart", "", False), ("touching", ball("h", 0.5), True)):
+        lit(a, name, ball("g", 1) + "\n" + inner + "\n" + box("k", 0.2, 0.2, 2.0),
+            rough("g", 1.5) + rough("h", 1.33) + film + rough("k", 1.5), *look, 0, 4)
+        said = "thin film" in a.log
+        print(f"    {name:8} film note {'printed' if said else 'not printed'}")
+        good &= said == want
     print("check_nested:", "passed" if good else "FAILED")
     return 0 if good else 1
 
