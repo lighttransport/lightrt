@@ -1091,16 +1091,18 @@ SPT_FN void spt_med_pass(float *md, int inside, int left, uint32_t mat, float io
 
 /* A surface of nested glass of material mat and index ior, met from inside or not: the entry
  * being left (-1 none), the entry on the other side (-1 air), its index (0: against air, as a
- * lone surface), and whether the path goes straight through: no step in the index, or a medium
+ * lone surface), whether it was crossed (see spt_med_note_cross) and whether the path goes
+ * straight through: no step in the index, or a medium
  * of higher priority on the other side, so that the surface is not there. The Lean model of
  * this is `surface` in materialx-conformance's NestedMedia.lean; spt_media_check replays it. */
 typedef struct SptMedSurf {
     int left, top, through;
     float outer;
+    int crossed; /* left while another medium of no lower priority is on top: the meshes cross */
 } SptMedSurf;
 
 SPT_FN SptMedSurf spt_med_surface(const SptKScene *s, const float *md, uint32_t mat, int inside, float ior) {
-    SptMedSurf f = {-1, -1, 0, 0.0f};
+    SptMedSurf f = {-1, -1, 0, 0.0f, 0};
     if (inside)
         for (f.left = (int)md[0] - 1; f.left >= 0 && (uint32_t)md[1 + SPT_MED_W * f.left] != mat;) f.left--;
     f.top = spt_med_top(s, md, f.left);
@@ -1109,6 +1111,7 @@ SPT_FN SptMedSurf spt_med_surface(const SptKScene *s, const float *md, uint32_t 
         f.through = fabsf(ior - f.outer) < 1e-4f ||
                     spt_med_prio(s, (uint32_t)md[1 + SPT_MED_W * f.top]) > spt_med_prio(s, mat);
     }
+    f.crossed = !f.through && f.left >= 0 && spt_med_top(s, md, -1) != f.left;
     return f;
 }
 /* Starts the path of sample p->sample of pixel i. */
@@ -1518,10 +1521,11 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             }
             if (f.outer > 0.0f) {
                 lb.q.outer_ior = f.outer;
-                if (lb.q.film.weight > 0.0f) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_FILM);
+                if (lb.q.film.weight > 0.0f && lb.q.film.thickness > 0.0f) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_FILM);
                 lb.q.film.weight = 0.0f; /* a film is modelled against air */
             }
             matched = f.through;
+            if (f.crossed) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_CROSS);
         }
         if (lobe && lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
             spt_tri_du(s, tri, du);

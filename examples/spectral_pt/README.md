@@ -336,7 +336,8 @@ medium around it, absorption returns to that medium behind it, and a camera may
 start inside. Where two meshes overlap, give the one that should win a higher
 priority: `lb_priority 1` in the `.mtl`, a `priority` input on
 `lightbsdf_surface`, or `--priority material=1`. The other's surfaces inside it
-are passed through. Model a filled bottle this way, with the liquid reaching
+are passed through. Meshes of one priority that cross render wrongly, and the
+render says so. Model a filled bottle this way, with the liquid reaching
 slightly into the glass, not with two surfaces at the same place. A thin film is
 left out where glass meets glass, and the render says so.
 
@@ -822,7 +823,8 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     bends each wavelength within 0.03° of Snell's law; at one vertex, light
     sampling plus bounces match bounces alone in 24 cases. On CPU and CUDA,
     7000 surface events through the nested-glass media stack decide and leave
-    what the Lean model says (`generated/nested_media.inc`, written by
+    what the Lean model says, including which surfaces report crossing meshes
+    (`generated/nested_media.inc`, written by
     materialx-conformance's `mtlxspec-ext-gen`; the GLSL copy is not replayed).
 23. Glass images: `scripts/check_glass_mtlx.py` against `mtlxrender --spectral
     --energy-mode conservative`: 0.52 to 0.58 % RMS on 16×16 blocks for clear,

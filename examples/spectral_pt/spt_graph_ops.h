@@ -112,6 +112,7 @@
 #define SPT_MED_N (SPT_MED_NOTE + 1)
 #define SPT_NOTE_DEEP 1 /* a medium beyond SPT_MED_MAX */
 #define SPT_NOTE_FILM 2 /* a thin film where glass meets glass */
+#define SPT_NOTE_CROSS 4 /* glass meshes of the same priority cross */
 
 /* Lobes that LightBSDF lacks. Their colour is the base colour, their roughness SPT_LB_ROUGH. The
  * sheen lobes are divided by the albedo fits that weight them against what lies below. */

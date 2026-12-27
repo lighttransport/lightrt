@@ -7,7 +7,7 @@
 #define SPT_MEDIA_CHECK_H
 
 typedef struct SptMedEv {
-    signed char mat, inside, sent, left, outer, through;
+    signed char mat, inside, sent, left, outer, through, crossed;
     short stack;
     signed char top;
 } SptMedEv;
@@ -36,6 +36,7 @@ SPT_FN int spt_med_replay(const SptMedSeq *q, const SptMedEv *ev) {
         for (int k = (int)md[0] - 1; k >= 0; k--) stack = 4 * stack + (int)md[1 + SPT_MED_W * k] + 1;
         const float top = spt_med_ior(md, spt_med_top(&s, md, -1));
         bad += f.left != e->left || f.outer * 8.0f != (float)e->outer || f.through != e->through ||
+               f.crossed != e->crossed ||
                stack != e->stack || top * 8.0f != (float)e->top;
     }
     return bad;

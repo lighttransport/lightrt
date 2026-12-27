@@ -1172,7 +1172,7 @@ void shade(uint i) {
             top = med_top(mb_med, left);
             if (top >= 0 && !(inside && left < 0)) {
                 lbs.q.outer_ior = med_ior(mb_med, top);
-                if (lbs.q.film.weight > 0.0) REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_FILM));
+                if (lbs.q.film.weight > 0.0 && lbs.q.film.thickness > 0.0) REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_FILM));
                 lbs.q.film.weight = 0.0; // a film is modelled against air
             }
             ior = max(1.0, min(3.0, lbs.q.specular_ior));
@@ -1181,6 +1181,8 @@ void shade(uint i) {
             // nor inside a medium of higher priority: the surface is not there
             if (lbs.q.outer_ior > 0.0 && med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))
                 matched = true;
+            if (!matched && left >= 0 && med_top(mb_med, -1) != left) // crossing meshes, as spt_med_surface
+                REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_CROSS));
         }
         if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);

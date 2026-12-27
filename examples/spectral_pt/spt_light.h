@@ -443,7 +443,10 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                 }
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
             /* no step in the index, or inside a medium of higher priority: straight on */
-            if (md && spt_med_surface(s, md, s->mat[tri], back, ior).through) {
+            SptMedSurf mf = {-1, -1, 0, 0.0f, 0};
+            if (md) mf = spt_med_surface(s, md, s->mat[tri], back, ior);
+            if (mf.crossed) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_CROSS);
+            if (mf.through) {
                 const float none[3] = {0.0f, 0.0f, 0.0f};
                 spt_med_pass(md, back, left, s->mat[tri], ior, back ? none : sig);
                 spt_med_sigma(s, md, p->sigma);

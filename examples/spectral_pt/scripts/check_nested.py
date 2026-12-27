@@ -6,7 +6,8 @@ of its own index changes nothing; flat layers seen head on reflect the sum of
 the reflection series; a camera inside a glass sphere sees n^2 times the sky;
 clear ice in coloured water absorbs as that much less water; and water that
 overlaps into glass of higher priority is not there. Under a lamp with caustics,
-a hidden surface changes nothing and a camera in a water tank sees what camera
+crossing meshes of one priority are reported and others are not; a hidden
+surface changes nothing and a camera in a water tank sees what camera
 paths alone see; a lamp inside glass lights the floor as camera paths say, and is
 seen through one face at (1 - R) / n^2; and what a render leaves out it says.
 
@@ -34,6 +35,11 @@ def ball(mtl, r):
 
 def raised(mesh, by):
     return "\n".join("v {} {:.6f} {}".format(t[1], float(t[2]) + by, t[3]) if t[:1] == ["v"] else " ".join(t)
+                     for t in (line.split() for line in mesh.split("\n")))
+
+
+def shifted(mesh, by):
+    return "\n".join("v {:.6f} {} {}".format(float(t[1]) + by, t[2], t[3]) if t[:1] == ["v"] else " ".join(t)
                      for t in (line.split() for line in mesh.split("\n")))
 
 
@@ -162,6 +168,16 @@ def main():
         said = "thin film" in a.log
         print(f"    {name:8} film note {'printed' if said else 'not printed'}")
         good &= said == want
+
+    # crossing meshes of one priority are reported; with priorities, or nested, nothing is
+    both = shifted(ball("g", 0.6), -0.25) + "\n" + shifted(ball("h", 0.6), 0.25)
+    for name, mesh, extra, want in (("crossing", both, "", True), ("ordered", both, "lb_priority 1\n", False),
+                                    ("inside", ball("g", 0.8) + "\n" + ball("h", 0.4), "", False)):
+        lit(a, name, mesh + "\n" + box("k", 0.2, 0.2, 2.0),
+            glass("g", 1.5, extra) + glass("h", 1.33) + rough("k", 1.5), *look, 0, 4)
+        said = "cross" in a.log
+        print(f"    {name:8} crossing note {'printed' if said else 'not printed'}")
+        good &= said == want and "thin film" not in a.log
     print("check_nested:", "passed" if good else "FAILED")
     return 0 if good else 1
 

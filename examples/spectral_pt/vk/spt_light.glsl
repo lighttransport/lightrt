@@ -388,7 +388,11 @@ void light_shade(uint i) {
                 T.xyz *= exp(-sig * ht);
             }
             ior = max(1.0, min(3.0, g.q.specular_ior));
-            // no step in the index, or inside a medium of higher priority: straight on
+            // no step in the index, or inside a medium of higher priority: straight on;
+            // else leaving a medium that is not on top means crossing meshes, as spt_med_surface
+            if (left >= 0 && med_top(mb_med, -1) != left && !(h_outer > 0.0 && (abs(ior - h_outer) < 1e-4 ||
+                    med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))))
+                REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_CROSS));
             if (h_outer > 0.0 && (abs(ior - h_outer) < 1e-4 ||
                                   med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))) {
                 if (!(back && left < 0)) med_cross(mb_med, left, mat(tri), ior, back ? vec3(0.0) : sig);

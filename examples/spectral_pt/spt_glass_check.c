@@ -361,7 +361,8 @@ static int vertex(void) {
 
 /* part: furnace, plate, prism or vertex; NULL for all */
 static const SptMedEv med_ev[] = {
-#define MED_EV(mat, inside, sent, left, outer, through, stack, top) {mat, inside, sent, left, outer, through, stack, top},
+#define MED_EV(mat, inside, sent, left, outer, through, crossed, stack, top) \
+    {mat, inside, sent, left, outer, through, crossed, stack, top},
 #include "generated/nested_media.inc"
 #undef MED_EV
 };
