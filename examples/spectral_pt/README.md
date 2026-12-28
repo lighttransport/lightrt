@@ -332,14 +332,16 @@ bubble. The film's inputs are constants.
 
 **Nested glass**, such as a liquid in a bottle or ice in water, needs no
 settings when the surfaces do not cross: each surface refracts against the
-medium around it, absorption returns to that medium behind it, and a camera may
-start inside. Where two meshes overlap, give the one that should win a higher
-priority: `lb_priority 1` in the `.mtl`, a `priority` input on
-`lightbsdf_surface`, or `--priority material=1`. The other's surfaces inside it
-are passed through. Meshes of one priority that cross render wrongly, and the
-render says so. Model a filled bottle this way, with the liquid reaching
-slightly into the glass, not with two surfaces at the same place. A thin film is
-left out where glass meets glass, and the render says so.
+medium around it, absorption returns to that medium behind it, and a camera
+may start inside. Radiance over the squared index is kept across each
+refraction, so a camera or lamp inside glass gets the right brightness. Where
+two meshes overlap, give the one that should win a higher priority:
+`lb_priority 1` in the `.mtl`, a `priority` input on `lightbsdf_surface`, or
+`--priority material=1`. The other's surfaces inside it are passed through.
+Meshes of one priority that cross render wrongly, and the render says so.
+Model a filled bottle this way, with the liquid reaching slightly into the
+glass, not with two surfaces at the same place. A thin film is left out where
+glass meets glass, and the render says so.
 
 Limits:
 
@@ -368,8 +370,6 @@ Limits:
   it is ignored with a warning.
 - `gltf_pbr`'s attenuation distance and dispersion are ignored with a warning.
 - Glass cannot be combined with diffraction (`lb_wave`, `lb_coat_wave`).
-- Radiance is not scaled by the squared index inside glass, so a camera or lamp
-  placed inside is off by that factor.
 
 A 512×512 image of a rough glass ball and block with 64 samples and
 `--depth 32` takes 3.1 s on Vulkan (RTX 3070), against 1.9 s with an opaque
