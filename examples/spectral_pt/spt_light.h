@@ -16,6 +16,7 @@
  * radius r of x add their light there: this blurs the caustic by r, about two pixels. "Next to the
  * camera" then means x. Particles and views run in iterations, each with three wavelengths for all
  * pixels, evenly spaced over the iterations: view paths, then a grid of them, then particles.
+ * Without gather there are only particles, in eight iterations, so that they learn where to start.
  *
  * (*) SPT_GF_MIRROR: metal and clear thin walls with a constant roughness below 0.15. Only with
  * gather: such a surface can be connected, but so badly that it is as noisy as glass.
@@ -91,6 +92,42 @@ SPT_FN uint32_t spt_cdf_find(const float *cdf, uint32_t n, float u) {
  * the mixture of the two densities, for which pdf_bsdf holds the second. The sun's rays are
  * parallel, so y and a direction in its disc are enough: pdf_bsdf = 0 and T is complete. */
 #define SPT_LIGHT_FREE 0.25f
+
+/* Most starts light nothing the camera sees, so the iterations learn which ones do. The random
+ * numbers a particle starts from are cut into aimdir^2 cells for each of three ways to start: 0
+ * the sun, 1 from a lamp to the glass (both over the casters, and aimsub^2 parts of their
+ * triangles), 2 from a lamp in any direction. A cell is drawn by what its particles added to the
+ * image in the iterations before, and the weight divided by how much more often that makes it.
+ * This only changes the random numbers, so all densities stay as they are; and nothing is
+ * biased, for the table is fixed before an iteration's numbers are drawn.
+ * aim: 3 aimdir^2 sums of what was added, then as many running sums of the cells' probabilities. */
+#define SPT_AIM_MAX 64u    /* of aimdir */
+#define SPT_AIM_KEEP 0.25f /* the share of particles that start by chance, so that no weight grows more than fourfold */
+SPT_FN float spt_aim_base(const SptKScene *s, uint32_t way) { /* by chance: the probability of a cell */
+    const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
+    return (way == 0u ? ps : (1.0f - ps) * (way == 1u ? 1.0f - SPT_LIGHT_FREE : SPT_LIGHT_FREE)) / (float)(s->aimdir * s->aimdir);
+}
+/* Before the particles of an iteration, by one thread: the table from the sums so far, each
+ * rounded down to a power of two, and only at iterations 0, 1, 2, 4, 8, ... That is as good, and
+ * a path that turns at an edge on one backend only then seldom changes where all others start. */
+SPT_FN float spt_aim_round(float x) { return spt_uint_float(spt_float_uint(x) & 0x7F800000u); }
+SPT_FN void spt_k_aim_build(const SptKScene *s) {
+    const uint32_t m = s->aimdir * s->aimdir, n = 3u * m;
+    float sum = 0.0f, at = 0.0f;
+    if (s->iter & (s->iter - 1u)) return;
+    if (s->iter == 0u) for (uint32_t c = 0u; c < n; c++) s->aim[c] = 0.0f;
+    for (uint32_t c = 0u; c < n; c++) sum += spt_aim_round(s->aim[c]);
+    for (uint32_t c = 0u; c < n; c++) {
+        const float base = spt_aim_base(s, c / m);
+        at += sum > 0.0f ? SPT_AIM_KEEP * base + (1.0f - SPT_AIM_KEEP) * (spt_aim_round(s->aim[c]) / sum) : base;
+        s->aim[n + c] = at;
+    }
+}
+/* Particle p added L to the image. */
+SPT_FN void spt_aim_learn(const SptKScene *s, const SptPath *p, const float *L) {
+    const float sum = L[0] + L[1] + L[2];
+    if (sum > 0.0f) spt_splat_add(&s->aim[(uint32_t)p->dist], fminf(sum, 1e30f));
+}
 SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r, SptShadow *sh) {
     const uint32_t pass = p->sample;
     p->alive = 1u;
@@ -107,10 +144,20 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
         p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
     }
     const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
-    const int from_sun = spt_rnd(i, pass, 0u, 1u, s->seed) < ps;
+    const uint32_t cells = s->aimdir * s->aimdir;
+    const float *cdf = s->aim + 3u * cells;
+    const float all = cdf[3u * cells - 1u];
+    const uint32_t cell = spt_cdf_find(cdf, 3u * cells, spt_rnd(i, pass, 0u, 1u, s->seed) * all), way = cell / cells;
+    const float more = (cdf[cell] - (cell ? cdf[cell - 1u] : 0.0f)) / all / spt_aim_base(s, way);
+    if (!(more > 0.0f)) { p->alive = 0u; spt_inert(r); return; } /* a way there is not */
+    p->dist = (float)cell;
+    const uint32_t e = cell % cells, across = way == 2u ? s->aimdir : s->aimsub, parts = across * across;
+    const float su = sqrtf(((float)(e % across) + spt_rnd(i, pass, 0u, 5u, s->seed)) / (float)across);
+    const float sv = ((float)(e / across % across) + spt_rnd(i, pass, 0u, 6u, s->seed)) / (float)across;
+    const float uq = ((float)(e / parts) + spt_rnd(i, pass, 0u, 4u, s->seed)) / (float)(cells / parts);
+    const int from_sun = way == 0u;
     const float *cast = s->light_cdf + s->nlights + (from_sun ? s->ncast : 0u);
-    const uint32_t q = spt_cdf_find(cast, s->ncast, spt_rnd(i, pass, 0u, 4u, s->seed));
-    float su = sqrtf(spt_rnd(i, pass, 0u, 5u, s->seed)), sv = spt_rnd(i, pass, 0u, 6u, s->seed);
+    const uint32_t q = spt_cdf_find(cast, s->ncast, uq);
     SptSurf y;
     sh->light = s->light_tris[s->nlights + q];
     spt_surf(s, sh->light, sv * su, 1.0f - su, &y);
@@ -136,7 +183,7 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
         const SptMatK *lm = &s->mats[s->mat[lt]];
         SptSurf x;
         float b = sqrtf(spt_rnd(i, pass, 0u, 7u, s->seed)), cx;
-        const int by_dir = spt_rnd(i, pass, 0u, 8u, s->seed) < SPT_LIGHT_FREE;
+        const int by_dir = way == 2u;
         spt_surf(s, lt, u2 * b, 1.0f - b, &x);
         spt_normalize(x.ng);
         for (int c = 0; c < 3; c++) { o[c] = x.p[c] + x.ng[c] * s->eps; d[c] = y.p[c] - o[c]; }
@@ -160,6 +207,7 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
             for (int j = 0; j < 3; j++) p->T[j] /= n * n;
         }
     }
+    for (int j = 0; j < 3; j++) p->T[j] /= more;
     spt_set_ray(r, o, d, 1e30f);
     if (!(p->T[0] + p->T[1] + p->T[2] > 0.0f)) { p->alive = 0u; spt_inert(r); }
 }
@@ -172,20 +220,20 @@ SPT_FN void spt_k_light_start(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     spt_light_start(s, i, &P[i], &rays[i], &S[i]);
 }
 
-/* Iteration it of k->iters. 16 to 64 of them: 48 wavelengths or more, at any number of particles. */
+/* Iteration it of k->iters. With gather 16 to 64 of them: 48 wavelengths or more, at any number of
+ * particles. Without, eight, only to learn. */
 SPT_FN void spt_light_iteration(SptKScene *k, uint32_t it) {
     const uint32_t n = k->w * k->h;
     k->iter = it;
-    k->iters = 1u;
-    k->per = k->caustics;
-    k->extra = 0u;
-    k->perpix = (float)k->caustics;
-    if (!(k->gather > 0.0f)) return;
-    k->iters = k->caustics < 16u ? 16u : k->caustics < 64u ? k->caustics : 64u;
+    k->iters = !(k->gather > 0.0f) ? 8u : k->caustics < 16u ? 16u : k->caustics < 64u ? k->caustics : 64u;
     k->per = k->caustics / k->iters;
     k->extra = (uint32_t)(((uint64_t)(k->caustics % k->iters) * n + k->iters - 1u) / k->iters);
     k->perpix = (float)k->iters * ((float)k->per + (float)k->extra / (float)n);
-    k->hero = ((float)it + spt_rnd(0u, SPT_VIEW_PASS, 0u, 0u, k->seed)) / (float)k->iters; /* evenly spaced */
+    /* some eight particles or more for each cell; parts of a triangle only if every triangle has a cell */
+    const uint64_t np = (uint64_t)k->per * n + k->extra;
+    for (k->aimdir = 4u; k->aimdir < SPT_AIM_MAX && 96u * k->aimdir * k->aimdir <= np;) k->aimdir *= 2u;
+    for (k->aimsub = 1u; (uint64_t)k->aimsub * k->aimsub * 4u * k->ncast <= k->aimdir * k->aimdir;) k->aimsub *= 2u;
+    if (k->gather > 0.0f) k->hero = ((float)it + spt_rnd(0u, SPT_VIEW_PASS, 0u, 0u, k->seed)) / (float)k->iters; /* evenly spaced */
 }
 
 /* ---- view paths (gather > 0) ---- */
@@ -300,6 +348,7 @@ SPT_FN void spt_light_gather(const SptKScene *s, const SptPath *q, const SptLHit
             const float w = scale / (SPT_PI * v->r * v->r) / ((v->info & 1u) && q->mono ? 3.0f : 1.0f);
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = j < 3 ? q->T[j] * v->T[j] * f[j] * w : 0.0f;
             spt_splat(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, q->lam, L);
+            spt_aim_learn(s, q, L);
         }
     }
 }
@@ -550,8 +599,10 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
 SPT_FN uint32_t spt_k_light_resolve(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays, SptShadow *S,
                                     uint32_t blocked, float *xyz, float *bands) {
     SptPath *p = &P[i];
-    if (S[i].valid && !blocked)
+    if (S[i].valid && !blocked) {
         spt_splat(s->cmf, xyz + S[i].light * 3u, bands + S[i].light * (uint32_t)SPT_NBANDS, p->lam, S[i].L);
+        spt_aim_learn(s, p, S[i].L);
+    }
     if (p->alive) return 1u;
     S[i].valid = 0u;
     if (!(p->sample & SPT_LIGHT_PASS)) return 0u;

@@ -120,6 +120,7 @@ layout(push_constant) uniform PC {
     float tan_h, tan_w;
     uint iter, per, extra, gridn; // spt_light_iteration
     float hero, perpix, gather;
+    uint aim; // aimdir, and aimsub << 16
 } pc;
 
 uint hash4(uint a, uint b, uint c, uint d) {
@@ -1533,6 +1534,7 @@ void main() {
     }
     else if (pc.mode == 4u) view_start(i);
     else if (pc.mode == 5u) view_insert(i);
+    else if (pc.mode == 6u) { if (i == 0u) aim_build(); }
     else if (pc.mode == 1u) light_shade(i);
     else light_resolve(i);
 #else

@@ -26,7 +26,49 @@ const float VIEW_END = 0.75; // SPT_VIEW_END
 const uint LIGHT_PASS = 0x80000000u, VIEW_VALID = 0x80000000u; // SPT_LIGHT_PASS, SPT_VIEW_VALID
 uint grid_slot(ivec3 c) { return 1u + (hash4(uint(c.x), uint(c.y), uint(c.z), 0u) & (pc.gridn - 1u)); }
 
+// where particles start, learned (spt_k_aim_build): the sums and the table follow the grid
+void aim_learn(uint cell, vec3 L) {
+    const uint a = 1u + pc.gridn + cell;
+    const float sum = min(L.x + L.y + L.z, 1e30);
+    if (!(sum > 0.0)) return;
+    uint old = grid[a], seen;
+    while ((seen = atomicCompSwap(grid[a], old, floatBitsToUint(uintBitsToFloat(old) + sum))) != old) old = seen;
+}
+
 #ifndef SPT_LB
+const float AIM_KEEP = 0.25; // SPT_AIM_KEEP
+#define AIM_CELLS ((pc.aim & 0xFFFFu) * (pc.aim & 0xFFFFu))
+float sun_share() { return HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0; }
+float aim_base(uint way) {
+    const float ps = sun_share();
+    return (way == 0u ? ps : (1.0 - ps) * (way == 1u ? 1.0 - LIGHT_FREE : LIGHT_FREE)) / float(AIM_CELLS);
+}
+float aim_cdf(uint c) { return uintBitsToFloat(grid[1u + pc.gridn + 3u * AIM_CELLS + c]); }
+
+float aim_sum(uint c) { return uintBitsToFloat(grid[1u + pc.gridn + c] & 0x7F800000u); } // spt_aim_round
+
+void aim_build() {
+    if ((pc.iter & (pc.iter - 1u)) != 0u) return;
+    const uint m = AIM_CELLS, n = 3u * m, a = 1u + pc.gridn;
+    float sum = 0.0, at = 0.0;
+    if (pc.iter == 0u) for (uint c = 0u; c < n; c++) grid[a + c] = 0u;
+    for (uint c = 0u; c < n; c++) sum += aim_sum(c);
+    for (uint c = 0u; c < n; c++) {
+        const float base = aim_base(c / m);
+        at += sum > 0.0 ? AIM_KEEP * base + (1.0 - AIM_KEEP) * (aim_sum(c) / sum) : base;
+        grid[a + n + c] = floatBitsToUint(at);
+    }
+}
+
+uint aim_find(float u) {
+    uint lo = 0u, hi = 3u * AIM_CELLS - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2u;
+        if (aim_cdf(mid) < u) lo = mid + 1u; else hi = mid;
+    }
+    return lo;
+}
+
 void view_start(uint i) {
     if (i < pc.gridn) grid[1u + i] = NO_HIT;
     if (i == 0u) grid[0] = 0u;
@@ -73,11 +115,19 @@ void light_start(uint i) {
     vec4 lam = vec4(LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)), 0.0);
     lam.w = lam.x;
     vec4 T = vec4(vec3(float(NL) / 3.0), 0.0);
-    const float ps = HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0;
-    const bool from_sun = rnd(i, pass_, 0u, 1u) < ps;
-    const uint cast_ = pc.nlights + (from_sun ? NCAST : 0u), q = cdf_find(cast_, NCAST, rnd(i, pass_, 0u, 4u));
+    const uint cells = AIM_CELLS;
+    const float all = aim_cdf(3u * cells - 1u), ps = sun_share();
+    const uint cell = aim_find(rnd(i, pass_, 0u, 1u) * all), way = cell / cells, e = cell % cells;
+    const float more = (aim_cdf(cell) - (cell != 0u ? aim_cdf(cell - 1u) : 0.0)) / all / aim_base(way);
+    if (!(more > 0.0)) { P[i].alive = 0u; inert_ray(i); return; } // a way there is not
+    P[i].sigma.w = float(cell); // sigma is .xyz
+    const uint across = way == 2u ? pc.aim & 0xFFFFu : pc.aim >> 16, parts = across * across;
+    const bool from_sun = way == 0u;
+    const uint cast_ = pc.nlights + (from_sun ? NCAST : 0u);
+    const uint q = cdf_find(cast_, NCAST, (float(e / parts) + rnd(i, pass_, 0u, 4u)) / float(cells / parts));
     const uint target = light_tris(pc.nlights + q);
-    float su = sqrt(rnd(i, pass_, 0u, 5u)), sv = rnd(i, pass_, 0u, 6u), pdf = 0.0;
+    float su = sqrt((float(e % across) + rnd(i, pass_, 0u, 5u)) / float(across)), pdf = 0.0;
+    float sv = (float(e / across % across) + rnd(i, pass_, 0u, 6u)) / float(across);
     S[i].light = target;
     Surf y = surf(target, sv * su, 1.0 - su);
     y.ng = safe_normalize(y.ng);
@@ -101,7 +151,7 @@ void light_start(uint i) {
         l.ng = safe_normalize(l.ng);
         o = l.p + l.ng * pc.eps;
         d = y.p - o;
-        if (rnd(i, pass_, 0u, 8u) < LIGHT_FREE) {
+        if (way == 2u) {
             vec3 tx, ty;
             const float ph = 2.0 * PI * sv;
             frame(l.ng, tx, ty);
@@ -123,6 +173,7 @@ void light_start(uint i) {
             P[i].sigma.xyz = med_sigma(mb_);
         }
     }
+    T.xyz /= more;
     P[i].T = T;
     P[i].lam = lam;
     P[i].pdf_bsdf = pdf;
@@ -133,7 +184,10 @@ void light_start(uint i) {
 }
 
 void light_resolve(uint i) {
-    if (S[i].valid != 0u && occ[i * 4u + 3u] == NO_HIT) splat(S[i].light, P[i].lam, S[i].L);
+    if (S[i].valid != 0u && occ[i * 4u + 3u] == NO_HIT) {
+        splat(S[i].light, P[i].lam, S[i].L);
+        aim_learn(uint(P[i].sigma.w), S[i].L.xyz);
+    }
     if (P[i].alive == 0u) {
         S[i].valid = 0u;
         if ((P[i].sample_ & LIGHT_PASS) == 0u) return;
@@ -214,7 +268,7 @@ float light_camera() { // spt_light_camera
     return n * n;
 }
 
-void light_gather(vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
+void light_gather(uint cell_, vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
     const float rmax = uintBitsToFloat(grid[0]), cell = 2.0 * rmax;
     if (!(rmax > 0.0)) return;
     const ivec3 b = ivec3(floor(p / cell - 0.5));
@@ -229,7 +283,9 @@ void light_gather(vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
             if (ivec3(floor(vp / cell)) != c) continue;
             if (((info & 0x7FFFFFFFu) >> 1) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, 0, f)) continue;
             const float w = scale / (PI * r * r) / ((info & 1u) != 0u && h_mono ? 3.0 : 1.0);
-            splat(i, h_lam, vec4(T.xyz * views[i].T * f.xyz * w, 0.0));
+            const vec3 L = T.xyz * views[i].T * f.xyz * w;
+            splat(i, h_lam, vec4(L, 0.0));
+            aim_learn(cell_, L);
         }
     }
 }
@@ -357,7 +413,7 @@ void light_shade(uint i) {
         }
     }
     if (!view && !spec && depth != 0u && pc.gather > 0.0)
-        light_gather(T, sp.p, sp.ng, wi, d1, float(pc.spp) / (pc.perpix * float(pc.w * pc.h) * cg));
+        light_gather(uint(P[i].sigma.w), T, sp.p, sp.ng, wi, d1, float(pc.spp) / (pc.perpix * float(pc.w * pc.h) * cg));
     if (!view && !spec && depth != 0u && d1 < pc.max_depth) {
         const vec3 eye = vec3(pc.eye_x, pc.eye_y, pc.eye_z);
         const vec3 org = sp.p + (dot(h_n, eye - sp.p) > 0.0 ? pc.eps : -pc.eps) * h_n, e = eye - org;

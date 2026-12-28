@@ -789,7 +789,9 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     if (ok && kk.caustics) { /* spt_light.h */
         kk.cone_px = 0.0f; /* a particle has no footprint */
         spt_light_iteration(&kk, 0u);
-        if (kk.gather > 0.0f) {
+        kk.aim = (float *)malloc(6u * SPT_AIM_MAX * SPT_AIM_MAX * sizeof(float));
+        ok = kk.aim != NULL;
+        if (ok && kk.gather > 0.0f) {
             kk.views = (SptView *)malloc((size_t)N * sizeof(SptView));
             kk.grid = (uint32_t *)malloc(((size_t)kk.gridn + 1u) * sizeof(uint32_t));
             ok = kk.views && kk.grid;
@@ -797,7 +799,9 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
     }
     /* each iteration: view paths, if any, then particles */
     for (uint32_t step = kk.gather > 0.0f ? 0u : 1u; ok && kk.caustics && step < 2u * kk.iters; step++) {
+      if (!(step & 1u) && !(kk.gather > 0.0f)) continue; /* no view paths */
       spt_light_iteration(&kk, step / 2u);
+      if (step & 1u) spt_k_aim_build(&kk);
 #pragma omp parallel for
       for (long i = 0; i < (long)N; i++)
           if (step & 1u) spt_k_light_start(&kk, (uint32_t)i, P, rays, S);
@@ -820,7 +824,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
       for (long i = 0; i < (long)N; i++) spt_k_view_insert(&kk, (uint32_t)i);
     }
     if (ok && kk.glass && kk.rec) spt_med_notes(kk.rec + (size_t)N * SPT_GR_N, N, rr->notes);
-    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(kk.grid);
+    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(kk.grid); free(kk.aim);
     return ok;
 }
 

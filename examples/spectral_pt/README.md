@@ -424,6 +424,12 @@ this, is slightly blurred, and dimmer along edges, where the disc hangs over; wh
 camera sees directly stays sharp and unbiased. `--caustic-blur 0` turns it off: then
 such caustics, and light from mirrors, stay with the camera and are noisy.
 
+Particles learn where to start: those of the first iterations show which lamps' and
+casters' parts reach the image, and three quarters of the later ones start there, with
+less weight, so nothing is biased. At `--caustics 32` a typical 8×8 block of six test
+scenes has 1.1 to 1.45 times less noise for 1 to 31 % more time on CUDA. With
+`--caustic-blur 0` most of the noise is the camera's, and little is gained.
+
 A mirror is a metal of `lb_metalness` 1, or a clear thin wall, with a constant roughness
 below 0.15, and if it has a coat, one as smooth. Other opaque surfaces are polished where
 their specular lobe or coat has a roughness below 0.3: plastic, lacquer, or metal with a

@@ -254,8 +254,8 @@ def main():
             continue
         d = a.out / name
         build(name, d)
-        # with 64 samples path tracing this scene is too skewed for t values: rare bright paths
-        spp = max(a.spp, 256) if name == "polish" else a.spp
+        # with fewer samples path tracing these scenes is too skewed for t values: rare bright paths
+        spp = max(a.spp, {"polish": 1024, "plain": 256}.get(name, 0))
         k = max(16, spp // 32) if name in ("plain", "small") else 2 * spp
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             r = list(pool.map(lambda j: render(d, a.backend, k * (j % 2), j // 2 + 1, spp, f"{a.backend}_{j}"), range(2 * SEEDS)))

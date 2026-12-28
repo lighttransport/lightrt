@@ -102,7 +102,7 @@ typedef struct SptPath {
     uint32_t mono;   /* 1 once a dispersive surface has left only lane 0 */
     float cone;      /* --mipmaps: width of the path's cone at the ray's origin */
     float sigma[3];  /* absorption per unit length at lanes 0-2, inside glass */
-    float dist;      /* spt_light.h: length of a view path */
+    float dist;      /* spt_light.h: length of a view path; a particle's cell of SptKScene.aim */
 } SptPath; /* 20 words */
 
 /* spt_light.h: where a pixel's view path ended, for particles that land within r */
@@ -203,6 +203,8 @@ typedef struct SptKScene {
     SptView *views;         /* one per pixel */
     uint32_t *grid;         /* bits of the largest r, then gridn heads of lists of views; gridn: a power of 2 */
     uint32_t gridn;
+    float *aim;             /* where particles start, learned: spt_k_aim_build */
+    uint32_t aimdir, aimsub;
     const uint32_t *prog;   /* graph programs, null if no material has one */
     const uint32_t *texels; /* their images */
     float *rec;             /* SPT_GR_N per pixel, written by spt_k_graph, then the media stacks */

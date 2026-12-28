@@ -54,6 +54,7 @@ __global__ void k_light_start(SptKScene s, SptPath *P, SptRay *rays, SptShadow *
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < s.w * s.h) spt_k_light_start(&s, i, P, rays, S);
 }
+__global__ void k_aim_build(SptKScene s) { spt_k_aim_build(&s); }
 __global__ void k_view_start(SptKScene s, SptPath *P, SptRay *rays, SptShadow *S) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < s.w * s.h) spt_k_view_start(&s, i, P, rays, S);
@@ -174,6 +175,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               (!kh->nprog ||
                (upload(&prog, kh->prog, kh->nprog) && upload(&texels, kh->k.texels, kh->ntexels) &&
                 ok_(cudaMalloc((void **)&rec, (size_t)N * (SPT_GR_N + SPT_MED_N) * sizeof(float)), "graph records"))) &&
+              (!d.caustics || ok_(cudaMalloc((void **)&d.aim, 6u * SPT_AIM_MAX * SPT_AIM_MAX * sizeof(float)), "aim")) &&
               (!(d.gather > 0.0f) || !d.caustics ||
                (ok_(cudaMalloc((void **)&d.views, (size_t)N * sizeof(SptView)), "views") &&
                 ok_(cudaMalloc((void **)&d.grid, ((size_t)d.gridn + 1u) * sizeof(uint32_t)), "grid"))) &&
@@ -251,10 +253,11 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
             if (!step) every = 4;
         } else {
             if (!(step & 1u)) k_view_insert<<<G, B, 0, st>>>(d);
-            step++;
+            step += d.gather > 0.0f ? 1u : 2u; /* no view paths */
+            if (step >= 2u * d.iters) break;
         }
-        if (step >= 2u * (d.gather > 0.0f ? d.iters : 1u) && step > 1u) break;
         spt_light_iteration(&d, step / 2u);
+        if (step & 1u) k_aim_build<<<1, 1, 0, st>>>(d);
         if (step & 1u) k_light_start<<<G, B, 0, st>>>(d, P, rays, S);
         else k_view_start<<<G, B, 0, st>>>(d, P, rays, S);
     }
@@ -278,7 +281,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     if (b_hits) lrt_cuda_dbuffer_free(c->e, b_hits);
     if (b_occ) lrt_cuda_dbuffer_free(c->e, b_occ);
     void *ptrs[] = {nrm, env_cdf, verts, uvs, tex, cdf, pmf, tril, cmf, mat, ltris, mats, P, S,
-                    dxyz, dbands, dpm, dalive, prog, texels, rec, d.views, d.grid};
+                    dxyz, dbands, dpm, dalive, prog, texels, rec, d.views, d.grid, d.aim};
     for (void *p : ptrs) if (p) cudaFree(p);
     return ok ? 1 : 0;
 }

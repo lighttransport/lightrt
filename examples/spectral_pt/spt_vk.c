@@ -31,8 +31,9 @@ typedef struct ShadePush {
     float tan_h, tan_w;
     uint32_t iter, per, extra, gridn;
     float hero, perpix, gather;
+    uint32_t aim; /* aimdir, and aimsub << 16 */
 } ShadePush;
-_Static_assert(sizeof(ShadePush) == 120, "push layout must match spt_shade.comp");
+_Static_assert(sizeof(ShadePush) == 124, "push layout must match spt_shade.comp");
 
 typedef struct {
     SptRenderer base;
@@ -289,7 +290,9 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         (VkDeviceSize)N * 3 * sizeof(float), (VkDeviceSize)N * SPT_NBANDS * sizeof(float),
         (VkDeviceSize)N * sizeof(int32_t), 4u,
         kh->nprog ? (VkDeviceSize)N * (SPT_GR_N + SPT_MED_N) * sizeof(float) : 4u, kh->nprog ? (VkDeviceSize)kh->ntexels * 4u : 4u,
-        gather ? (VkDeviceSize)N * sizeof(SptView) : 4u, gather ? (VkDeviceSize)(1u + kh->k.gridn) * 4u : 4u,
+        gather ? (VkDeviceSize)N * sizeof(SptView) : 4u,
+        /* the grid, then SptKScene.aim */
+        kh->k.caustics ? (VkDeviceSize)(1u + kh->k.gridn + 6u * SPT_AIM_MAX * SPT_AIM_MAX) * 4u : 4u,
         vol ? sizeof *vinfo : 4u, vol ? (VkDeviceSize)vwords * 4u : 4u};
     /* Everything lives in device-local memory: the wavefront state is read and
      * written at every bounce, and through host-visible memory each of those
@@ -418,6 +421,11 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                 }
                 spt_light_iteration(&kl, step / 2u);
                 sp.iter = kl.iter; sp.per = kl.per; sp.extra = kl.extra; sp.hero = kl.hero; sp.perpix = kl.perpix;
+                sp.aim = kl.aimdir | kl.aimsub << 16;
+                if (step & 1u) {
+                    sp.mode = 6; /* where the particles start */
+                    record(cb, shade, set_shade, &sp, sizeof sp, 1, 1);
+                }
             }
             sp.mode = light && !(step & 1u) ? 4 : 0;
             record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
@@ -453,7 +461,7 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
             shade++, lb++, glass++;
             step = kl.gather > 0.0f ? 0u : 1u;
             if (!step && chunk_n > 8) chunk_n = 8; /* many short runs */
-        } else if (++step >= 2u * kl.iters) break;
+        } else if ((step += kl.gather > 0.0f ? 1u : 2u) >= 2u * kl.iters) break; /* no view paths */
         chunk = -1; /* start the particles */
     }
     if (!ok) fprintf(stderr, "vk: %s\n", lrt_vk_engine_last_error(e));
