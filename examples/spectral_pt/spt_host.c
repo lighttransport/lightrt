@@ -153,7 +153,7 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     for (size_t t = 0; t < s->ntris; t++) nc += CASTS(t);
     if (!nc) return 1;
     o->cast_tris = (uint32_t *)malloc((s->nlights + nc) * sizeof(uint32_t));
-    o->cast_cdf = (float *)malloc((s->nlights + nc) * sizeof(float));
+    o->cast_cdf = (float *)malloc((s->nlights + 2 * nc) * sizeof(float)); /* the sun has its own: host_sun_cdf */
     if (!o->cast_tris || !o->cast_cdf) return 0;
     if (s->nlights) {
         memcpy(o->cast_tris, s->light_tris, s->nlights * sizeof(uint32_t));
@@ -196,6 +196,39 @@ static int host_caustics(SptKHost *o, const SptScene *s) {
     return 1;
 }
 
+static int host_thick(const SptMatK *m) { return (m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS && m->g_n; }
+
+/* Where the sun's particles aim, after the casters' areas: a triangle by the area it shows the
+ * sun. From the outside of closed glass the sun meets front faces only; a mirror, a thin wall or
+ * a mesh that is not closed it may meet from either side. The sun is a disc, so a face nearly
+ * edge-on to its centre keeps the weight of the disc's radius. */
+static void host_sun_cdf(SptKHost *o) {
+    SptKScene *k = &o->k;
+    if (!k->has_sun || !k->ncast) return;
+    const uint32_t *ct = o->cast_tris + k->nlights;
+    float *cc = o->cast_cdf + k->nlights + k->ncast;
+    const double st = sqrt(fmax(0.0, (double)k->sun_omc * (2.0 - (double)k->sun_omc)));
+    double sum = 0.0, total = 0.0;
+    for (int pass = 0; pass < 2; pass++) {
+        total = sum;
+        sum = 0.0;
+        for (uint32_t i = 0; i < k->ncast; i++) {
+            const SptMatK *m = &k->mats[k->mat[ct[i]]];
+            SptSurf sp;
+            spt_surf(k, ct[i], 0.0f, 0.0f, &sp);
+            float ng[3] = {sp.ng[0], sp.ng[1], sp.ng[2]};
+            spt_normalize(ng);
+            double c = spt_dot(ng, k->sun_dir), w = 0.0;
+            if (!(o->glass_closed && host_thick(m))) c = fabs(c);
+            if (c > -st) w = sp.area * fmax(fmax(c, st), 1e-3);
+            if (m->g_flags & SPT_GF_POLISH) w *= k->cast_polish;
+            sum += w;
+            if (pass) cc[i] = total > 0.0 ? (float)(sum / total) : (float)(i + 1u) / (float)k->ncast;
+        }
+    }
+    cc[k->ncast - 1u] = 1.0f;
+}
+
 /* Each kind of light gets the same share of the light samples. */
 static void light_shares(SptKScene *k) {
     const int ns = k->has_sun != 0, nl = k->nlights > 0, ne = k->env_n > 0, nf = k->vol && k->vol->lv.nflame > 0;
@@ -213,7 +246,6 @@ void spt_khost_volumes(SptKHost *o, const VdbVolumes *v) {
     light_shares(&o->k);
 }
 
-static int host_thick(const SptMatK *m) { return (m->g_flags & (SPT_GF_GLASS | SPT_GF_THIN)) == SPT_GF_GLASS && m->g_n; }
 
 /* The thick glass a point is inside, as a media record md: a ray from it meets such a medium's
  * surface from within before it has met it from outside (a closed mesh). The nearest exit is the
@@ -322,7 +354,9 @@ static uint32_t host_root(uint32_t *up, uint32_t a) {
     return a;
 }
 typedef struct HostPart { double volume; float lo[3], hi[3]; } HostPart;
-static void host_check_glass(const SptKScene *k, const uint32_t *tris, size_t n) {
+/* Returns 1 if the glass is closed with the normals out. */
+static int host_check_glass(const SptKScene *k, const uint32_t *tris, size_t n) {
+    int good = 0;
     HostVert *v = (HostVert *)malloc(3 * n * sizeof *v);
     uint32_t *id = (uint32_t *)malloc(3 * n * sizeof *id), *up = (uint32_t *)malloc(3 * n * sizeof *up);
     uint64_t *edge = (uint64_t *)malloc(3 * n * sizeof *edge);
@@ -386,11 +420,13 @@ static void host_check_glass(const SptKScene *k, const uint32_t *tris, size_t n)
         if (!cavity) {
             fprintf(stderr, "warning: thick glass is inside out (normals point in): the camera and lamps are "
                             "taken to be inside it, and caustics will disagree with camera paths\n");
-            break;
+            goto done;
         }
     }
+    good = 1;
 done:
     free(v); free(id); free(up); free(edge); free(part);
+    return good;
 }
 
 static int host_nested(SptKHost *o) {
@@ -402,7 +438,7 @@ static int host_nested(SptKHost *o) {
     if (!tris) return 0;
     for (size_t t = 0, at = 0; t < o->ntris; t++)
         if (host_thick(&k->mats[k->mat[t]])) tris[at++] = (uint32_t)t;
-    host_check_glass(k, tris, n);
+    o->glass_closed = host_check_glass(k, tris, n);
     host_media(o, tris, n, k->cam.eye, k->cam_med);
     float *lamps = k->caustics && k->nlights ? (float *)calloc(k->nlights, SPT_MED_N * sizeof(float)) : NULL;
     int any = 0, ok = 1;
@@ -628,6 +664,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
     c->tan_w = c->tan_h * (float)w / (float)h;
     if (!host_caustics(o, s)) { spt_khost_free(o); return 0; }
     if (!host_nested(o)) { spt_khost_free(o); return 0; }
+    host_sun_cdf(o);
     return 1;
 }
 

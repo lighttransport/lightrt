@@ -106,17 +106,19 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
         p->T[j] = j < 3 ? (float)SPT_NLAMBDA / 3.0f : 0.0f;
         p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
     }
-    const uint32_t q = spt_cdf_find(s->light_cdf + s->nlights, s->ncast, spt_rnd(i, pass, 0u, 4u, s->seed));
+    const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
+    const int from_sun = spt_rnd(i, pass, 0u, 1u, s->seed) < ps;
+    const float *cast = s->light_cdf + s->nlights + (from_sun ? s->ncast : 0u);
+    const uint32_t q = spt_cdf_find(cast, s->ncast, spt_rnd(i, pass, 0u, 4u, s->seed));
     float su = sqrtf(spt_rnd(i, pass, 0u, 5u, s->seed)), sv = spt_rnd(i, pass, 0u, 6u, s->seed);
     SptSurf y;
     sh->light = s->light_tris[s->nlights + q];
     spt_surf(s, sh->light, sv * su, 1.0f - su, &y);
     spt_normalize(y.ng);
     float u1 = spt_rnd(i, pass, 0u, 2u, s->seed), u2 = spt_rnd(i, pass, 0u, 3u, s->seed);
-    const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
     float d[3], o[3], w = s->cast_area;
     if (s->mats[s->mat[sh->light]].g_flags & SPT_GF_POLISH) w /= s->cast_polish;
-    if (spt_rnd(i, pass, 0u, 1u, s->seed) < ps) {
+    if (from_sun) {
         float t = u1 * s->sun_omc, ct = 1.0f - t, st = sqrtf(t * (2.0f - t)), ph = 2.0f * SPT_PI * u2;
         float sx[3], sy[3];
         spt_frame(s->sun_dir, sx, sy);
@@ -124,7 +126,8 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
             d[c] = -(st * cosf(ph) * sx[c] + st * sinf(ph) * sy[c] + ct * s->sun_dir[c]);
             o[c] = y.p[c] - d[c] * s->far;
         }
-        w *= 2.0f * SPT_PI * s->sun_omc / ps * fabsf(spt_dot(y.ng, d));
+        const float prob = cast[q] - (q ? cast[q - 1u] : 0.0f);
+        w = prob > 0.0f ? y.area / prob * 2.0f * SPT_PI * s->sun_omc / ps * fabsf(spt_dot(y.ng, d)) : 0.0f;
         for (int j = 0; j < 3; j++) p->T[j] *= w * spt_tex(s->tex, s->sun_off, 1u, 1u, 0.0f, 0.0f, p->lam[j]);
     } else {
         /* the lamp's number picks the triangle, its remainder a point's first coordinate */

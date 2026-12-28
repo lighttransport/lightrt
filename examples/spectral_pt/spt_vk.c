@@ -53,8 +53,9 @@ static int pack_scene(const SptKHost *kh, float **pf, size_t *nf, uint32_t **pu,
     const size_t nlc = kh->nlights + kh->k.ncast; /* the glass triangles follow the lights */
     size_t nl = nlc ? nlc : 1, np = kh->nlights ? kh->nlights : 1;
     size_t env_sz = kh->env_n ? kh->env_n + 1 : 1;
+    const size_t ncdf = nl + (kh->k.has_sun ? kh->k.ncast : 0u); /* the sun's casters */
     static const float zero_env = 0.0f;
-    size_t fsz[9] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, nl, np, kh->ntris,
+    size_t fsz[9] = {kh->ntris * 9, kh->ntris * 6, kh->ntex, ncdf, np, kh->ntris,
                      (size_t)SPT_NB * 3, kh->ntris * 9, env_sz};
     const float *fsrc[9] = {kh->k.verts, kh->k.uvs, kh->tex, kh->k.light_cdf,
                             kh->k.light_pmf, kh->k.tri_light, kh->cmf, kh->k.nrm,

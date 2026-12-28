@@ -191,7 +191,8 @@ typedef struct SptKScene {
     uint32_t glass;  /* a material has SPT_GF_GLASS or SPT_GF_LOBE */
     uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
     /* spt_light.h: particles per pixel (0: off), the casters' triangles after the lights in
-     * light_tris and light_cdf, their area, and a distance that leaves the scene */
+     * light_tris and light_cdf, their area, and a distance that leaves the scene. With a sun,
+     * light_cdf has ncast more entries: where its particles aim (host_sun_cdf) */
     uint32_t caustics, ncast;
     float cast_area, far;   /* cast_area: polished triangles (SPT_GF_POLISH) count cast_polish of theirs */
     float cast_polish;

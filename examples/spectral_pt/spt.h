@@ -117,6 +117,7 @@ typedef struct SptKHost {
     uint32_t *prog;   /* instructions of all graph programs */
     uint32_t *cast_tris; /* with caustics: the lights and the thick glass triangles */
     float *cast_cdf;
+    int glass_closed;    /* all thick glass is closed with the normals out */
     float cmf[SPT_NB * 3];
     size_t nprog, ntexels; /* words */
     size_t ntris, nmats, ntex, nlights, env_n;

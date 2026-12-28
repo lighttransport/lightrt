@@ -156,6 +156,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
     lrt_cuda_dbuffer *b_rays = 0, *b_srays = 0, *b_hits = 0, *b_occ = 0;
     lrt_result err = LRT_RESULT_OK;
     size_t nl = kh->nlights ? kh->nlights : 1, nc = kh->k.ncast ? kh->nlights + kh->k.ncast : nl;
+    const size_t ncdf = nc + (kh->k.has_sun ? kh->k.ncast : 0u); /* the sun's casters */
     bool ok = st != 0 &&
               upload(&verts, kh->k.verts, kh->ntris * 9) &&
               upload(&uvs, kh->k.uvs, kh->ntris * 6) &&
@@ -164,7 +165,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
               upload(&mats, kh->mats, kh->nmats) &&
               upload(&tex, kh->tex, kh->ntex) &&
               upload(&ltris, kh->k.light_tris, nc) &&
-              upload(&cdf, kh->k.light_cdf, nc) &&
+              upload(&cdf, kh->k.light_cdf, ncdf) &&
               upload(&pmf, kh->k.light_pmf, nl) &&
               upload(&tril, kh->k.tri_light, kh->ntris) &&
               upload(&cmf, kh->cmf, (size_t)SPT_NB * 3) &&

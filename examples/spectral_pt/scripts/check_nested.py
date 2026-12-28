@@ -171,7 +171,7 @@ def main():
     sunny = (room, glass("g", 1.5, "lb_transmission_color 0.6 0.8 0.7\nlb_transmission_depth 2\n")
              + "newmtl white\nKd 0.7 0.7 0.7\nlb_specular 0\n", "0 0.5 1.6", "0 -1 -0.3")
     sun = dict(room=False, env=a.out / "sun.env")
-    # (the sun's particles are noisy here: 256 of them per pixel give about 1.5 %)
+    # (256 particles per pixel give a spread of about 0.5 % here)
     check("sunlit", lit(a, "sun_lt", *sunny, 256, 256, **sun), lit(a, "sun_pt", *sunny, 0, 4096, **sun), 4e-2)
 
     # thick glass that is not closed with the normals out is reported; a hollow is not

@@ -73,23 +73,26 @@ void light_start(uint i) {
     vec4 lam = vec4(LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)), 0.0);
     lam.w = lam.x;
     vec4 T = vec4(vec3(float(NL) / 3.0), 0.0);
-    const uint target = light_tris(pc.nlights + cdf_find(pc.nlights, NCAST, rnd(i, pass_, 0u, 4u)));
+    const float ps = HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0;
+    const bool from_sun = rnd(i, pass_, 0u, 1u) < ps;
+    const uint cast_ = pc.nlights + (from_sun ? NCAST : 0u), q = cdf_find(cast_, NCAST, rnd(i, pass_, 0u, 4u));
+    const uint target = light_tris(pc.nlights + q);
     float su = sqrt(rnd(i, pass_, 0u, 5u)), sv = rnd(i, pass_, 0u, 6u), pdf = 0.0;
     S[i].light = target;
     Surf y = surf(target, sv * su, 1.0 - su);
     y.ng = safe_normalize(y.ng);
     float u1 = rnd(i, pass_, 0u, 2u), u2 = rnd(i, pass_, 0u, 3u);
-    const float ps = HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0;
     vec3 d, o;
     float w = CAST_AREA;
     if ((mats(mat(target) * 24u + 23u) & SPT_GF_POLISH) != 0u) w /= CAST_POLISH;
-    if (rnd(i, pass_, 0u, 1u) < ps) {
+    if (from_sun) {
         float t = u1 * SUN_OMC, ct = 1.0 - t, st = sqrt(t * (2.0 - t)), ph = 2.0 * PI * u2;
         vec3 sdir = SUN_DIR, sx, sy;
         frame(sdir, sx, sy);
         d = -(st * cos(ph) * sx + st * sin(ph) * sy + ct * sdir);
         o = y.p - d * FAR;
-        w *= 2.0 * PI * SUN_OMC / ps * abs(dot(y.ng, d));
+        const float prob = light_cdf(cast_ + q) - (q != 0u ? light_cdf(cast_ + q - 1u) : 0.0);
+        w = prob > 0.0 ? y.area / prob * 2.0 * PI * SUN_OMC / ps * abs(dot(y.ng, d)) : 0.0;
         for (uint j = 0u; j < 3u; j++) T[j] *= w * tex_eval(SUN_OFF, 1u, 1u, 0.0, 0.0, lam[j]);
     } else {
         const uint li = cdf_find(0u, pc.nlights, u1), lt = light_tris(li), lb = mat(lt) * 24u;
