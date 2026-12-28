@@ -91,7 +91,7 @@ def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True, env=None):
 
 def graph_tint(a, name, mesh, varying, eye, target, caustics, spp, window=False):
     """lit() with materials from MaterialX: "g" is glass tinted by a constant, or by a graph that
-    uses the texture coordinates and comes to the same colour."""
+    uses the texture coordinates and comes to the same colour; "h" is a paler one, likewise."""
     d = a.out
     floor = "o floor\nv -3 -1.05 -3\nv -3 -1.05 3\nv 3 -1.05 3\nv 3 -1.05 -3\nf -4 -3 -2\nf -4 -2 -1\n"
     colour = '<input name="transmission_color" type="color3" value="0.25, 0.5, 0.75"/>'
@@ -114,6 +114,11 @@ def graph_tint(a, name, mesh, varying, eye, target, caustics, spp, window=False)
                      '<input name="value2" type="float" value="1.4"/><input name="in1" type="color3" value="1, 1, 1"/>'
                      '<input name="in2" type="color3" value="0.001, 0.001, 0.001"/></ifgreater>')
             colour = '<input name="transmission_color" type="color3" nodename="tint"/>'
+    pale = '<input name="transmission_color" type="color3" value="0.8, 0.8, 0.8"/>'
+    if varying and not window:
+        nodes += ('<multiply name="paler" type="color3"><input name="in1" type="color3" value="0.8, 0.8, 0.8"/>'
+                  '<input name="in2" type="float" nodename="one"/></multiply>')
+        pale = '<input name="transmission_color" type="color3" nodename="paler"/>'
     def surface(m, inputs):
         return (f'<open_pbr_surface name="s_{m}" type="surfaceshader">{inputs}</open_pbr_surface>'
                 f'<surfacematerial name="mat_{m}" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s_{m}"/></surfacematerial>')
@@ -121,9 +126,10 @@ def graph_tint(a, name, mesh, varying, eye, target, caustics, spp, window=False)
     c = lambda n, v: f'<input name="{n}" type="color3" value="{v}"/>'
     (d / f"{name}.mtlx").write_text('<?xml version="1.0"?>\n<materialx version="1.39">' + nodes
         + surface("g", f("transmission_weight", 1) + f("specular_roughness", 0) + f("transmission_depth", 0.01 if window else 1) + colour)
+        + surface("h", f("transmission_weight", 1) + f("specular_roughness", 0) + f("transmission_depth", 1) + pale)
         + surface("floor", c("base_color", "0.7, 0.7, 0.7") + f("specular_weight", 0))
         + surface("lamp", c("base_color", "0, 0, 0") + f("specular_weight", 0) + f("emission_luminance", 6))
-        + '<look name="l">' + "".join(f'<materialassign name="as_{m}" geom="{m}" material="mat_{m}"/>' for m in ("g", "floor", "lamp"))
+        + '<look name="l">' + "".join(f'<materialassign name="as_{m}" geom="{m}" material="mat_{m}"/>' for m in ("g", "h", "floor", "lamp"))
         + "</look></materialx>\n")
     (d / f"{name}.obj").write_text(floor + mesh.replace("usemtl ", "o ") + "\n")
     (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov 40\n")
@@ -233,6 +239,13 @@ def main():
     # out through a clear patch of glass that is near opaque elsewhere: the mean must not be applied
     got = [graph_tint(a, "window", box("g", 1.5, 1.5) + above, v, "0 -1 0.2", "0 3 0", 0, 64, window=True) for v in (False, True)]
     check("window", got[1], got[0], 5e-3)
+
+    # inside two that overlap: leaving the one that is not on top absorbs no more than the top does
+    two = shifted(box("g", 1, 1), -0.5) + "\n" + shifted(box("h", 1, 0.9), 0.5)
+    side = "o lamp\nv -4 -1 -1\nv -4 1 -1\nv -4 1 1\nv -4 -1 1\nf -4 -3 -2\nf -4 -2 -1\n"
+    for caustics in (0, 16):
+        got = [graph_tint(a, "two", two + "\n" + side, v, "0 0 0", "-1 0 0", caustics, 512) for v in (False, True)]
+        check(f"two {caustics}", got[1], got[0], 5e-3)
 
     # thick glass that is not closed with the normals out is reported; a hollow is not
     def reverse(mesh):

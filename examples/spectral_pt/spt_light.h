@@ -441,11 +441,11 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         for (int j = 0; j < 3; j++)
             sig[j] = spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_TSCAT]);
         if (md) {
-            if (left >= 0 && md[3 + SPT_MED_W * left] < 0.0f) /* the camera's medium: now its colour is known */
+            const int learn = left >= 0 && md[3 + SPT_MED_W * left] < 0.0f; /* the camera's medium: now known */
+            if (left >= 0 && (learn || leaving))
                 for (int j = 0; j < 3; j++) {
-                    md[3 + SPT_MED_W * left + j] = sig[j];
-                    p->sigma[j] = sig[j];
-                    p->T[j] *= expf(-sig[j] * hits[i].t);
+                    if (learn) md[3 + SPT_MED_W * left + j] = sig[j];
+                    if (leaving) { p->sigma[j] = sig[j]; p->T[j] *= expf(-sig[j] * hits[i].t); }
                 }
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
             /* no step in the index, or inside a medium of higher priority: straight on */

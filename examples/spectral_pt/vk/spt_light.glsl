@@ -259,7 +259,8 @@ void light_shade(uint i) {
     if (view) P[i].sigma.w += ht;
     vec4 T = P[i].T;
     vec3 sigma = P[i].sigma.xyz;
-    if (!(GLASS && med_leaving(med_base(i), tri, -wi))) T.xyz *= exp(-sigma * ht);
+    const bool leaving = GLASS && med_leaving(med_base(i), tri, -wi);
+    if (!leaving) T.xyz *= exp(-sigma * ht);
     float before = max(max(T.x, T.y), T.z);
 
     Surf sp = surf(tri, hu, hv);
@@ -390,10 +391,10 @@ void light_shade(uint i) {
         sig = glass_sigma(g.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
         if (med) {
             uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
-            if (left >= 0 && REC[e] < 0.0) { // the camera's medium: now its colour is known
-                REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z;
-                P[i].sigma.xyz = sig;
-                T.xyz *= exp(-sig * ht);
+            const bool learn = left >= 0 && REC[e] < 0.0; // the camera's medium: now its colour is known
+            if (left >= 0 && (learn || leaving)) {
+                if (learn) { REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z; }
+                if (leaving) { P[i].sigma.xyz = sig; T.xyz *= exp(-sig * ht); }
             }
             ior = max(1.0, min(3.0, g.q.specular_ior));
             // no step in the index, or inside a medium of higher priority: straight on;

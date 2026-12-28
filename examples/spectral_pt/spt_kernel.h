@@ -1070,10 +1070,12 @@ SPT_FN void spt_med_sigma(const SptKScene *s, const float *md, float sigma[3]) {
 }
 
 /* The stretch ending on triangle tri leaves the medium on top, whose colour is not known yet:
- * the surface there has it, so the estimate is not applied to this stretch. */
+ * the surface there has it, so the flight step applies nothing and the surface step this colour.
+ * Every stretch is absorbed by exactly one of the two (the Lean model: MediaAbsorb.lean). */
 SPT_FN int spt_med_leaving(const SptKScene *s, const float *md, uint32_t tri, const float *dir) {
     const int k = spt_med_top(s, md, -1);
     if (k < 0 || !(md[3 + SPT_MED_W * k] < 0.0f) || (uint32_t)md[1 + SPT_MED_W * k] != s->mat[tri]) return 0;
+    if (s->mats[s->mat[tri]].g_flags & SPT_GF_LOBE) return 0; /* its surface step keeps no media */
     SptSurf sp;
     spt_surf(s, tri, 0.0f, 0.0f, &sp);
     return spt_dot(sp.ng, dir) > 0.0f;
@@ -1215,8 +1217,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     const int caustic = s->caustics && (mirror & SPT_VIA_CAUSTIC) == SPT_VIA_CAUSTIC; /* spt_light.h draws it */
     if (s->cone_px > 0.0f && !p->medium && h->prim_id != SPT_NO_HIT) p->cone += spt_cone(s, p) * h->t;
     const float *md0 = with_lb == 2 ? spt_med(s, i) : (const float *)0;
-    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT && /* a segment inside glass */
-        !(md0 && spt_med_leaving(s, md0, h->prim_id, r->dir)))
+    const int leaving = md0 && !p->medium && h->prim_id != SPT_NO_HIT && spt_med_leaving(s, md0, h->prim_id, r->dir);
+    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT && !leaving) /* a segment inside glass */
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * h->t);
     /* inside a medium: the flight ended in a scattering event (no hit) or at
      * the boundary */
@@ -1542,12 +1544,12 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (md) {
             const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], inside, ior);
             left = f.left;
-            if (left >= 0 && md[3 + SPT_MED_W * left] < 0.0f) { /* the camera's medium: now its colour is known */
+            const int learn = left >= 0 && md[3 + SPT_MED_W * left] < 0.0f; /* the camera's medium: now known */
+            if (left >= 0 && (learn || leaving)) {
                 for (int j = 0; j < 3; j++) {
                     float sig = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
-                    md[3 + SPT_MED_W * left + j] = sig;
-                    p->sigma[j] = sig;
-                    p->T[j] *= expf(-sig * h->t);
+                    if (learn) md[3 + SPT_MED_W * left + j] = sig;
+                    if (leaving) { p->sigma[j] = sig; p->T[j] *= expf(-sig * h->t); }
                 }
             }
             if (f.outer > 0.0f) {

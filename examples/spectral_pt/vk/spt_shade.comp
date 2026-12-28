@@ -317,7 +317,7 @@ bool med_leaving(uint b, uint tri, vec3 dir) {
     int k = med_top(b, -1);
     if (k < 0) return false;
     uint e = b + 1u + uint(SPT_MED_W * k);
-    if (!(REC[e + 2u] < 0.0) || uint(REC[e]) != mat(tri)) return false;
+    if (!(REC[e + 2u] < 0.0) || uint(REC[e]) != mat(tri) || (mats(mat(tri) * 24u + 23u) & SPT_GF_LOBE) != 0u) return false;
     return dot(surf(tri, 0.0, 0.0).ng, dir) > 0.0;
 }
 void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, else leave entry k
@@ -912,7 +912,8 @@ void shade(uint i) {
         float pb = P[i].pdf_bsdf;
         P[i].cone += (pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX) * ht;
     }
-    if (GLASS && P[i].medium == 0u && prim != NO_HIT && !med_leaving(med_base(i), prim, vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]))) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
+    const bool leaving = GLASS && P[i].medium == 0u && prim != NO_HIT && med_leaving(med_base(i), prim, vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]));
+    if (GLASS && P[i].medium == 0u && prim != NO_HIT && !leaving) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
 
 #ifdef SPT_LB
     const bool exiting = false, ggx = false;
@@ -1189,11 +1190,11 @@ void shade(uint i) {
             if (inside)
                 for (left = top; left >= 0 && uint(REC[mb_med + 1u + uint(SPT_MED_W * left)]) != mat(tri);) left--;
             uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
-            if (left >= 0 && REC[e] < 0.0) { // the camera's medium: now its colour is known
+            const bool learn = left >= 0 && REC[e] < 0.0; // the camera's medium: now its colour is known
+            if (left >= 0 && (learn || leaving)) {
                 vec3 sig = glass_sigma(lbs.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
-                REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z;
-                P[i].sigma.xyz = sig;
-                T.xyz *= exp(-sig * ht);
+                if (learn) { REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z; }
+                if (leaving) { P[i].sigma.xyz = sig; T.xyz *= exp(-sig * ht); }
             }
             top = med_top(mb_med, left);
             if (top >= 0 && !(inside && left < 0)) {
