@@ -51,7 +51,7 @@ vpath %.c $(sort $(dir $(TP)))
 $(BUILD)/spectral_pt: $(APP_O) $(TP_O) $(CU_O)
 	$(LINK) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/%.o: %.c spt.h spt_kernel.h spt_light.h spt_graph.h spt_graph_ops.h spt_graph_build.h spt_media_check.h generated/nested_media.inc $(LB_H) | $(BUILD)/tp
+$(BUILD)/%.o: %.c spt.h spt_kernel.h spt_light.h spt_graph.h spt_graph_ops.h spt_graph_build.h spt_media_check.h generated/nested_media.inc generated/media_absorb.inc $(LB_H) | $(BUILD)/tp
 	$(CC) $(CFLAGS) $(WARN) -c $< -o $@
 
 $(BUILD)/tp/%.o: %.c | $(BUILD)/tp

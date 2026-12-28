@@ -329,10 +329,8 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     float before = 0.0f;
     const float *md0 = spt_med(s, i);
     const int leaving = md0 && spt_med_leaving(s, md0, tri, r->dir); /* before r is made inert */
-    for (int j = 0; j < 3; j++) {
-        if (!leaving && p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * hits[i].t);
-        before = fmaxf(before, p->T[j]);
-    }
+    spt_med_flight(p->T, p->sigma, leaving, hits[i].t);
+    for (int j = 0; j < 3; j++) before = fmaxf(before, p->T[j]);
 
     SptSurf sp;
     SptLHit h;
@@ -441,12 +439,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         for (int j = 0; j < 3; j++)
             sig[j] = spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_TSCAT]);
         if (md) {
-            const int learn = left >= 0 && md[3 + SPT_MED_W * left] < 0.0f; /* the camera's medium: now known */
-            if (left >= 0 && (learn || leaving))
-                for (int j = 0; j < 3; j++) {
-                    if (learn) md[3 + SPT_MED_W * left + j] = sig[j];
-                    if (leaving) { p->sigma[j] = sig[j]; p->T[j] *= expf(-sig[j] * hits[i].t); }
-                }
+            spt_med_learn(md, left, leaving, sig, p->sigma, p->T, hits[i].t);
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
             /* no step in the index, or inside a medium of higher priority: straight on */
             SptMedSurf mf = {-1, -1, 0, 0.0f, 0};

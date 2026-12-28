@@ -371,8 +371,15 @@ static const SptMedSeq med_seq[] = {
 #include "generated/nested_media.inc"
 #undef MED_SEQ
 };
+static const SptAbsorbEv absorb_ev[] = {
+#define MEDA_EV(p0, p1, p2, n, e0, e1, e2, e3, hit, inside, colour, total, a0, a1, a2, a3) \
+    {{p0, p1, p2}, n, {e0, e1, e2, e3}, hit, inside, colour, total, {a0, a1, a2, a3}},
+#include "generated/media_absorb.inc"
+#undef MEDA_EV
+};
 #ifdef SPT_HAVE_CUDA
 int spt_cuda_check_media(const SptMedSeq *seq, int nseq, const SptMedEv *ev, int nev);
+int spt_cuda_check_absorb(const SptAbsorbEv *ev, int nev);
 #endif
 
 static int media(const char *backend) {
@@ -387,7 +394,16 @@ static int media(const char *backend) {
     else
         return 1; /* the GLSL copy is not replayed */
     printf("media (%s): %d of %d events differ from the model\n", backend, bad, nev);
-    return bad == 0;
+    const int na = (int)(sizeof absorb_ev / sizeof absorb_ev[0]);
+    int off = 0;
+    if (!strcmp(backend, "cpu"))
+        for (int i = 0; i < na; i++) off += spt_absorb_replay(&absorb_ev[i]);
+#ifdef SPT_HAVE_CUDA
+    else
+        off = spt_cuda_check_absorb(absorb_ev, na);
+#endif
+    printf("absorb (%s): %d of %d stretches differ from the model\n", backend, off, na);
+    return bad == 0 && off == 0;
 }
 
 int spt_check_glass(const char *backend, const char *part) {

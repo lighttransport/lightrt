@@ -1081,6 +1081,24 @@ SPT_FN int spt_med_leaving(const SptKScene *s, const float *md, uint32_t tri, co
     return spt_dot(sp.ng, dir) > 0.0f;
 }
 
+/* The flight step of a stretch of length t: it absorbs by the colour held for the medium on top
+ * (sigma), unless the surface at its end does. */
+SPT_FN void spt_med_flight(float *T, const float *sigma, int leaving, float t) {
+    for (int j = 0; j < 3; j++) if (!leaving && sigma[j] > 0.0f) T[j] *= expf(-sigma[j] * t);
+}
+
+/* The surface step, at a surface of colour sig that leaves entry left (-1: none): the camera's or
+ * lamp's medium learns its colour here, and the stretch is absorbed by it if the flight step did
+ * not. spt_media_check replays both against the Lean model. */
+SPT_FN void spt_med_learn(float *md, int left, int leaving, const float *sig, float *sigma, float *T, float t) {
+    if (left < 0) return;
+    const int learn = md[3 + SPT_MED_W * left] < 0.0f;
+    for (int j = 0; j < 3; j++) {
+        if (learn) md[3 + SPT_MED_W * left + j] = sig[j];
+        if (leaving) { sigma[j] = sig[j]; T[j] *= expf(-sig[j] * t); }
+    }
+}
+
 /* Enters medium mat (k < 0), or leaves entry k. A medium beyond SPT_MED_MAX is not recorded. */
 SPT_FN void spt_med_cross(float *md, int k, uint32_t mat, float ior, const float sigma[3]) {
     int n = (int)md[0];
@@ -1218,8 +1236,8 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     if (s->cone_px > 0.0f && !p->medium && h->prim_id != SPT_NO_HIT) p->cone += spt_cone(s, p) * h->t;
     const float *md0 = with_lb == 2 ? spt_med(s, i) : (const float *)0;
     const int leaving = md0 && !p->medium && h->prim_id != SPT_NO_HIT && spt_med_leaving(s, md0, h->prim_id, r->dir);
-    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT && !leaving) /* a segment inside glass */
-        for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * h->t);
+    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT) /* a segment inside glass */
+        spt_med_flight(p->T, p->sigma, leaving, h->t);
     /* inside a medium: the flight ended in a scattering event (no hit) or at
      * the boundary */
     int exiting = 0, ggx = 0; /* ggx: a rough reflection off a medium, NEE below */
@@ -1544,13 +1562,11 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (md) {
             const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], inside, ior);
             left = f.left;
-            const int learn = left >= 0 && md[3 + SPT_MED_W * left] < 0.0f; /* the camera's medium: now known */
-            if (left >= 0 && (learn || leaving)) {
-                for (int j = 0; j < 3; j++) {
-                    float sig = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
-                    if (learn) md[3 + SPT_MED_W * left + j] = sig;
-                    if (leaving) { p->sigma[j] = sig; p->T[j] *= expf(-sig * h->t); }
-                }
+            if (left >= 0 && (leaving || md[3 + SPT_MED_W * left] < 0.0f)) {
+                float sig[3];
+                for (int j = 0; j < 3; j++)
+                    sig[j] = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+                spt_med_learn(md, left, leaving, sig, p->sigma, p->T, h->t);
             }
             if (f.outer > 0.0f) {
                 lb.q.outer_ior = f.outer;
