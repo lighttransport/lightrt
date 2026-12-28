@@ -259,7 +259,7 @@ void light_shade(uint i) {
     if (view) P[i].sigma.w += ht;
     vec4 T = P[i].T;
     vec3 sigma = P[i].sigma.xyz;
-    T.xyz *= exp(-sigma * ht);
+    if (!(GLASS && med_leaving(med_base(i), tri, -wi))) T.xyz *= exp(-sigma * ht);
     float before = max(max(T.x, T.y), T.z);
 
     Surf sp = surf(tri, hu, hv);

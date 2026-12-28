@@ -303,11 +303,22 @@ float med_scale(uint i) {
     float q = (c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c)) / med_ior(b, med_top(b, -1));
     return q * q;
 }
+// a colour below 0 is not known yet: -1 - v holds the estimate v, as spt_med_value
+vec3 med_value(vec3 v) { return max(mix(v, -1.0 - v, lessThan(v, vec3(0.0))), 0.0); }
 vec3 med_sigma(uint b) {
     int k = med_top(b, -1);
     if (k < 0) return vec3(0.0);
     uint e = b + 3u + uint(SPT_MED_W * k);
-    return max(vec3(REC[e], REC[e + 1u], REC[e + 2u]), 0.0);
+    return med_value(vec3(REC[e], REC[e + 1u], REC[e + 2u]));
+}
+// as spt_med_leaving: the stretch ending on tri leaves the medium on top, whose colour is not
+// known yet, so the estimate is not applied to it
+bool med_leaving(uint b, uint tri, vec3 dir) {
+    int k = med_top(b, -1);
+    if (k < 0) return false;
+    uint e = b + 1u + uint(SPT_MED_W * k);
+    if (!(REC[e + 2u] < 0.0) || uint(REC[e]) != mat(tri)) return false;
+    return dot(surf(tri, 0.0, 0.0).ng, dir) > 0.0;
 }
 void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, else leave entry k
     int n = int(REC[b]);
@@ -331,7 +342,7 @@ void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, 
 void med_resolve(uint b, vec3 lam) {
     for (int k = 0; MED_SIG != 0u && k < int(REC[b]); k++) {
         uint e = b + 1u + uint(SPT_MED_W * k), row = MED_SIG + uint(REC[e]) * 81u;
-        if (!(REC[e + 2u] < 0.0) || tex(row) < 0.0) continue;
+        if (!(REC[e + 2u] < 0.0)) continue;
         for (uint j = 0u; j < 3u; j++) {
             float x = clamp((lam[j] - LAMBDA0) / 5.0, 0.0, 80.0);
             uint at = min(uint(x), 79u);
@@ -901,7 +912,7 @@ void shade(uint i) {
         float pb = P[i].pdf_bsdf;
         P[i].cone += (pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX) * ht;
     }
-    if (GLASS && P[i].medium == 0u && prim != NO_HIT) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
+    if (GLASS && P[i].medium == 0u && prim != NO_HIT && !med_leaving(med_base(i), prim, vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]))) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
 
 #ifdef SPT_LB
     const bool exiting = false, ggx = false;

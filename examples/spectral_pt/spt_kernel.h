@@ -1061,9 +1061,22 @@ SPT_FN float spt_med_scale(const SptKScene *s, const float *md) {
     return q * q;
 }
 
+/* A colour below 0 is not known yet: -1 - v holds the estimate v (host_med_sigma). */
+SPT_FN float spt_med_value(float v) { return fmaxf(v < 0.0f ? -1.0f - v : v, 0.0f); }
+
 SPT_FN void spt_med_sigma(const SptKScene *s, const float *md, float sigma[3]) {
     int k = spt_med_top(s, md, -1);
-    for (int j = 0; j < 3; j++) sigma[j] = k < 0 ? 0.0f : fmaxf(md[3 + SPT_MED_W * k + j], 0.0f);
+    for (int j = 0; j < 3; j++) sigma[j] = k < 0 ? 0.0f : spt_med_value(md[3 + SPT_MED_W * k + j]);
+}
+
+/* The stretch ending on triangle tri leaves the medium on top, whose colour is not known yet:
+ * the surface there has it, so the estimate is not applied to this stretch. */
+SPT_FN int spt_med_leaving(const SptKScene *s, const float *md, uint32_t tri, const float *dir) {
+    const int k = spt_med_top(s, md, -1);
+    if (k < 0 || !(md[3 + SPT_MED_W * k] < 0.0f) || (uint32_t)md[1 + SPT_MED_W * k] != s->mat[tri]) return 0;
+    SptSurf sp;
+    spt_surf(s, tri, 0.0f, 0.0f, &sp);
+    return spt_dot(sp.ng, dir) > 0.0f;
 }
 
 /* Enters medium mat (k < 0), or leaves entry k. A medium beyond SPT_MED_MAX is not recorded. */
@@ -1092,7 +1105,7 @@ SPT_FN void spt_med_begin(const SptKScene *s, float *md, const float *src, const
     for (int k = 0; s->med_sig && k < (int)md[0]; k++) {
         float *e = md + 1 + SPT_MED_W * k;
         const float *row = s->tex + s->med_sig + (size_t)e[0] * SPT_NB;
-        if (!(e[2] < 0.0f) || row[0] < 0.0f) continue;
+        if (!(e[2] < 0.0f)) continue;
         for (int j = 0; j < 3; j++) {
             float x = fminf(fmaxf((lam[j] - SPT_LAMBDA0) / 5.0f, 0.0f), (float)(SPT_NB - 1));
             int at = (int)x < SPT_NB - 2 ? (int)x : SPT_NB - 2;
@@ -1201,7 +1214,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     p->mirror = 0u;
     const int caustic = s->caustics && (mirror & SPT_VIA_CAUSTIC) == SPT_VIA_CAUSTIC; /* spt_light.h draws it */
     if (s->cone_px > 0.0f && !p->medium && h->prim_id != SPT_NO_HIT) p->cone += spt_cone(s, p) * h->t;
-    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT) /* a segment inside glass */
+    const float *md0 = with_lb == 2 ? spt_med(s, i) : (const float *)0;
+    if (with_lb == 2 && !p->medium && h->prim_id != SPT_NO_HIT && /* a segment inside glass */
+        !(md0 && spt_med_leaving(s, md0, h->prim_id, r->dir)))
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * h->t);
     /* inside a medium: the flight ended in a scattering event (no hit) or at
      * the boundary */

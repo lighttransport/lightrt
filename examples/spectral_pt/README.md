@@ -352,10 +352,10 @@ Limits:
 - A path keeps four media; a fifth is left out, and the render says in how many
   pixels that happened.
 - A camera or lamp inside tinted glass has that glass's absorption from the
-  start of the path when its colour, depth and scattering are the same
-  everywhere. When a texture or the position drives them, a path learns the
-  colour at the first surface of that glass it meets, and what it met before is
-  not absorbed.
+  start of the path. Where a texture or the position drives its colour, depth or
+  scattering, the mean over the glass's surface stands in until the path meets
+  that surface and takes the colour there; a stretch that ends on something else
+  inside the glass keeps the mean.
 - The camera's and lamps' media are found by a ray cast, so glass meshes must be
   closed with normals outward; an open or inside-out mesh puts the far side "in
   glass", and particles and camera paths then disagree. Loading such a mesh

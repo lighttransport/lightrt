@@ -327,8 +327,10 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     if (m->sss) return;
     if (view) p->dist += hits[i].t;
     float before = 0.0f;
+    const float *md0 = spt_med(s, i);
+    const int leaving = md0 && spt_med_leaving(s, md0, tri, r->dir); /* before r is made inert */
     for (int j = 0; j < 3; j++) {
-        if (p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * hits[i].t);
+        if (!leaving && p->sigma[j] > 0.0f) p->T[j] *= expf(-p->sigma[j] * hits[i].t);
         before = fmaxf(before, p->T[j]);
     }
 

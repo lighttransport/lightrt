@@ -303,39 +303,72 @@ static void host_media(const SptKHost *o, const uint32_t *tris, size_t ntris, co
 
 /* The absorption spectrum of each thick glass that is the same everywhere, for paths that start
  * inside it: its program, run here. */
+/* The absorption of material m at the hit g, per band; sum: added to what it holds. */
+static void host_sigma_at(const SptKHost *o, const SptMatK *m, const SptGHit *g, float *sum) {
+    const SptKScene *k = &o->k;
+    for (int b = 0; b < SPT_NB; b += 3) {
+        float lam[SPT_NLAMBDA], rec[SPT_GR_N];
+        for (int j = 0; j < SPT_NLAMBDA; j++) lam[j] = SPT_LAMBDA0 + 5.0f * (float)(b + j < SPT_NB ? b + j : SPT_NB - 1);
+        memcpy(rec, o->tex + m->lb, sizeof rec);
+        spt_g_run(k->prog + m->g_off, m->g_n, o->tex + m->g_const, k->texels, o->tex, lam, g, rec);
+        for (int j = 0; j < 3 && b + j < SPT_NB; j++)
+            sum[b + j] += spt_glass_sigma(rec[SPT_GR_TRANSC + j], rec[SPT_GR_TDEPTH], rec[SPT_GR_TSCAT]);
+    }
+}
+
+/* The table spt_med_begin reads: what each thick material absorbs. One that varies over its
+ * surface (SPT_GF_VARY) is stored as -1 - its mean there, an estimate until the path meets it;
+ * a material without a row has -1, no absorption as far as is known. */
+#define HOST_TINT_POINTS 64
 static int host_med_sigma(SptKHost *o, const uint32_t *tris, size_t n) {
     SptKScene *k = &o->k;
     size_t nmats = 0;
     for (size_t t = 0; t < n; t++)
         if (k->mat[tris[t]] >= nmats) nmats = k->mat[tris[t]] + 1u;
     float *tex = (float *)realloc(o->tex, (o->ntex + nmats * SPT_NB) * sizeof(float));
-    if (!tex) return 0;
-    o->tex = tex;
-    k->tex = tex;
+    double *area = (double *)calloc(nmats, sizeof *area);
+    if (tex) { o->tex = tex; k->tex = tex; }
+    if (!tex || !area) { free(area); return 0; }
     float *tab = tex + o->ntex;
-    for (size_t m = 0; m < nmats; m++) tab[m * SPT_NB] = -1.0f;
+    for (size_t i = 0; i < nmats * SPT_NB; i++) tab[i] = -1.0f;
     for (size_t t = 0; t < n; t++) {
-        const size_t mat = k->mat[tris[t]];
-        const SptMatK *m = &k->mats[mat];
-        float *row = tab + mat * SPT_NB;
-        if (row[0] >= 0.0f || (m->g_flags & SPT_GF_VARY) || !m->g_n) continue;
-        for (int b = 0; b < SPT_NB; b += 3) {
-            float lam[SPT_NLAMBDA], rec[SPT_GR_N];
-            SptGHit g;
-            memset(&g, 0, sizeof g);
-            for (int j = 0; j < SPT_NLAMBDA; j++) lam[j] = SPT_LAMBDA0 + 5.0f * (float)(b + j < SPT_NB ? b + j : SPT_NB - 1);
-            memcpy(rec, tex + m->lb, sizeof rec);
-            spt_g_run(k->prog + m->g_off, m->g_n, tex + m->g_const, k->texels, tex, lam, &g, rec);
-            for (int j = 0; j < 3 && b + j < SPT_NB; j++)
-                row[b + j] = spt_glass_sigma(rec[SPT_GR_TRANSC + j], rec[SPT_GR_TDEPTH], rec[SPT_GR_TSCAT]);
-        }
+        SptSurf sp;
+        spt_surf(k, tris[t], 0.0f, 0.0f, &sp);
+        area[k->mat[tris[t]]] += sp.area;
     }
+    for (size_t mat = 0; mat < nmats; mat++) {
+        const SptMatK *m = &k->mats[mat];
+        float sum[SPT_NB] = {0.0f};
+        if (!(area[mat] > 0.0) || !m->g_n) continue;
+        const int points = (m->g_flags & SPT_GF_VARY) ? HOST_TINT_POINTS : 1;
+        const float dir[3] = {0.0f, 0.0f, 1.0f};
+        SptGHit g;
+        memset(&g, 0, sizeof g);
+        if (points == 1) host_sigma_at(o, m, &g, sum); /* the same everywhere */
+        else { /* at points spread evenly over the material's surface */
+            double before = 0.0;
+            int at = 0;
+            for (size_t t = 0; t < n && at < points; t++) {
+                if (k->mat[tris[t]] != mat) continue;
+                SptSurf sp;
+                spt_surf(k, tris[t], 0.0f, 0.0f, &sp);
+                before += sp.area;
+                for (; at < points && ((double)at + 0.5) / points * area[mat] <= before; at++) {
+                    float u = sqrtf(((float)at + 0.5f) / (float)points), v = (float)at * 0.61803399f;
+                    v -= floorf(v);
+                    spt_g_hit(k->verts, k->uvs, k->nrm, tris[t], u * (1.0f - v), u * v, dir, &g);
+                    host_sigma_at(o, m, &g, sum);
+                }
+            }
+        }
+        for (int b = 0; b < SPT_NB; b++)
+            tab[mat * SPT_NB + b] = (m->g_flags & SPT_GF_VARY) ? -1.0f - sum[b] / (float)points : sum[b];
+    }
+    free(area);
     k->med_sig = (uint32_t)o->ntex;
     o->ntex += nmats * SPT_NB;
     return 1;
 }
-
-/* The media of the camera and, for the particles, of each lamp triangle. */
 /* The media of the camera and lamps are found by casting a ray (host_media), and particles and
  * camera paths agree only on closed meshes with the normals out. Says so otherwise. Vertices are
  * welded by position, over all thick glass at once: a surface split between materials is closed. */

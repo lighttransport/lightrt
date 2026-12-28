@@ -89,6 +89,51 @@ def lit(a, name, mesh, mtl, eye, target, caustics, spp, room=True, env=None):
     return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
 
 
+def graph_tint(a, name, mesh, varying, eye, target, caustics, spp, window=False):
+    """lit() with materials from MaterialX: "g" is glass tinted by a constant, or by a graph that
+    uses the texture coordinates and comes to the same colour."""
+    d = a.out
+    floor = "o floor\nv -3 -1.05 -3\nv -3 -1.05 3\nv 3 -1.05 3\nv 3 -1.05 -3\nf -4 -3 -2\nf -4 -2 -1\n"
+    colour = '<input name="transmission_color" type="color3" value="0.25, 0.5, 0.75"/>'
+    nodes = ""
+    if varying:
+        nodes = ('<texcoord name="st" type="vector2"/>'
+                 '<dotproduct name="none" type="float"><input name="in1" type="vector2" nodename="st"/>'
+                 '<input name="in2" type="vector2" value="0, 0"/></dotproduct>'
+                 '<add name="one" type="float"><input name="in1" type="float" nodename="none"/><input name="in2" type="float" value="1"/></add>'
+                 '<multiply name="tint" type="color3"><input name="in1" type="color3" value="0.25, 0.5, 0.75"/>'
+                 '<input name="in2" type="float" nodename="one"/></multiply>')
+        colour = '<input name="transmission_color" type="color3" nodename="tint"/>'
+    if window: # clear above y = 1.4 and near opaque below, or clear everywhere
+        colour, nodes = '<input name="transmission_color" type="color3" value="1, 1, 1"/>', ""
+        if varying:
+            nodes = ('<position name="p" type="vector3"><input name="space" type="string" value="object"/></position>'
+                     '<dotproduct name="y" type="float"><input name="in1" type="vector3" nodename="p"/>'
+                     '<input name="in2" type="vector3" value="0, 1, 0"/></dotproduct>'
+                     '<ifgreater name="tint" type="color3"><input name="value1" type="float" nodename="y"/>'
+                     '<input name="value2" type="float" value="1.4"/><input name="in1" type="color3" value="1, 1, 1"/>'
+                     '<input name="in2" type="color3" value="0.001, 0.001, 0.001"/></ifgreater>')
+            colour = '<input name="transmission_color" type="color3" nodename="tint"/>'
+    def surface(m, inputs):
+        return (f'<open_pbr_surface name="s_{m}" type="surfaceshader">{inputs}</open_pbr_surface>'
+                f'<surfacematerial name="mat_{m}" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s_{m}"/></surfacematerial>')
+    f = lambda n, v: f'<input name="{n}" type="float" value="{v}"/>'
+    c = lambda n, v: f'<input name="{n}" type="color3" value="{v}"/>'
+    (d / f"{name}.mtlx").write_text('<?xml version="1.0"?>\n<materialx version="1.39">' + nodes
+        + surface("g", f("transmission_weight", 1) + f("specular_roughness", 0) + f("transmission_depth", 0.01 if window else 1) + colour)
+        + surface("floor", c("base_color", "0.7, 0.7, 0.7") + f("specular_weight", 0))
+        + surface("lamp", c("base_color", "0, 0, 0") + f("specular_weight", 0) + f("emission_luminance", 6))
+        + '<look name="l">' + "".join(f'<materialassign name="as_{m}" geom="{m}" material="mat_{m}"/>' for m in ("g", "floor", "lamp"))
+        + "</look></materialx>\n")
+    (d / f"{name}.obj").write_text(floor + mesh.replace("usemtl ", "o ") + "\n")
+    (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov 40\n")
+    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--mtlx", str(d / f"{name}.mtlx"), "--cam", str(d / f"{name}.cam"),
+                    "--w", "32", "--h", "24", "--spp", str(spp), "--depth", "24", "--caustics", str(caustics),
+                    "--backend", a.backend, "--out", str(d / name)], check=True, capture_output=True)
+    w, h, rows = read(d / f"{name}.exr")
+    return sum(sum(sum(r[j]) for r in rows) for j in range(len(rows[0]))) / (w * h * len(rows[0]))
+
+
 def stack(indices):
     """Reflectance head on of the interfaces between these media, incoherently added."""
     r = 0.0
@@ -173,6 +218,21 @@ def main():
     sun = dict(room=False, env=a.out / "sun.env")
     # (256 particles per pixel give a spread of about 0.5 % here)
     check("sunlit", lit(a, "sun_lt", *sunny, 256, 256, **sun), lit(a, "sun_pt", *sunny, 0, 4096, **sun), 4e-2)
+
+    # a tint that varies over the glass, here to the same colour everywhere, absorbs as a plain one:
+    # "within" from the estimate alone, "out" corrected to the exact colour at the surface
+    lamp = "o lamp\nv -0.3 0.2 -0.3\nv -0.3 0.2 0.3\nv 0.3 0.2 0.3\nv 0.3 0.2 -0.3\nf -4 -1 -2\nf -4 -2 -3\n"
+    lamp = lamp.replace("f -4 -1 -2\nf -4 -2 -3", "f -4 -3 -2\nf -4 -2 -1")
+    above = "o lamp\nv -0.7 3 -0.7\nv 0.7 3 -0.7\nv 0.7 3 0.7\nv -0.7 3 0.7\nf -4 -3 -2\nf -4 -2 -1\n"
+    for name, mesh, eye, target in (("within", box("g", 2, 2) + lamp, "0 0.5 1.6", "0 -0.5 0"),
+                                    ("out", box("g", 1.5, 1.5) + above, "0 0 1.2", "0 2 0")):
+        for caustics in (0, 16):
+            got = [graph_tint(a, "tint", mesh, v, eye, target, caustics, 256) for v in (False, True)]
+            check(f"{name} {caustics}", got[1], got[0], 5e-3)
+
+    # out through a clear patch of glass that is near opaque elsewhere: the mean must not be applied
+    got = [graph_tint(a, "window", box("g", 1.5, 1.5) + above, v, "0 -1 0.2", "0 3 0", 0, 64, window=True) for v in (False, True)]
+    check("window", got[1], got[0], 5e-3)
 
     # thick glass that is not closed with the normals out is reported; a hollow is not
     def reverse(mesh):
