@@ -154,6 +154,7 @@ def main():
     ap.add_argument("--bin", required=True, type=pathlib.Path)
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--backend", default="cpu")
+    ap.add_argument("--quick", action="store_true", help="leave out the three long renders, for CI")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     good = True
@@ -170,19 +171,22 @@ def main():
     alone = render(a, "alone", ball("g", 1), glass("g", 1.5))
     check("matched", render(a, "matched", ball("g", 1) + "\n" + ball("h", 0.6), glass("g", 1.5) + glass("h", 1.5)),
           alone, 2e-3)
-    mesh = box("g", 1, 0.3) + box("w", 0.9, 0.2) + quad("black", -0.5, 3)
-    check("layers", render(a, "layers", mesh, mtl + BLACK, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1.5, 1]), 1e-2)
+    if not a.quick:
+        mesh = box("g", 1, 0.3) + box("w", 0.9, 0.2) + quad("black", -0.5, 3)
+        check("layers", render(a, "layers", mesh, mtl + BLACK, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1.5, 1]), 1e-2)
     check("inside", render(a, "inside", ball("g", 1), glass("g", 1.5), eye="0 0 0", target="0 0 -1"), 2.25 * sky, 5e-3)
 
-    tint = "lb_transmission_color 0.3 0.8 0.5\nlb_transmission_depth 1\n"
-    water = glass("w", 1.33, tint) + glass("ice", 1.33)
-    thick = render(a, "ice", box("w", 1, 0.5) + box("ice", 0.9, 0.2), water, fov=3, spp=1024)
-    thin = render(a, "less", box("w", 1, 0.3), water, fov=3, spp=1024)
-    check("ice", thick, thin, 5e-3)
-    # water overlapping into glass: where both are, the glass of higher priority is
-    over = box("g", 1, 0.2, 0.2) + box("w", 0.9, 0.25, -0.15) + quad("black", -0.6, 3)
-    mtl = glass("g", 1.5, "lb_priority 1\n") + glass("w", 1.33) + BLACK
-    check("overlap", render(a, "overlap", over, mtl, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1]), 1e-2)
+    if not a.quick:
+        tint = "lb_transmission_color 0.3 0.8 0.5\nlb_transmission_depth 1\n"
+        water = glass("w", 1.33, tint) + glass("ice", 1.33)
+        thick = render(a, "ice", box("w", 1, 0.5) + box("ice", 0.9, 0.2), water, fov=3, spp=1024)
+        thin = render(a, "less", box("w", 1, 0.3), water, fov=3, spp=1024)
+        check("ice", thick, thin, 5e-3)
+    if not a.quick:
+        # water overlapping into glass: where both are, the glass of higher priority is
+        over = box("g", 1, 0.2, 0.2) + box("w", 0.9, 0.25, -0.15) + quad("black", -0.6, 3)
+        mtl = glass("g", 1.5, "lb_priority 1\n") + glass("w", 1.33) + BLACK
+        check("overlap", render(a, "overlap", over, mtl, fov=3, spp=4096), sky * stack([1, 1.5, 1.33, 1]), 1e-2)
     # caustics: the particles keep the media too, and a hidden surface changes nothing for them
     rough = lambda name, ior: glass(name, ior).replace("lb_roughness 0\n", "lb_roughness 0.15\n")
     look = ("0 1.2 4.5", "0 -0.6 0")

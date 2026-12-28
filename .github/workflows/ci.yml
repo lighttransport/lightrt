@@ -101,6 +101,35 @@ jobs:
           CMAKE_BUILD_PARALLEL_LEVEL=2 npm --prefix wasm run build
           npm --prefix wasm test
 
+  spectral:
+    name: Spectral path tracer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TINYOBJ_REF: bafe5877428402f6ac9abedb6f479c449f517f25 # tinyobjloader with tobj_spectral.c
+      TINYGLTF_REF: b88fadb61af22293444f02313ccd61dfb2d2c976
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Fetch the dependencies and build the CPU renderer
+        run: |
+          git init -q "$RUNNER_TEMP/tinyobjloader"
+          git -C "$RUNNER_TEMP/tinyobjloader" fetch -q --depth 1 https://github.com/tinyobjloader/tinyobjloader "$TINYOBJ_REF"
+          git -C "$RUNNER_TEMP/tinyobjloader" checkout -q FETCH_HEAD
+          bash examples/mtlxrender/vendor_deps.sh
+          make -C examples/spectral_pt -j"$(nproc)" TINYOBJ="$RUNNER_TEMP/tinyobjloader"
+      - name: Glass, the media stack and the material nodes
+        working-directory: examples/spectral_pt
+        run: |
+          build/spectral_pt --check-glass cpu
+          build/spectral_pt --check-nodes cpu
+      - name: Nested glass and a textured caustic
+        working-directory: examples/spectral_pt
+        run: |
+          python3 scripts/check_nested.py --bin "$PWD/build/spectral_pt" --out "$RUNNER_TEMP/nested" --quick
+          python3 scripts/check_caustics.py --bin "$PWD/build/spectral_pt" --out "$RUNNER_TEMP/caustics" --only texture
+
   lean:
     name: Lean proofs
     runs-on: ubuntu-24.04

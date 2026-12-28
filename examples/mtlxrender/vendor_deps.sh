@@ -25,8 +25,9 @@ if [ ! -d "$GLTF_SRC/.git" ]; then
     GLTF_SRC="$TMP/tinygltf"
 fi
 git -C "$GLTF_SRC" fetch --quiet origin v3_c 2>/dev/null || true
+TINYGLTF_REF="${TINYGLTF_REF:-origin/v3_c}" # CI sets a commit
 for f in tiny_gltf_v3.c tiny_gltf_v3.h tinygltf_json_c.h stb_image.h stb_image_write.h; do
-    git -C "$GLTF_SRC" show origin/v3_c:"$f" > "$DEPS/$f"
+    git -C "$GLTF_SRC" show "$TINYGLTF_REF:$f" > "$DEPS/$f"
 done
 echo "vendored tinygltf v3_c -> deps/"
 
