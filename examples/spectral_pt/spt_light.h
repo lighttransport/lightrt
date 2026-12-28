@@ -33,6 +33,8 @@
 #define SPT_LIGHT_PASS 0x80000000u /* on SptPath.sample: random numbers no camera path uses */
 #define SPT_VIEW_PASS 0x40000000u  /* the same for view paths; below 2^30 samples */
 #define SPT_VIEW_VALID 0x80000000u
+#define SPT_VIEW_INSIDE 0x40000000u /* in glass that scatters (spt_scatter.h): ng[0] is its material + 1 */
+#define SPT_VIEW_DEPTH(info) (((info) & 0x3FFFFFFFu) >> 1)
 #define SPT_VIEW_END 0.75f         /* of the view paths end at a polished surface, the others go on by its sharp lobe */
 
 SPT_FN uint32_t spt_float_uint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
@@ -343,7 +345,7 @@ SPT_FN void spt_light_gather(const SptKScene *s, const SptPath *q, const SptLHit
             for (int k = 0; k < 3; k++) { d[k] = p[k] - v->p[k]; a[k] = (int32_t)floorf(v->p[k] / cell); }
             if (!(spt_dot(d, d) < v->r * v->r) || !(fabsf(spt_dot(d, v->ng)) < 0.2f * v->r) || !(spt_dot(ng, v->ng) > 0.9f)) continue;
             if (a[0] != c[0] || a[1] != c[1] || a[2] != c[2]) continue; /* another cell with the same slot */
-            if (((v->info & ~SPT_VIEW_VALID) >> 1) + d1 >= s->max_depth || !spt_light_eval(s, q, h, v->dir, wi, 0, f)) continue;
+            if ((v->info & SPT_VIEW_INSIDE) || SPT_VIEW_DEPTH(v->info) + d1 >= s->max_depth || !spt_light_eval(s, q, h, v->dir, wi, 0, f)) continue;
             /* lane 0 stands for all three once, though both paths were cut to it */
             const float w = scale / (SPT_PI * v->r * v->r) / ((v->info & 1u) && q->mono ? 3.0f : 1.0f);
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = j < 3 ? q->T[j] * v->T[j] * f[j] * w : 0.0f;
@@ -595,6 +597,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     float org[3];
     for (int c = 0; c < 3; c++) org[c] = sp.p[c] + (side > 0.0f ? s->eps : -s->eps) * n[c];
     spt_set_ray(r, org, o, 1e30f);
+    if (view) p->pdf_bsdf = fabsf(spt_dot(sp.ng, o)); /* for spt_scatter.h */
     p->alive = 1u;
 }
 

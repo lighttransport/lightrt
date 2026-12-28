@@ -23,7 +23,8 @@ void splat(uint i, vec4 lam, vec4 L) {
 }
 
 const float VIEW_END = 0.75; // SPT_VIEW_END
-const uint LIGHT_PASS = 0x80000000u, VIEW_VALID = 0x80000000u; // SPT_LIGHT_PASS, SPT_VIEW_VALID
+const uint LIGHT_PASS = 0x80000000u, VIEW_VALID = 0x80000000u, VIEW_INSIDE = 0x40000000u; // SPT_LIGHT_PASS, SPT_VIEW_VALID, SPT_VIEW_INSIDE
+uint view_depth(uint info) { return (info & 0x3FFFFFFFu) >> 1; }
 uint grid_slot(ivec3 c) { return 1u + (hash4(uint(c.x), uint(c.y), uint(c.z), 0u) & (pc.gridn - 1u)); }
 
 // where particles start, learned (spt_k_aim_build): the sums and the table follow the grid
@@ -281,7 +282,7 @@ void light_gather(uint cell_, vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float s
             vec4 f;
             if (!(dot(d, d) < r * r) || !(abs(dot(d, vn)) < 0.2 * r) || !(dot(ng, vn) > 0.9)) continue;
             if (ivec3(floor(vp / cell)) != c) continue;
-            if (((info & 0x7FFFFFFFu) >> 1) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, 0, f)) continue;
+            if ((info & VIEW_INSIDE) != 0u || view_depth(info) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, 0, f)) continue;
             const float w = scale / (PI * r * r) / ((info & 1u) != 0u && h_mono ? 3.0 : 1.0);
             const vec3 L = T.xyz * views[i].T * f.xyz * w;
             splat(i, h_lam, vec4(L, 0.0));
@@ -538,6 +539,7 @@ void light_shade(uint i) {
     float lr[8];
     set_ray(lr, sp.p + (side > 0.0 ? pc.eps : -pc.eps) * n, o, 0.0, 1e30);
     store_ray(i, lr);
+    if (view) P[i].pdf_bsdf = abs(dot(sp.ng, o)); // for scatter_step
     P[i].T = T;
     P[i].alive = 1u;
 }

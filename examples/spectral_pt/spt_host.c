@@ -789,7 +789,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         }
         if (kk.scatter) {
 #pragma omp parallel for schedule(dynamic, 1024)
-            for (long i = 0; i < (long)N; i++) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
+            for (long i = 0; i < (long)N; i++) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
         }
         if (kk.prog) {
 #pragma omp parallel for schedule(dynamic, 1024)
@@ -837,7 +837,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
 #pragma omp parallel for schedule(dynamic, 1024)
         for (long i = 0; i < (long)N; i++) {
-            if (kk.scatter) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
+            if (kk.scatter) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
             if (kk.prog && hits[i].prim_id != SPT_VOL_HIT) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
             spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
         }

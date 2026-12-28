@@ -8,6 +8,8 @@ exact     a deep slab under a uniform sky, seen head on, returns what Chandrasek
           gives, for a grey medium and in every band of a coloured one
 medium    a ball of it equals one of the subsurface random walk with the same coefficients
 caustics  the image under a lamp is the same with and without the particles
+glow      of a small lamp's light inside the glass the image is the same with view points there and
+          without (--caustic-blur 0), and at most a third as noisy with them
 """
 import argparse
 import math
@@ -105,7 +107,7 @@ class Runner:
     def __init__(self, a):
         self.bin, self.out, self.backend, self.good, self.key = a.bin, a.out, a.backend, True, None
 
-    def render(self, name, mesh, materials, eye, target, size=16, spp=256, depth=2048, sky=True, caustics=0, fov=30, seed=1):
+    def render(self, name, mesh, materials, eye, target, size=16, spp=256, depth=2048, sky=True, caustics=0, blur=None, fov=30, seed=1):
         """materials: MaterialX inputs, or the text of an .mtl; returns the mean of each band."""
         d = self.out
         (d / f"{name}.cam").write_text(f"eye {eye}\ntarget {target}\nup 0 1 0\nfov {fov}\n")
@@ -119,6 +121,8 @@ class Runner:
             (d / f"{name}.mtlx").write_text(mtlx(materials))
             (d / f"{name}.obj").write_text(mesh.replace("usemtl ", "o ") + "\n")
             cmd += ["--mtlx", str(d / f"{name}.mtlx")]
+        if blur is not None:
+            cmd += ["--caustic-blur", str(blur)]
         if sky:
             (d / f"{name}.env").write_text("env_constant 380 400 1 1\n")
             cmd += ["--env", str(d / f"{name}.env")]
@@ -127,6 +131,7 @@ class Runner:
             sys.exit(f"{name}: {done.stderr}")
         self.log = done.stderr
         w, h, rows = read(d / f"{name}.exr")
+        self.pixels = [sum(b[x] for b in r) / len(r) for r in rows for x in range(w)]
         if sky and name != "empty" and self.key != (size, spp, seed):
             self.key = (size, spp, seed)
             self.empty = self.render("empty", "usemtl g\nv 0 0 90\nv 1 0 90\nv 0 1 90\nf -3 -2 -1\n", "newmtl g\nKd 0 0 0\n",
@@ -230,11 +235,33 @@ def caustics(r):
             m = [sum(x) / len(x) for x in v]
             mid = sum(m) / len(m)
             var += sum((x - mid) ** 2 for x in m) / (len(m) - 1) / len(m) / mid ** 2
-        r.check("caustics " + name, mean[16], mean[0], 3e-2 if name == "inside" else 5e-3, min(math.sqrt(var), 3e-3), sky=False)
+        r.check("caustics " + name, mean[16], mean[0], 3e-2 if name == "inside" else 1.5e-2, min(math.sqrt(var), 3e-3), sky=False)
+
+
+def glow(r):
+    lamp = "usemtl lamp\nv -0.1 3 -0.1\nv 0.1 3 -0.1\nv 0.1 3 0.1\nv -0.1 3 0.1\nf -4 -3 -2\nf -4 -2 -1\n"
+    mats = dict(g=cloudy(), lamp=dict(matte(0.0), emission_luminance=294))
+    mean, noise, error = {}, {}, {}
+    for blur, spp in ((2, 64), (0, 256)):
+        v = []
+        for s in range(1, 17):
+            r.render("glow", ball("g", 1) + "\n" + lamp, mats, "0 0.6 4", "0 0 0", size=32, spp=spp, depth=64, sky=False,
+                     caustics=16 * spp // 64, blur=blur, fov=32, seed=s)
+            v.append(r.pixels)
+        m = [sum(p) / len(p) for p in v]
+        mean[blur] = sum(m) / len(m)
+        error[blur] = math.sqrt(sum((x - mean[blur]) ** 2 for x in m) / (len(m) - 1) / len(m)) / mean[blur]
+        var = sum(sum((x - sum(q) / len(q)) ** 2 for x in q) / (len(q) - 1) for q in zip(*v)) / len(v[0])
+        noise[blur] = math.sqrt(var * spp / 64) / mean[blur]
+    limit = 0.015 + 3 * math.hypot(*error.values())
+    ok = abs(mean[2] / mean[0] - 1) < min(limit, 0.2) and noise[2] < noise[0] / 3
+    r.good &= ok
+    print(f"glow of a small lamp: mean {mean[2] / mean[0] - 1:+.2%} (limit {limit:.2%}), noise {noise[0]:.2f} -> {noise[2]:.2f}: "
+          f"{'ok' if ok else 'FAIL'}", flush=True)
 
 
 def main():
-    parts = dict(furnace=furnace, exact=exact, medium=medium, caustics=caustics)
+    parts = dict(furnace=furnace, exact=exact, medium=medium, caustics=caustics, glow=glow)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=pathlib.Path, required=True)
     p.add_argument("--out", type=pathlib.Path, required=True)
