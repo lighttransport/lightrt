@@ -358,7 +358,8 @@ Limits:
   not absorbed.
 - The camera's and lamps' media are found by a ray cast, so glass meshes must be
   closed with normals outward; an open or inside-out mesh puts the far side "in
-  glass", and particles and camera paths then disagree.
+  glass", and particles and camera paths then disagree. Loading such a mesh
+  prints a warning.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
 - Scattering inside glass (OpenPBR honey) only reduces the absorption, with a

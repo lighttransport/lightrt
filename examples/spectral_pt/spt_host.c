@@ -304,6 +304,95 @@ static int host_med_sigma(SptKHost *o, const uint32_t *tris, size_t n) {
 }
 
 /* The media of the camera and, for the particles, of each lamp triangle. */
+/* The media of the camera and lamps are found by casting a ray (host_media), and particles and
+ * camera paths agree only on closed meshes with the normals out. Says so otherwise. Vertices are
+ * welded by position, over all thick glass at once: a surface split between materials is closed. */
+typedef struct HostVert { float p[3]; uint32_t at; } HostVert;
+static int host_vert_cmp(const void *a, const void *b) {
+    const float *p = ((const HostVert *)a)->p, *q = ((const HostVert *)b)->p;
+    for (int c = 0; c < 3; c++) if (p[c] != q[c]) return p[c] < q[c] ? -1 : 1;
+    return 0;
+}
+static int host_edge_cmp(const void *a, const void *b) {
+    const uint64_t p = *(const uint64_t *)a >> 1, q = *(const uint64_t *)b >> 1;
+    return p < q ? -1 : p > q;
+}
+static uint32_t host_root(uint32_t *up, uint32_t a) {
+    while (up[a] != a) a = up[a] = up[up[a]];
+    return a;
+}
+typedef struct HostPart { double volume; float lo[3], hi[3]; } HostPart;
+static void host_check_glass(const SptKScene *k, const uint32_t *tris, size_t n) {
+    HostVert *v = (HostVert *)malloc(3 * n * sizeof *v);
+    uint32_t *id = (uint32_t *)malloc(3 * n * sizeof *id), *up = (uint32_t *)malloc(3 * n * sizeof *up);
+    uint64_t *edge = (uint64_t *)malloc(3 * n * sizeof *edge);
+    HostPart *part = (HostPart *)calloc(3 * n, sizeof *part);
+    if (!v || !id || !up || !edge || !part) goto done; /* only a warning is lost */
+    for (size_t i = 0; i < 3 * n; i++) {
+        const float *p = k->verts + 9 * (size_t)tris[i / 3] + 3 * (i % 3);
+        for (int c = 0; c < 3; c++) v[i].p[c] = p[c] + 0.0f; /* -0 is 0 */
+        v[i].at = (uint32_t)i;
+    }
+    qsort(v, 3 * n, sizeof *v, host_vert_cmp);
+    for (size_t i = 0, first = 0; i < 3 * n; i++) {
+        if (host_vert_cmp(&v[first], &v[i])) first = i;
+        id[v[i].at] = (uint32_t)first;
+        up[i] = (uint32_t)i;
+    }
+    size_t ne = 0;
+    for (size_t t = 0; t < n; t++) {
+        const uint32_t *a = id + 3 * t;
+        if (a[0] == a[1] || a[1] == a[2] || a[2] == a[0]) continue; /* no area */
+        for (int e = 0; e < 3; e++) { /* the edge's two ends, and which way round */
+            const uint32_t p = a[e], q = a[(e + 1) % 3];
+            edge[ne++] = (((uint64_t)(p < q ? p : q) << 31 | (p < q ? q : p)) << 1) | (uint64_t)(p > q);
+            up[host_root(up, p)] = host_root(up, q);
+        }
+    }
+    qsort(edge, ne, sizeof *edge, host_edge_cmp);
+    size_t open = 0;
+    for (size_t i = 0, j; i < ne; i = j) {
+        long way = 0;
+        for (j = i; j < ne && edge[j] >> 1 == edge[i] >> 1; j++) way += (edge[j] & 1u) ? -1 : 1;
+        open += way != 0;
+    }
+    if (open) {
+        fprintf(stderr, "warning: thick glass is not a closed, consistently wound mesh (%zu edges): what is "
+                        "inside it is ambiguous, and caustics will disagree with camera paths\n", open);
+        goto done;
+    }
+    for (size_t i = 0; i < 3 * n; i++)
+        for (int c = 0; c < 3; c++) { part[i].lo[c] = INFINITY; part[i].hi[c] = -INFINITY; }
+    for (size_t t = 0; t < n; t++) {
+        const float *p = k->verts + 9 * (size_t)tris[t];
+        HostPart *h = &part[host_root(up, id[3 * t])];
+        double a[3], b[3], c[3];
+        for (int x = 0; x < 3; x++) { /* about the first vertex of the part, for precision */
+            const float o = v[host_root(up, id[3 * t])].p[x];
+            a[x] = (double)p[x] - o; b[x] = (double)p[3 + x] - o; c[x] = (double)p[6 + x] - o;
+            for (int j = 0; j < 3; j++) { h->lo[x] = fminf(h->lo[x], p[3 * j + x]); h->hi[x] = fmaxf(h->hi[x], p[3 * j + x]); }
+        }
+        h->volume += a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) +
+                     a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+    for (size_t i = 0; i < 3 * n; i++) {
+        if (!(part[i].volume < 0.0)) continue;
+        int cavity = 0; /* a part with normals in is a hollow of one around it */
+        for (size_t j = 0; !cavity && j < 3 * n; j++) {
+            if (!(part[j].volume > 0.0)) continue;
+            cavity = 1;
+            for (int c = 0; c < 3; c++) cavity &= part[j].lo[c] <= part[i].lo[c] && part[j].hi[c] >= part[i].hi[c];
+        }
+        if (!cavity) {
+            fprintf(stderr, "warning: thick glass is inside out (normals point in): the camera and lamps are "
+                            "taken to be inside it, and caustics will disagree with camera paths\n");
+            break;
+        }
+    }
+done:
+    free(v); free(id); free(up); free(edge); free(part);
+}
+
 static int host_nested(SptKHost *o) {
     SptKScene *k = &o->k;
     size_t n = 0;
@@ -313,6 +402,7 @@ static int host_nested(SptKHost *o) {
     if (!tris) return 0;
     for (size_t t = 0, at = 0; t < o->ntris; t++)
         if (host_thick(&k->mats[k->mat[t]])) tris[at++] = (uint32_t)t;
+    host_check_glass(k, tris, n);
     host_media(o, tris, n, k->cam.eye, k->cam_med);
     float *lamps = k->caustics && k->nlights ? (float *)calloc(k->nlights, SPT_MED_N * sizeof(float)) : NULL;
     int any = 0, ok = 1;

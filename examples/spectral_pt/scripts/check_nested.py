@@ -173,6 +173,21 @@ def main():
     sun = dict(room=False, env=a.out / "sun.env")
     # (the sun's particles are noisy here: 256 of them per pixel give about 1.5 %)
     check("sunlit", lit(a, "sun_lt", *sunny, 256, 256, **sun), lit(a, "sun_pt", *sunny, 0, 4096, **sun), 4e-2)
+
+    # thick glass that is not closed with the normals out is reported; a hollow is not
+    def reverse(mesh):
+        return "\n".join(" ".join(["f"] + l.split()[:0:-1]) if l.startswith("f ") else l for l in mesh.split("\n"))
+    box1 = box("g", 0.5, 0.5)
+    for name, mesh, want in (("closed", box1, ""), ("ball", ball("g", 0.5), ""),
+                             ("cavity", box1 + reverse(box("g", 0.2, 0.2)), ""),
+                             ("pane", "usemtl g\nv -1 0 -1\nv -1 0 1\nv 1 0 1\nf -3 -2 -1\n", "not a closed"),
+                             ("inverted", reverse(box1), "inside out"),
+                             ("one of two", box1 + reverse(box("g", 0.2, 0.2, z=2.0)), "inside out")):
+        lit(a, "mesh", mesh, glass("g", 1.5), "0 0.5 4", "0 0 0", 0, 1)
+        said = [w for w in ("not a closed", "inside out") if w in a.log]
+        ok = said == ([want] if want else [])
+        good &= ok
+        print(f"mesh {name:12} warns {said or 'nothing'}: {'ok' if ok else 'FAIL'}")
     # head on, a lamp under one face of glass is (1 - R) / n^2 of the bare lamp
     glow = "usemtl glow\nv -3 -3 0\nv 3 -3 0\nv 3 3 0\nv -3 3 0\nf -4 -3 -2\nf -4 -2 -1\n"  # fills the frame
     seen = ("0 0 4", "0 0 0", 0, 4096, False)
