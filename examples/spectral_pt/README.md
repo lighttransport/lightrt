@@ -841,11 +841,12 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     lossless glass spheres and cubes comes back within 0.5 %; an absorbing plate
     matches the closed form with internal reflections within 0.47 %; a prism
     bends each wavelength within 0.03° of Snell's law; at one vertex, light
-    sampling plus bounces match bounces alone in 24 cases. On CPU and CUDA,
+    sampling plus bounces match bounces alone in 24 cases. On every backend,
     7000 surface events through the nested-glass media stack decide and leave
-    what the Lean model says, including which surfaces report crossing meshes
-    (`generated/nested_media.inc`, written by
-    materialx-conformance's `mtlxspec-ext-gen`; the GLSL copy is not replayed).
+    what the Lean model says, including which surfaces report crossing meshes, and
+    5000 stretches are absorbed as it says (`generated/nested_media.inc` and `media_absorb.inc`, written by
+    materialx-conformance's `mtlxspec-ext-gen`; Vulkan replays them through
+    `vk/spt_media_check.comp`, which includes the shaders' own `vk/spt_media.glsl`).
 23. Glass images: `scripts/check_glass_mtlx.py` against `mtlxrender --spectral
     --energy-mode conservative`: 0.52 to 0.58 % RMS on 16×16 blocks for clear,
     tinted, rough, mixed and thin glass, 0.93 % for dispersive glass, 0.57 % for

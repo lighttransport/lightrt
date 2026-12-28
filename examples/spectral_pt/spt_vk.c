@@ -17,6 +17,7 @@
 #include "vk/spt_light_lb.spv.h"
 #include "vk/spt_light_glass.spv.h"
 #include "vk/spt_volume.spv.h"
+#include "vk/spt_media_check.spv.h"
 #include "vk/spt_graph.spv.h"
 
 #define SHADE_BINDINGS 15
@@ -592,6 +593,53 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
     v->base.name = v->name;
     v->s = s;
     return &v->base;
+}
+
+/* The number of events of the media model (spt_media_check.h) on which spt_media.glsl differs, -1
+ * on error. mode 0: n sequences of 5 words over nev events of 9; 1: n stretches of 16 words. */
+int spt_vk_check_media(const int32_t *seq, int n, const int32_t *ev, int nev, int mode) {
+    lrt_vk_engine_options opt;
+    memset(&opt, 0, sizeof opt);
+    opt.device_index = -1;
+    opt.prefer_discrete = 1;
+    lrt_result err = LRT_RESULT_OK;
+    lrt_vk_engine *e = lrt_vk_engine_create(&opt, &err);
+    if (!e) return -1;
+    vk_pipeline pipe;
+    vk_buffer b[4];
+    memset(&pipe, 0, sizeof pipe);
+    memset(b, 0, sizeof b);
+    int32_t bad = 0;
+    const size_t bytes[4] = {(size_t)n * (mode ? 16 : 5) * 4, (size_t)nev * 9 * 4, (size_t)n * SPT_MED_N * 4, 4};
+    const void *src[2] = {seq, ev};
+    float *zero = (float *)calloc((size_t)n * SPT_MED_N, sizeof(float));
+    int ok = zero && (pipe.valid = vk_pipeline_build(e, spt_media_check_spv, sizeof spt_media_check_spv, 4, NULL, 8u, NULL, &pipe));
+    for (int i = 0; ok && i < 3; i++) ok = vk_buffer_create_device_filled(e, bytes[i], i < 2 ? src[i] : zero, bytes[i], &b[i]);
+    ok = ok && vk_buffer_create_ex(e, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, 0, &b[3]);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    ok = ok && vk_descriptors_bind(e, pipe.dsl, b, 4, &pool, &set);
+    if (ok) {
+        VkCommandBuffer cb = vk_cmd_begin(e);
+        ok = cb != VK_NULL_HANDLE;
+        if (ok) {
+            const VkMemoryBarrier filled = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            vkCmdFillBuffer(cb, b[3].buf, 0, 4, 0u);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &filled, 0, NULL, 0, NULL);
+            record(cb, &pipe, set, (const uint32_t[2]){(uint32_t)n, (uint32_t)mode}, 8, ((uint32_t)n + 63u) / 64u, 0);
+            ok = vk_cmd_end_submit(e, cb);
+        }
+    }
+    ok = ok && read_device(e, &b[3], &bad, 4);
+    if (!ok) fprintf(stderr, "vk: media check: %s\n", lrt_vk_engine_last_error(e));
+    if (pool) vkDestroyDescriptorPool(e->device, pool, NULL);
+    for (int i = 0; i < 4; i++) vk_buffer_destroy(e, &b[i]);
+    if (pipe.valid) vk_pipeline_destroy(e, &pipe);
+    lrt_vk_engine_destroy(e);
+    free(zero);
+    return ok ? bad : -1;
 }
 
 #endif /* SPT_HAVE_VK */

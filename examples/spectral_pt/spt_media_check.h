@@ -2,7 +2,8 @@
  * (materialx-conformance, MtlxSpec/Extension/NestedMedia.lean) through the
  * kernel's spt_med_surface, spt_med_pass and spt_med_top. The sequences in
  * generated/nested_media.inc are written by its mtlxspec-ext-gen. Included
- * after spt_kernel.h by the CPU and the CUDA check.
+ * after spt_kernel.h by the CPU and the CUDA check; vk/spt_media_check.comp does the same for the
+ * GLSL copy. SptAbsorbEv is 16 bytes, handed to it as words in this order.
  *
  * spt_absorb_replay does the same for MediaAbsorb.lean: what spt_med_leaving, spt_med_flight and
  * spt_med_learn absorb of one stretch and keep (generated/media_absorb.inc). */

@@ -316,7 +316,7 @@ void light_shade(uint i) {
     vec4 T = P[i].T;
     vec3 sigma = P[i].sigma.xyz;
     const bool leaving = GLASS && med_leaving(med_base(i), tri, -wi);
-    if (!leaving) T.xyz *= exp(-sigma * ht);
+    med_flight(T, sigma, leaving, ht);
     float before = max(max(T.x, T.y), T.z);
 
     Surf sp = surf(tri, hu, hv);
@@ -353,15 +353,13 @@ void light_shade(uint i) {
     // nested glass, as the camera paths: this material's entry when leaving, and the other side
     const bool med = GLASS && thick;
     uint mb_med = 0u;
-    int left = -1, top = -1;
+    int left = -1;
     h_outer = 0.0;
     if (med) {
         mb_med = med_base(i);
-        top = int(REC[mb_med]) - 1;
-        if (back)
-            for (left = top; left >= 0 && uint(REC[mb_med + 1u + uint(SPT_MED_W * left)]) != mat(tri);) left--;
-        top = med_top(mb_med, left);
-        if (top >= 0 && !(back && left < 0)) h_outer = med_ior(mb_med, top);
+        const MedSurf f = med_surface(mb_med, mat(tri), back, 0.0); // the index does not matter yet
+        left = f.left;
+        h_outer = f.outer;
     }
     if (!view && depth == 0u && !spec && !h_polish) return;
     if (GRAPH != 0u && (gf & SPT_GF_SCALE) != 0u && (!view || spec || sharp)) {
@@ -448,21 +446,12 @@ void light_shade(uint i) {
         Lb g = light_view(-wi, ns);
         sig = glass_sigma(g.q.transmission_color);
         if (med) {
-            uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
-            const bool learn = left >= 0 && REC[e] < 0.0; // the camera's medium: now its colour is known
-            if (left >= 0 && (learn || leaving)) {
-                if (learn) { REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z; }
-                if (leaving) { P[i].sigma.xyz = sig; T.xyz *= exp(-sig * ht); }
-            }
+            if (med_learns(mb_med, left, leaving)) med_learn(mb_med, left, leaving, sig, P[i].sigma, T, ht);
             ior = max(1.0, min(3.0, g.q.specular_ior));
-            // no step in the index, or inside a medium of higher priority: straight on;
-            // else leaving a medium that is not on top means crossing meshes, as spt_med_surface
-            if (left >= 0 && med_top(mb_med, -1) != left && !(h_outer > 0.0 && (abs(ior - h_outer) < 1e-4 ||
-                    med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))))
-                REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_CROSS));
-            if (h_outer > 0.0 && (abs(ior - h_outer) < 1e-4 ||
-                                  med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))) {
-                if (!(back && left < 0)) med_cross(mb_med, left, mat(tri), ior, back ? vec3(0.0) : sig);
+            const MedSurf f = med_surface(mb_med, mat(tri), back, ior);
+            if (f.crossed) med_note(mb_med, uint(SPT_NOTE_CROSS));
+            if (f.through) { // no step in the index, or inside a medium of higher priority: straight on
+                med_pass(mb_med, back, left, mat(tri), ior, back ? vec3(0.0) : sig);
                 P[i].sigma.xyz = med_sigma(mb_med);
                 float on[8];
                 set_ray(on, sp.p - pc.eps * h_n, -wi, 0.0, 1e30);
@@ -498,7 +487,7 @@ void light_shade(uint i) {
             for (int j = 0; j < 3 && !view; j++) T[j] *= si.w.coat_through[j] > 0.0 ? so.w.coat_through[j] / si.w.coat_through[j] : 0.0;
             P[i].sigma.xyz = back ? vec3(0.0) : sig;
             if (med && !(back && left < 0)) {
-                med_cross(mb_med, left, mat(tri), ior, P[i].sigma.xyz);
+                med_pass(mb_med, back, left, mat(tri), ior, P[i].sigma.xyz);
                 P[i].sigma.xyz = med_sigma(mb_med);
             }
         }

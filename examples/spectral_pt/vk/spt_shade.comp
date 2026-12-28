@@ -281,17 +281,7 @@ uint med_base(uint i) { return pc.w * pc.h * SPT_GR_N + i * uint(SPT_MED_N); }
 float cam_med(int a) { return uintBitsToFloat(SU[35 + a]); }
 #define LAMP_MED SU[35 + SPT_MED_N] // SptKScene.lamp_med
 #define MED_SIG SU[36 + SPT_MED_N]  // SptKScene.med_sig
-float med_ior(uint b, int k) { return k < 0 ? 1.0 : REC[b + 2u + uint(SPT_MED_W * k)]; }
-uint med_prio(uint m) { return mats(m * 24u + 23u) >> 16; }
-int med_top(uint b, int skip) { // highest priority, then latest entered
-    int best = -1;
-    uint at = 0u;
-    for (int k = 0; k < int(REC[b]); k++) {
-        uint p = med_prio(uint(REC[b + 1u + uint(SPT_MED_W * k)]));
-        if (k != skip && p >= at) { best = k; at = p; }
-    }
-    return best;
-}
+#include "spt_media.glsl"
 float med_scale(uint i) {
     if (!GLASS) return 1.0;
     uint b = med_base(i);
@@ -304,14 +294,6 @@ float med_scale(uint i) {
     float q = (c < 0 ? 1.0 : cam_med(2 + SPT_MED_W * c)) / med_ior(b, med_top(b, -1));
     return q * q;
 }
-// a colour below 0 is not known yet: -1 - v holds the estimate v, as spt_med_value
-vec3 med_value(vec3 v) { return max(mix(v, -1.0 - v, lessThan(v, vec3(0.0))), 0.0); }
-vec3 med_sigma(uint b) {
-    int k = med_top(b, -1);
-    if (k < 0) return vec3(0.0);
-    uint e = b + 3u + uint(SPT_MED_W * k);
-    return med_value(vec3(REC[e], REC[e + 1u], REC[e + 2u]));
-}
 // as spt_med_scatter: the coefficients of the medium on top; its material + 1, or 0
 uint med_scatter(uint b, vec3 lam, out vec3 ss) {
     const int k = med_top(b, -1);
@@ -321,33 +303,6 @@ uint med_scatter(uint b, vec3 lam, out vec3 ss) {
     for (uint j = 0u; j < 3u; j++) ss[j] = tex_eval(off, 1u, 1u, 0.0, 0.0, lam[j]);
     return m + 1u;
 }
-// as spt_med_leaving: the stretch ending on tri leaves the medium on top, whose colour is not
-// known yet, so the estimate is not applied to it
-bool med_leaving(uint b, uint tri, vec3 dir) {
-    int k = med_top(b, -1);
-    if (k < 0) return false;
-    uint e = b + 1u + uint(SPT_MED_W * k);
-    if (!(REC[e + 2u] < 0.0) || uint(REC[e]) != mat(tri) || (mats(mat(tri) * 24u + 23u) & SPT_GF_LOBE) != 0u) return false;
-    return dot(surf(tri, 0.0, 0.0).ng, dir) > 0.0;
-}
-void med_cross(uint b, int k, uint m, float ior, vec3 sigma) { // k < 0: enter, else leave entry k
-    int n = int(REC[b]);
-    if (k < 0) {
-        if (n >= SPT_MED_MAX) {
-            REC[b + uint(SPT_MED_NOTE)] = float(uint(REC[b + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_DEEP));
-            return;
-        }
-        uint e = b + 1u + uint(SPT_MED_W * n);
-        REC[e] = float(m);
-        REC[e + 1u] = ior;
-        REC[e + 2u] = sigma.x; REC[e + 3u] = sigma.y; REC[e + 4u] = sigma.z;
-        REC[b] = float(n + 1);
-    } else {
-        for (int a = 1 + SPT_MED_W * k; a < 1 + SPT_MED_W * (n - 1); a++) REC[b + uint(a)] = REC[b + uint(a + SPT_MED_W)];
-        REC[b] = float(n - 1);
-    }
-}
-
 // what the media of record b absorb at these wavelengths, as spt_med_begin; 81u is SPT_NB
 void med_resolve(uint b, vec3 lam) {
     for (int k = 0; MED_SIG != 0u && k < int(REC[b]); k++) {
@@ -925,7 +880,7 @@ void shade(uint i) {
         P[i].cone += (pb > 0.0 ? min(CONE_B / sqrt(pb), 1.0) : CONE_PX) * ht;
     }
     const bool leaving = GLASS && P[i].medium == 0u && prim != NO_HIT && med_leaving(med_base(i), prim, vec3(rays[i * 8u + 4u], rays[i * 8u + 5u], rays[i * 8u + 6u]));
-    if (GLASS && P[i].medium == 0u && prim != NO_HIT && !leaving) T.xyz *= exp(-P[i].sigma.xyz * ht); // a segment inside glass
+    if (GLASS && P[i].medium == 0u && prim != NO_HIT) med_flight(T, P[i].sigma.xyz, leaving, ht); // a segment inside glass
 
 #ifdef SPT_LB
     const bool exiting = false, ggx = false;
@@ -1198,30 +1153,17 @@ void shade(uint i) {
         med = GLASS && !lobe && (gf & SPT_GF_GLASS) != 0u;
         if (med) {
             mb_med = med_base(i);
-            int top = int(REC[mb_med]) - 1;
-            if (inside)
-                for (left = top; left >= 0 && uint(REC[mb_med + 1u + uint(SPT_MED_W * left)]) != mat(tri);) left--;
-            uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
-            const bool learn = left >= 0 && REC[e] < 0.0; // the camera's medium: now its colour is known
-            if (left >= 0 && (learn || leaving)) {
-                vec3 sig = glass_sigma(lbs.q.transmission_color);
-                if (learn) { REC[e] = sig.x; REC[e + 1u] = sig.y; REC[e + 2u] = sig.z; }
-                if (leaving) { P[i].sigma.xyz = sig; T.xyz *= exp(-sig * ht); }
-            }
-            top = med_top(mb_med, left);
-            if (top >= 0 && !(inside && left < 0)) {
-                lbs.q.outer_ior = med_ior(mb_med, top);
-                if (lbs.q.film.weight > 0.0 && lbs.q.film.thickness > 0.0) REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_FILM));
+            ior = max(1.0, min(3.0, lbs.q.specular_ior));
+            const MedSurf f = med_surface(mb_med, mat(tri), inside, ior);
+            left = f.left;
+            if (med_learns(mb_med, left, leaving)) med_learn(mb_med, left, leaving, glass_sigma(lbs.q.transmission_color), P[i].sigma, T, ht);
+            if (f.outer > 0.0) {
+                lbs.q.outer_ior = f.outer;
+                if (lbs.q.film.weight > 0.0 && lbs.q.film.thickness > 0.0) med_note(mb_med, uint(SPT_NOTE_FILM));
                 lbs.q.film.weight = 0.0; // a film is modelled against air
             }
-            ior = max(1.0, min(3.0, lbs.q.specular_ior));
-            // no step in the index: nothing to see, the path goes straight on
-            matched = lbs.q.outer_ior > 0.0 && abs(ior - lbs.q.outer_ior) < 1e-4;
-            // nor inside a medium of higher priority: the surface is not there
-            if (lbs.q.outer_ior > 0.0 && med_prio(uint(REC[mb_med + 1u + uint(SPT_MED_W * top)])) > med_prio(mat(tri)))
-                matched = true;
-            if (!matched && left >= 0 && med_top(mb_med, -1) != left) // crossing meshes, as spt_med_surface
-                REC[mb_med + uint(SPT_MED_NOTE)] = float(uint(REC[mb_med + uint(SPT_MED_NOTE)]) | uint(SPT_NOTE_CROSS));
+            matched = f.through; // nothing to see, the path goes straight on
+            if (f.crossed) med_note(mb_med, uint(SPT_NOTE_CROSS));
         }
         if (lobe && kind >= SPT_LOBE_ANISO) {
             lb_brush(ns, tri_du(tri), 0.0, lbs.tx, lbs.ty);
@@ -1405,7 +1347,7 @@ void shade(uint i) {
             if (!thin) {
                 vec3 sig = inside ? vec3(0.0)
                     : glass_sigma(lbs.q.transmission_color);
-                if (!(inside && left < 0)) med_cross(mb_med, left, mat(tri), ior, sig);
+                med_pass(mb_med, inside, left, mat(tri), ior, sig);
                 P[i].sigma.xyz = med_sigma(mb_med);
             }
             float mr[8];
@@ -1426,7 +1368,7 @@ void shade(uint i) {
                 vec3 sig = inside ? vec3(0.0)
                     : glass_sigma(lbs.q.transmission_color);
                 if (med && !(inside && left < 0)) {
-                    med_cross(mb_med, left, mat(tri), ior, sig);
+                    med_pass(mb_med, inside, left, mat(tri), ior, sig);
                     P[i].sigma.xyz = med_sigma(mb_med);
                 } else
                     P[i].sigma.xyz = sig;

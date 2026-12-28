@@ -382,6 +382,35 @@ int spt_cuda_check_media(const SptMedSeq *seq, int nseq, const SptMedEv *ev, int
 int spt_cuda_check_absorb(const SptAbsorbEv *ev, int nev);
 #endif
 
+#ifdef SPT_HAVE_VK
+int spt_vk_check_media(const int32_t *seq, int n, const int32_t *ev, int nev, int mode);
+/* The events as words, for vk/spt_media_check.comp. */
+static int media_vk(int mode) {
+    const int nseq = (int)(sizeof med_seq / sizeof med_seq[0]), nev = (int)(sizeof med_ev / sizeof med_ev[0]);
+    const int na = (int)(sizeof absorb_ev / sizeof absorb_ev[0]), n = mode ? na : nseq;
+    int32_t *s = (int32_t *)malloc((size_t)n * 16 * 4), *e = (int32_t *)malloc((size_t)nev * 9 * 4);
+    int bad = -1;
+    if (s && e) {
+        for (int i = 0; i < nev; i++) {
+            const SptMedEv *v = &med_ev[i];
+            const int32_t w[9] = {v->mat, v->inside, v->sent, v->left, v->outer, v->through, v->crossed, v->stack, v->top};
+            memcpy(e + 9 * i, w, sizeof w);
+        }
+        for (int i = 0; !mode && i < n; i++) {
+            const SptMedSeq *q = &med_seq[i];
+            const int32_t w[5] = {q->first, q->count, q->prio[0], q->prio[1], q->prio[2]};
+            memcpy(s + 5 * i, w, sizeof w);
+        }
+        for (int i = 0; mode && i < n; i++)
+            for (int k = 0; k < 16; k++) s[16 * i + k] = ((const unsigned char *)&absorb_ev[i])[k];
+        bad = spt_vk_check_media(s, n, e, nev, mode);
+    }
+    free(s);
+    free(e);
+    return bad;
+}
+#endif
+
 static int media(const char *backend) {
     const int nseq = (int)(sizeof med_seq / sizeof med_seq[0]), nev = (int)(sizeof med_ev / sizeof med_ev[0]);
     int bad = 0;
@@ -391,13 +420,21 @@ static int media(const char *backend) {
     else if (!strcmp(backend, "cuda"))
         bad = spt_cuda_check_media(med_seq, nseq, med_ev, nev);
 #endif
+#ifdef SPT_HAVE_VK
+    else if (!strcmp(backend, "vk"))
+        bad = media_vk(0);
+#endif
     else
-        return 1; /* the GLSL copy is not replayed */
+        return 0;
     printf("media (%s): %d of %d events differ from the model\n", backend, bad, nev);
     const int na = (int)(sizeof absorb_ev / sizeof absorb_ev[0]);
     int off = 0;
     if (!strcmp(backend, "cpu"))
         for (int i = 0; i < na; i++) off += spt_absorb_replay(&absorb_ev[i]);
+#ifdef SPT_HAVE_VK
+    else if (!strcmp(backend, "vk"))
+        off = media_vk(1);
+#endif
 #ifdef SPT_HAVE_CUDA
     else
         off = spt_cuda_check_absorb(absorb_ev, na);
@@ -411,7 +448,7 @@ int spt_check_glass(const char *backend, const char *part) {
     int ok = 1;
     if (all || !strcmp(part, "furnace")) ok &= furnace(backend);
     if (all || !strcmp(part, "plate")) ok &= plate(backend);
-    if (all ? strcmp(backend, "vk") != 0 : !strcmp(part, "media")) ok &= media(backend);
+    if (all || !strcmp(part, "media")) ok &= media(backend);
     if (cpu && (all || !strcmp(part, "prism"))) ok &= prism();
     if (cpu && (all || !strcmp(part, "vertex"))) ok &= vertex();
     printf("check-glass (%s): %s\n", backend, ok ? "passed" : "FAILED");
