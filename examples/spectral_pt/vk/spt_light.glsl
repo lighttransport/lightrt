@@ -425,6 +425,8 @@ void light_shade(uint i) {
         if (z > 0.0 && x >= 0.0 && y >= 0.0 && x < float(pc.w) && y < float(pc.h) && light_eval(o, wi, 0, f)) {
             const float w = abs(dot(sp.ng, o)) / cg / d2 / (4.0 * pc.tan_w * pc.tan_h * z * z * z) * float(pc.spp) / pc.perpix;
             S[i].L = T * f * w * light_camera() * vec4(exp(-sigma * dist), 1.0);
+            vec3 ss;
+            if (GLASS && med_scatter(med_base(i), P[i].lam.xyz, ss) != 0u) S[i].L.xyz *= exp(-ss * dist);
             S[i].valid = 1u;
             S[i].light = uint(y) * pc.w + uint(x);
             set_ray(sr, org, -o, 0.0, dist * (1.0 - 1e-4));
@@ -444,7 +446,7 @@ void light_shade(uint i) {
     if (thick) {
         light_normals(-wi, n, ns);
         Lb g = light_view(-wi, ns);
-        sig = glass_sigma(g.q.transmission_color, REC[g_rec + SPT_GR_TDEPTH], REC[g_rec + SPT_GR_TSCAT]);
+        sig = glass_sigma(g.q.transmission_color);
         if (med) {
             uint e = mb_med + 3u + uint(SPT_MED_W * max(left, 0));
             const bool learn = left >= 0 && REC[e] < 0.0; // the camera's medium: now its colour is known

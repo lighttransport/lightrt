@@ -436,6 +436,10 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
                 sp.mode = 1;
                 record(cb, &v->volume, set_vol, &sp, sizeof sp, G, 1);
             }
+            if (kh->k.scatter) { /* spt_scatter.h, likewise */
+                sp.mode = 7;
+                record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
+            }
             if (kh->nprog) record(cb, &v->graph, set_graph, (const uint32_t[3]){N, 0u, kh->k.seed}, 12, G, 1);
             /* Each LightBSDF shader takes its own hits, but particles of both add to the same
              * pixels, and view paths to the grid. The base takes the rest and writes what they test. */

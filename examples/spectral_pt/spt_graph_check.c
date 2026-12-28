@@ -160,7 +160,8 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
         [SPT_GR_SSC] = "subsurface_color", [SPT_GR_SSC + 1] = "subsurface_color", [SPT_GR_SSC + 2] = "subsurface_color",
         [SPT_LB_FILM] = "film_weight", [SPT_LB_FILM + 1] = "film_ior", [SPT_LB_FILM + 2] = "film_thickness",
         [SPT_LB_B] = "sellmeier", [SPT_LB_C] = "sellmeier", [SPT_GR_TRANS] = "transmission", [SPT_GR_TDEPTH] = "transmission_depth",
-        [SPT_GR_TSCAT] = "transmission_scatter", [SPT_GR_TRANSC] = "transmission_color",
+        [SPT_GR_TSCAT] = "absorption_shift",
+        [SPT_GR_SCATC] = "transmission_scatter", [SPT_GR_SCATC + 1] = "transmission_scatter", [SPT_GR_SCATC + 2] = "transmission_scatter", [SPT_GR_TRANSC] = "transmission_color",
         [SPT_GR_TRANSC + 1] = "transmission_color", [SPT_GR_TRANSC + 2] = "transmission_color",
         [SPT_GR_EMIT] = "emission", [SPT_GR_EMIT + 1] = "emission", [SPT_GR_EMIT + 2] = "emission", [SPT_GR_EMITS] = "emission strength",
         [SPT_GR_NORMAL] = "normal", [SPT_GR_NORMAL + 1] = "normal", [SPT_GR_NORMAL + 2] = "normal"};
@@ -242,7 +243,16 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
             want[SPT_GR_TRANS] = p->transmission;
             if (p->transmission != 0.0f) {
                 want[SPT_GR_TDEPTH] = p->transmission_depth;
-                want[SPT_GR_TSCAT] = (p->transmission_scatter.x + p->transmission_scatter.y + p->transmission_scatter.z) / 3.0f;
+                const float sc[3] = {p->transmission_scatter.x, p->transmission_scatter.y, p->transmission_scatter.z};
+                const float tc[3] = {p->transmission_color.x, p->transmission_color.y, p->transmission_color.z};
+                float c[3], s8[8], shift = 0.0f;
+                for (int k = 0; k < 3; k++) c[k] = fminf(fmaxf(sc[k], 0.0f), 1.0f);
+                if (p->transmission_depth > 0.0f && c[0] + c[1] + c[2] > 0.0f) {
+                    for (int k = 0; k < 3; k++) shift = fmaxf(shift, c[k] + logf(fminf(fmaxf(tc[k], 1e-3f), 1.0f)));
+                    sp_s8_from_rgb(c, s8);
+                    for (int k = 0; k < 3; k++) want[SPT_GR_SCATC + (uint32_t)k] = sp_s8_eval(s8, P[i].lam[k], 0.0f, 1.0f);
+                }
+                want[SPT_GR_TSCAT] = shift;
                 if (p->abbe > 0.0f) lb_sellmeier_from_abbe(lb_ior(p->specular_ior), p->abbe, want + SPT_LB_B, want + SPT_LB_C);
             }
             const v3 col[4] = {p->base_color, p->coat_color, p->subsurface_color, p->transmission_color};

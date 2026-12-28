@@ -94,7 +94,7 @@
 #define SPT_GR_NORMAL 45u /* unit shading normal, on the viewer's side */
 #define SPT_GR_TRANS 48u  /* glass: transmission_weight, transmission_depth, */
 #define SPT_GR_TDEPTH 49u
-#define SPT_GR_TSCAT 50u  /* the mean of transmission_scatter, */
+#define SPT_GR_TSCAT 50u  /* what keeps the absorption from being negative (spt_glass_sigma), */
 #define SPT_GR_TRANSC 51u /* and transmission_color at the first three wavelengths */
 #define SPT_GR_EMIT 54u  /* emission: factors of the material's ke spectrum at the first */
 #define SPT_GR_EMITS 57u /* three wavelengths, and the strength */
@@ -103,7 +103,8 @@
 #define SPT_GR_LOBE 62u  /* SPT_LOBE_*: the hit has this lobe instead of LightBSDF, */
 #define SPT_GR_AX 63u    /* and SPT_LOBE_ANISO's GGX widths along the uv tangent and across */
 #define SPT_GR_AY 64u
-#define SPT_GR_N 65u
+#define SPT_GR_SCATC 65u /* glass: transmission_scatter at the first three wavelengths */
+#define SPT_GR_N 68u
 
 /* Nested glass: the media a path is inside (spt_med in spt_kernel.h). */
 #define SPT_MED_MAX 4

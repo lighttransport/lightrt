@@ -1452,6 +1452,7 @@ int spt_graph_finish(SptGraph *g, SptMaterial *m, char *err, size_t errlen) {
         const int n = v->op == SPT_G_OUT ? (int)v->ext : 3;
         if (at >= 0 && ((at < (int)SPT_GR_TRANSC + 3 && at + n > (int)SPT_GR_TRANSC) ||
                         (at <= (int)SPT_GR_TDEPTH && at + n > (int)SPT_GR_TDEPTH) ||
+                        (at < (int)SPT_GR_SCATC + 3 && at + n > (int)SPT_GR_SCATC) ||
                         (at <= (int)SPT_GR_TSCAT && at + n > (int)SPT_GR_TSCAT)))
             g->flags |= SPT_GF_VARY;
     }
@@ -1534,7 +1535,7 @@ void spt_graph_dump(const SptGraph *g, const char *name, FILE *f) {
 
 /* Inputs of the RGB surface models as LightBSDF parameters, as mtlx_eval_surface
  * and spec_surface_from_rgb read them. alt: a second name for the input. */
-enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5, THIN = -6, ABBE = -7, DISP = -8, FILMW = -9, FILMT = -10, FILMI = -11 };
+enum { ZERO = -1, EMIT = -2, DROP = -3, OPAQUE = -4, GLOSS = -5, THIN = -6, ABBE = -7, DISP = -8, FILMW = -9, FILMT = -10, FILMI = -11, PHASE = -12 };
 /* slot: must be 0, emission, ignored, must be 1, 1 - roughness, thin walls, Abbe number and its scale */
 typedef struct { const char *cat, *name, *alt; int slot; float def; } SurfIn;
 static const SurfIn surf_in[] = {
@@ -1550,6 +1551,7 @@ static const SurfIn surf_in[] = {
     {cat, "geometry_thin_walled", 0, THIN, 0}, {cat, "geometry_normal", 0, SPT_GR_NORMAL, 0}
     BOTH("open_pbr_surface"), {"open_pbr_surface", "specular_roughness", "base_roughness", SPT_LB_ROUGH, 0.3f},
     {"open_pbr_surface", "transmission_scatter", 0, SPT_GR_TSCAT, 0},
+    {"open_pbr_surface", "transmission_scatter_anisotropy", 0, PHASE, 0},
     {"open_pbr_surface", "transmission_dispersion_abbe_number", 0, ABBE, 20},
     {"open_pbr_surface", "transmission_dispersion_scale", 0, DISP, 0},
     {"open_pbr_surface", "base_diffuse_roughness", 0, DROP, 0}, {"open_pbr_surface", "specular_color", 0, DROP, 1},
@@ -1582,7 +1584,8 @@ static const SurfIn surf_in[] = {
     {C, "specular", 0, SPT_LB_SPEC, 1}, {C, "specular_roughness", "roughness", SPT_LB_ROUGH, 0.2f},
     {C, "specular_IOR", "specular_ior", SPT_LB_IOR, 1.5f}, {C, "transmission", 0, SPT_GR_TRANS, 0},
     {C, "transmission_color", 0, SPT_GR_TRANSC, 1}, {C, "transmission_depth", 0, SPT_GR_TDEPTH, 0},
-    {C, "transmission_scatter", 0, SPT_GR_TSCAT, 0}, {C, "transmission_dispersion", 0, ABBE, 0},
+    {C, "transmission_scatter", 0, SPT_GR_TSCAT, 0}, {C, "transmission_scatter_anisotropy", 0, PHASE, 0},
+    {C, "transmission_dispersion", 0, ABBE, 0},
     {C, "transmission_extra_roughness", 0, DROP, 0},
     {C, "subsurface", 0, SPT_GR_SSW, 0}, {C, "subsurface_color", 0, SPT_GR_SSC, 0.8f}, {C, "coat", 0, SPT_LB_COAT, 0},
     {C, "coat_color", 0, SPT_GR_COATC, 1}, {C, "coat_roughness", 0, SPT_LB_COAT_ROUGH, 0.1f},
@@ -1674,8 +1677,8 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     colour[0] = flt(g, 0.8f);
     colour[1] = colour[2] = flt(g, 1.0f);
     weight[0] = weight[1] = weight[2] = flt(g, 0.0f);
-    float abbe = 0.0f, disp = 1.0f;
-    int thin = 0;
+    float abbe = 0.0f, disp = 1.0f, phase = 0.0f;
+    int thin = 0, scatters = 0;
     /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight */
     const int pbr = !strcmp(cat, "open_pbr_surface");
     float filmw = pbr ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
@@ -1702,7 +1705,8 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (e->slot == SPT_GR_TSCAT) {
             if (!in) continue;
             V v = to_v3(g, input(g, in), MV_COLOR3);
-            tscat = mul(g, add(g, add(g, lane(g, v, 0), lane(g, v, 1)), lane(g, v, 2)), flt(g, 1.0f / 3.0f));
+            scatters = !is_const(g, v.id) || cval(g, v)[0] > 0.0f || cval(g, v)[1] > 0.0f || cval(g, v)[2] > 0.0f;
+            tscat = clamp(g, v, 0.0f, 1.0f);
             continue;
         }
         V v = in ? to_float(g, input(g, in)) : flt(g, e->def);
@@ -1724,15 +1728,16 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (e->slot == EMIT) {
             emit = v;
         } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot <= FILMW) {
-            if (!fixed && e->slot <= FILMW) { /* a film is constant: one that varies is left out */
+            if (!fixed && e->slot <= FILMW) { /* a film and PHASE are constant: one that varies is left out */
                 size_t k = strlen(dropped);
                 snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
-                filmvaries = 1;
+                filmvaries |= e->slot != PHASE;
                 continue;
             }
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
             if (e->slot == THIN) thin = x != 0.0f;
             else if (e->slot == ABBE) abbe = x;
+            else if (e->slot == PHASE) phase = x;
             else if (e->slot == FILMW) filmw = x;
             else if (e->slot == FILMT) filmt = x;
             else if (e->slot == FILMI) filmi = x;
@@ -1754,9 +1759,15 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         rec[SPT_LB_FILM + 2] = fminf(fmaxf(filmt, 0.0f), 1e5f);
         g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
         put(g, rec, SPT_GR_TDEPTH, tdepth, 1);
-        put(g, rec, SPT_GR_TSCAT, tscat, 1);
-        if (!thin && present(g, tdepth) && present(g, tscat))
-            fprintf(stderr, "warning: material %s: scattering inside glass is approximated by less absorption\n", m->name);
+        if (!thin && scatters && present(g, tdepth)) { /* OpenPBR's shift of a negative absorption */
+            V over = add(g, tscat, un(g, SPT_G_LOG, clamp(g, to_v3(g, colour[2], MV_COLOR3), 0.001f, 1.0f)));
+            over = bin(g, SPT_G_MAX, bin(g, SPT_G_MAX, lane(g, over, 0), lane(g, over, 1)), lane(g, over, 2));
+            put(g, rec, SPT_GR_TSCAT, bin(g, SPT_G_MAX, over, flt(g, 0.0f)), 1);
+            put_rgb(g, SPT_GR_SCATC, tscat);
+            m->g = fminf(fmaxf(phase, -0.99f), 0.99f);
+            if (!is_const(g, tscat.id) || !is_const(g, tdepth.id))
+                fprintf(stderr, "warning: material %s: the scattering inside glass varies; its mean over the surface is used\n", m->name);
+        }
         if (abbe > 0.0f && disp > 0.0f) {
             if (!is_const(g, ior.id)) fail(g, "a dispersive surface needs a constant index");
             else if (lb_sellmeier_from_abbe(lb_ior(cval(g, ior)[0]), abbe / disp, rec + SPT_LB_B, rec + SPT_LB_C) == 2)
@@ -2337,6 +2348,7 @@ static void mix_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m, const ch
         emit[k] = g->emit;
         f[k] = g->flags;
     }
+    m->g = tmp[0].g != 0.0f ? tmp[0].g : tmp[1].g; /* one phase function for both */
     g->part = outer;
     g->rnd = before;
     g->has_rnd = had;

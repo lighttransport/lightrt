@@ -364,7 +364,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     for (int c = 0; c < 3; c++) { sr->org[c] = 0.0f; sr->dir[c] = 0.0f; }
     sr->dir[2] = 1.0f;
     spt_inert(sr);
-    if (!p->alive) return;
+    if (!p->alive || tri == SPT_VOL_HIT) return; /* or it has scattered (spt_scatter.h) */
     const uint32_t depth = p->depth++, d1 = depth + 1u;
     const int view = !(pass & SPT_LIGHT_PASS);
     p->alive = 0u; /* until the end */
@@ -470,6 +470,8 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
                 sh->L[j] = p->T[j] * f[j] * w * spt_light_camera(s);
                 if (j < 3 && p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * dist);
             }
+            float ss[3];
+            if (spt_med_scatter(s, spt_med(s, i), p->lam, ss)) for (int j = 0; j < 3; j++) sh->L[j] *= expf(-ss[j] * dist);
             sh->valid = 1u;
             sh->light = (uint32_t)y * s->w + (uint32_t)x;
             sr->tmax = dist * (1.0f - 1e-4f);
@@ -486,7 +488,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
         for (int c = 0; c < 3; c++) back_dir[c] = -wi[c];
         spt_light_view(s, p, &h, back_dir, n, ns, &b);
         for (int j = 0; j < 3; j++)
-            sig[j] = spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_TSCAT]);
+            sig[j] = spt_glass_sigma(b.q.transmission_color[j], h.g[SPT_GR_TDEPTH], h.g[SPT_GR_SCATC + j], h.g[SPT_GR_TSCAT]);
         if (md) {
             spt_med_learn(md, left, leaving, sig, p->sigma, p->T, hits[i].t);
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));

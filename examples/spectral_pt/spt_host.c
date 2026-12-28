@@ -301,72 +301,94 @@ static void host_media(const SptKHost *o, const uint32_t *tris, size_t ntris, co
     }
 }
 
-/* The absorption spectrum of each thick glass that is the same everywhere, for paths that start
- * inside it: its program, run here. */
-/* The absorption of material m at the hit g, per band; sum: added to what it holds. */
-static void host_sigma_at(const SptKHost *o, const SptMatK *m, const SptGHit *g, float *sum) {
+/* Per band, what material m absorbs (which 0) or scatters (1) at the hit g; sum: added to what it holds. */
+static void host_glass_at(const SptKHost *o, const SptMatK *m, const SptGHit *g, int which, float *sum) {
     const SptKScene *k = &o->k;
     for (int b = 0; b < SPT_NB; b += 3) {
         float lam[SPT_NLAMBDA], rec[SPT_GR_N];
         for (int j = 0; j < SPT_NLAMBDA; j++) lam[j] = SPT_LAMBDA0 + 5.0f * (float)(b + j < SPT_NB ? b + j : SPT_NB - 1);
         memcpy(rec, o->tex + m->lb, sizeof rec);
         spt_g_run(k->prog + m->g_off, m->g_n, o->tex + m->g_const, k->texels, o->tex, lam, g, rec);
-        for (int j = 0; j < 3 && b + j < SPT_NB; j++)
-            sum[b + j] += spt_glass_sigma(rec[SPT_GR_TRANSC + j], rec[SPT_GR_TDEPTH], rec[SPT_GR_TSCAT]);
+        for (int j = 0; j < 3 && b + j < SPT_NB; j++) {
+            const float ss = rec[SPT_GR_SCATC + j], depth = rec[SPT_GR_TDEPTH];
+            if (which) sum[b + j] += depth > 0.0f ? fmaxf(ss, 0.0f) / depth : 0.0f;
+            else sum[b + j] += spt_glass_sigma(rec[SPT_GR_TRANSC + j], depth, ss, rec[SPT_GR_TSCAT]);
+        }
     }
 }
 
-/* The table spt_med_begin reads: what each thick material absorbs. One that varies over its
- * surface (SPT_GF_VARY) is stored as -1 - its mean there, an estimate until the path meets it;
- * a material without a row has -1, no absorption as far as is known. */
+/* The mean over the surface of material mat, of this area among the n triangles tris: from its program, run here. */
 #define HOST_TINT_POINTS 64
-static int host_med_sigma(SptKHost *o, const uint32_t *tris, size_t n) {
+static void host_glass_mean(const SptKHost *o, const uint32_t *tris, size_t n, size_t mat, double area, int which, float *mean) {
+    const SptKScene *k = &o->k;
+    const SptMatK *m = &k->mats[mat];
+    const int points = (m->g_flags & SPT_GF_VARY) ? HOST_TINT_POINTS : 1;
+    const float dir[3] = {0.0f, 0.0f, 1.0f};
+    double before = 0.0;
+    int at = 0;
+    SptGHit g;
+    memset(&g, 0, sizeof g);
+    for (int b = 0; b < SPT_NB; b++) mean[b] = 0.0f;
+    if (points == 1) { host_glass_at(o, m, &g, which, mean); return; } /* the same everywhere */
+    for (size_t t = 0; t < n && at < points; t++) { /* at points spread evenly */
+        if (k->mat[tris[t]] != mat) continue;
+        SptSurf sp;
+        spt_surf(k, tris[t], 0.0f, 0.0f, &sp);
+        before += sp.area;
+        for (; at < points && ((double)at + 0.5) / points * area <= before; at++) {
+            float u = sqrtf(((float)at + 0.5f) / (float)points), v = (float)at * 0.61803399f;
+            v -= floorf(v);
+            spt_g_hit(k->verts, k->uvs, k->nrm, tris[t], u * (1.0f - v), u * v, dir, &g);
+            host_glass_at(o, m, &g, which, mean);
+        }
+    }
+    for (int b = 0; b < SPT_NB; b++) mean[b] /= (float)points;
+}
+
+/* The tables of thick glass. What spt_med_begin reads, if a path may start inside (start): what
+ * each material absorbs. One that varies over its surface (SPT_GF_VARY) is stored as -1 - its mean
+ * there, an estimate until the path meets it; a material without a row has -1, no absorption as
+ * far as is known. And what each scatters (spt_scatter.h), if any does. */
+static int host_glass_tables(SptKHost *o, const uint32_t *tris, size_t n, int start) {
     SptKScene *k = &o->k;
     size_t nmats = 0;
     for (size_t t = 0; t < n; t++)
         if (k->mat[tris[t]] >= nmats) nmats = k->mat[tris[t]] + 1u;
-    float *tex = (float *)realloc(o->tex, (o->ntex + nmats * SPT_NB) * sizeof(float));
+    float *tex = (float *)realloc(o->tex, (o->ntex + 2 * nmats * SPT_NB) * sizeof(float));
     double *area = (double *)calloc(nmats, sizeof *area);
     if (tex) { o->tex = tex; k->tex = tex; }
     if (!tex || !area) { free(area); return 0; }
-    float *tab = tex + o->ntex;
-    for (size_t i = 0; i < nmats * SPT_NB; i++) tab[i] = -1.0f;
     for (size_t t = 0; t < n; t++) {
         SptSurf sp;
         spt_surf(k, tris[t], 0.0f, 0.0f, &sp);
         area[k->mat[tris[t]]] += sp.area;
     }
     for (size_t mat = 0; mat < nmats; mat++) {
-        const SptMatK *m = &k->mats[mat];
-        float sum[SPT_NB] = {0.0f};
+        SptMatK *m = &o->mats[mat];
+        float *row = tex + o->ntex, most = 0.0f;
         if (!(area[mat] > 0.0) || !m->g_n) continue;
-        const int points = (m->g_flags & SPT_GF_VARY) ? HOST_TINT_POINTS : 1;
-        const float dir[3] = {0.0f, 0.0f, 1.0f};
-        SptGHit g;
-        memset(&g, 0, sizeof g);
-        if (points == 1) host_sigma_at(o, m, &g, sum); /* the same everywhere */
-        else { /* at points spread evenly over the material's surface */
-            double before = 0.0;
-            int at = 0;
-            for (size_t t = 0; t < n && at < points; t++) {
-                if (k->mat[tris[t]] != mat) continue;
-                SptSurf sp;
-                spt_surf(k, tris[t], 0.0f, 0.0f, &sp);
-                before += sp.area;
-                for (; at < points && ((double)at + 0.5) / points * area[mat] <= before; at++) {
-                    float u = sqrtf(((float)at + 0.5f) / (float)points), v = (float)at * 0.61803399f;
-                    v -= floorf(v);
-                    spt_g_hit(k->verts, k->uvs, k->nrm, tris[t], u * (1.0f - v), u * v, dir, &g);
-                    host_sigma_at(o, m, &g, sum);
-                }
-            }
+        host_glass_mean(o, tris, n, mat, area[mat], 1, row);
+        for (int b = 0; b < SPT_NB; b++) most = fmaxf(most, row[b]);
+        if (!(most > 0.0f)) continue;
+        m->ss_off = (uint32_t)o->ntex;
+        k->scatter = 1u;
+        o->ntex += SPT_NB;
+    }
+    if (start) {
+        float *tab = tex + o->ntex;
+        for (size_t i = 0; i < nmats * SPT_NB; i++) tab[i] = -1.0f;
+        for (size_t mat = 0; mat < nmats; mat++) {
+            const SptMatK *m = &k->mats[mat];
+            float mean[SPT_NB];
+            if (!(area[mat] > 0.0) || !m->g_n) continue;
+            host_glass_mean(o, tris, n, mat, area[mat], 0, mean);
+            for (int b = 0; b < SPT_NB; b++)
+                tab[mat * SPT_NB + b] = (m->g_flags & SPT_GF_VARY) ? -1.0f - mean[b] : mean[b];
         }
-        for (int b = 0; b < SPT_NB; b++)
-            tab[mat * SPT_NB + b] = (m->g_flags & SPT_GF_VARY) ? -1.0f - sum[b] / (float)points : sum[b];
+        k->med_sig = (uint32_t)o->ntex;
+        o->ntex += nmats * SPT_NB;
     }
     free(area);
-    k->med_sig = (uint32_t)o->ntex;
-    o->ntex += nmats * SPT_NB;
     return 1;
 }
 /* The media of the camera and lamps are found by casting a ray (host_media), and particles and
@@ -497,7 +519,7 @@ static int host_nested(SptKHost *o) {
         } else
             ok = 0;
     }
-    if (ok && (k->cam_med[0] > 0.0f || any)) ok = host_med_sigma(o, tris, n);
+    if (ok) ok = host_glass_tables(o, tris, n, k->cam_med[0] > 0.0f || any);
     free(lamps);
     free(tris);
     return ok;
@@ -580,6 +602,7 @@ int spt_khost_build(const SptScene *s, const SptCamera *cam, uint32_t w,
                 d->g_n = (uint32_t)m->ncode;
                 d->g_flags = m->g_flags | (uint32_t)m->priority << 16; /* above the SPT_GF_* */
                 if (m->g_flags & SPT_GF_ANISO) d->e_off = aniso_off;
+                d->g = m->g; /* of the glass's scattering */
                 if (m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE)) o->k.glass = 1u;
                 pc += 4 * m->ncode;
             } else {
@@ -764,6 +787,10 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
 #pragma omp parallel for schedule(dynamic, 256)
             for (long i = 0; i < (long)N; i++) spt_k_volume(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
         }
+        if (kk.scatter) {
+#pragma omp parallel for schedule(dynamic, 1024)
+            for (long i = 0; i < (long)N; i++) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
+        }
         if (kk.prog) {
 #pragma omp parallel for schedule(dynamic, 1024)
             for (long i = 0; i < (long)N; i++)
@@ -810,7 +837,8 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
 #pragma omp parallel for schedule(dynamic, 1024)
         for (long i = 0; i < (long)N; i++) {
-            if (kk.prog) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
+            if (kk.scatter) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
+            if (kk.prog && hits[i].prim_id != SPT_VOL_HIT) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
             spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
         }
         tr->occluded(tr, (const lrt_ray *)srays, occ, N);

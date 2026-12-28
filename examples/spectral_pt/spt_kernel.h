@@ -122,7 +122,7 @@ typedef struct SptShadow {
 
 /* A spectral texture is w*h texels of SPT_NB floats at tex[off]. A medium
  * (sss != 0) has 1x1 spectra sigma_a, sigma_s [scene unit^-1] at sa_off,
- * ss_off, and the boundary layer's transmittance and diffuse reflectance at
+ * ss_off (glass that scatters: the latter and g), and the boundary layer's transmittance and diffuse reflectance at
  * bt_off, br_off: textures looked up by uv, of size bt_wh, br_wh (w | h << 16;
  * 1x1 for a constant). */
 typedef struct SptMatK {
@@ -189,6 +189,7 @@ typedef struct SptKScene {
     float eps;
     uint32_t lb;     /* a material has lb != 0: three wavelengths per path */
     uint32_t glass;  /* a material has SPT_GF_GLASS or SPT_GF_LOBE */
+    uint32_t scatter; /* a thick glass scatters: spt_scatter.h */
     uint32_t emit;   /* a sampled light has SPT_GF_EMIT */
     /* spt_light.h: particles per pixel (0: off), the casters' triangles after the lights in
      * light_tris and light_cdf, their area, and a distance that leaves the scene. With a sun,
@@ -713,12 +714,13 @@ SPT_FN int spt_lb_glass_draw(const SptLb *b, int inside, float u, float x, float
     return 1;
 }
 
-/* Beer's law: transmission_color after transmission_depth, less the grey
- * share that in-scattering returns (as mtlxrender) */
-SPT_FN float spt_glass_sigma(float colour, float depth, float scatter) {
+/* The absorption of glass, as OpenPBR has it: Beer's law gives transmission_color after
+ * transmission_depth by absorption and scattering together. shift: in units of 1 / depth,
+ * so that the least of red, green and blue is not negative */
+SPT_FN float spt_glass_sigma(float colour, float depth, float scatter, float shift) {
     if (!(depth > 0.0f)) return 0.0f; /* the surface tints instead */
     float s = -logf(fminf(fmaxf(colour, 1e-3f), 1.0f)) / depth;
-    return fmaxf(s - scatter / depth, 0.0f);
+    return fmaxf(s + (shift - scatter) / depth, 0.0f);
 }
 
 /* A direction of the opaque surface, as lb_sample_mode's coat, base and diffuse
@@ -1063,12 +1065,21 @@ SPT_FN float spt_med_scale(const SptKScene *s, const float *md) {
     return q * q;
 }
 
-/* A colour below 0 is not known yet: -1 - v holds the estimate v (host_med_sigma). */
+/* A colour below 0 is not known yet: -1 - v holds the estimate v (host_glass_tables). */
 SPT_FN float spt_med_value(float v) { return fmaxf(v < 0.0f ? -1.0f - v : v, 0.0f); }
 
 SPT_FN void spt_med_sigma(const SptKScene *s, const float *md, float sigma[3]) {
     int k = spt_med_top(s, md, -1);
     for (int j = 0; j < 3; j++) sigma[j] = k < 0 ? 0.0f : spt_med_value(md[3 + SPT_MED_W * k + j]);
+}
+
+/* The scattering coefficients at lanes 0-2 of the medium on top; its material + 1, or 0 if it does not scatter. */
+SPT_FN uint32_t spt_med_scatter(const SptKScene *s, const float *md, const float *lam, float ss[3]) {
+    const int k = md && s->scatter ? spt_med_top(s, md, -1) : -1;
+    const uint32_t mat = k < 0 ? 0u : (uint32_t)md[1 + SPT_MED_W * k];
+    if (k < 0 || !s->mats[mat].ss_off) return 0u;
+    for (int j = 0; j < 3; j++) ss[j] = spt_tex(s->tex, s->mats[mat].ss_off, 1u, 1u, 0.0f, 0.0f, lam[j]);
+    return mat + 1u;
 }
 
 /* The stretch ending on triangle tri leaves the medium on top, whose colour is not known yet:
@@ -1567,7 +1578,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             if (left >= 0 && (leaving || md[3 + SPT_MED_W * left] < 0.0f)) {
                 float sig[3];
                 for (int j = 0; j < 3; j++)
-                    sig[j] = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+                    sig[j] = spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_SCATC + j], g[SPT_GR_TSCAT]);
                 spt_med_learn(md, left, leaving, sig, p->sigma, p->T, h->t);
             }
             if (f.outer > 0.0f) {
@@ -1733,6 +1744,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
     if (spec && open && d1 < s->max_depth && sh->valid && (nee_pdf == 0.0f || (sr->tmax < 1e30f && !sh->light))) sh->valid = 0u;
     if (with_lb == 2 && sh->valid)
         for (int j = 0; j < 3; j++) if (p->sigma[j] > 0.0f) sh->L[j] *= expf(-p->sigma[j] * sr->tmax);
+    float ss[3];
+    if (with_lb == 2 && sh->valid && !p->medium && spt_med_scatter(s, spt_med(s, i), p->lam, ss)) /* what scatters out on the way */
+        for (int j = 0; j < 3; j++) sh->L[j] *= expf(-ss[j] * sr->tmax);
     if (sh->valid)
         for (int j = 0; j < SPT_NLAMBDA; j++) sh->L[j] *= spt_med_scale(s, spt_med(s, i));
 
@@ -1776,7 +1790,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
                 float sig[3];
                 for (int j = 0; j < 3; j++)
                     sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], s->rec[i * SPT_GR_N + SPT_GR_TDEPTH],
-                                                             s->rec[i * SPT_GR_N + SPT_GR_TSCAT]);
+                                                             s->rec[i * SPT_GR_N + SPT_GR_SCATC + j], s->rec[i * SPT_GR_N + SPT_GR_TSCAT]);
                 spt_med_pass(md, inside, left, s->mat[tri], ior, sig);
                 spt_med_sigma(s, md, p->sigma);
             }
@@ -1796,7 +1810,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             if (!thin && !lobe) {
                 float sig[3];
                 for (int j = 0; j < 3; j++)
-                    sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_TSCAT]);
+                    sig[j] = inside ? 0.0f : spt_glass_sigma(lb.q.transmission_color[j], g[SPT_GR_TDEPTH], g[SPT_GR_SCATC + j], g[SPT_GR_TSCAT]);
                 if (md && !(inside && left < 0)) {
                     spt_med_pass(md, inside, left, s->mat[tri], ior, sig);
                     spt_med_sigma(s, md, p->sigma);
@@ -1906,5 +1920,6 @@ SPT_FN uint32_t spt_k_resolve(const SptKScene *s, uint32_t i, SptPath *P, SptRay
 
 #include "spt_volume.h"
 #include "spt_light.h"
+#include "spt_scatter.h"
 
 #endif

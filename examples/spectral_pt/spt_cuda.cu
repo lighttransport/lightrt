@@ -28,7 +28,7 @@ template <int LB> __global__ void k_shade(SptKScene s, SptPath *P, SptRay *rays,
                         SptRay *srays, SptShadow *S, float *xyz, float *bands,
                         int32_t *prim_mat) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < s.w * s.h && !(s.vol && hits[i].prim_id == SPT_VOL_HIT)) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
+    if (i < s.w * s.h && hits[i].prim_id != SPT_VOL_HIT) spt_k_shade_mode(&s, i, P, rays, hits, srays, S, xyz, bands, prim_mat, LB);
 }
 
 /* the graph pass, for n pixels */
@@ -38,7 +38,7 @@ __global__ void k_emit(SptKScene s, uint32_t n, const SptPath *P, const SptRay *
 }
 __global__ void k_graph(SptKScene s, uint32_t n, const SptPath *P, const SptRay *rays, const SptHit *hits) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && !(s.vol && hits[i].prim_id == SPT_VOL_HIT)) spt_k_graph(&s, i, P, rays, hits);
+    if (i < n && hits[i].prim_id != SPT_VOL_HIT) spt_k_graph(&s, i, P, rays, hits);
 }
 
 /* count: pixels with a path still to trace */
@@ -63,6 +63,10 @@ __global__ void k_volume(SptKScene s, SptPath *P, SptRay *rays, SptHit *hits, Sp
                          float *bands) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < s.w * s.h) spt_k_volume(&s, i, P, rays, hits, srays, S, xyz, bands);
+}
+__global__ void k_scatter(SptKScene s, SptPath *P, SptRay *rays, SptHit *hits, SptRay *srays, SptShadow *S) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.w * s.h) spt_k_scatter(&s, i, P, rays, hits, srays, S);
 }
 __global__ void k_volume_shadow(SptKScene s, const SptPath *P, const SptRay *srays, SptShadow *S, const uint8_t *occ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -227,6 +231,7 @@ int cuda_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, float *
         ok = lrt_cuda_scene_trace_device_async(c->e, c->scene, b_rays, N, b_hits, &err) == 0;
         if (!ok) break;
         if (vol) k_volume<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands);
+        if (d.scatter) k_scatter<<<G, B, 0, st>>>(d, P, rays, hits, srays, S);
         if (prog) k_graph<<<G, B, 0, st>>>(d, N, P, rays, hits);
         if (light) k_light_shade<<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands);
         else if (d.glass) k_shade<2><<<G, B, 0, st>>>(d, P, rays, hits, srays, S, dxyz, dbands, dpm);

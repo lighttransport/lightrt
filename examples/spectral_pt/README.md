@@ -364,8 +364,16 @@ Limits:
   prints a warning.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
-- Scattering inside glass (OpenPBR honey) only reduces the absorption, with a
-  warning.
+- Thick glass scatters inside where `transmission_scatter` is above 0 (OpenPBR honey,
+  juice, opal; `spt_scatter.h`): scattering is `transmission_scatter / transmission_depth`
+  and absorption what is left of the extinction that `transmission_color` gives, shifted
+  up as OpenPBR has it if a channel would be negative. `transmission_scatter_anisotropy`
+  is the g of a Henyey-Greenstein phase function. Paths draw the distance from the scattering
+  at one of their wavelengths, weighted over all three. Limits: a scattering that varies over
+  the surface is replaced by its mean there, with a warning; so is a varying anisotropy
+  by its default; every scattering counts toward `--depth`; and lamps are not sampled at a scattering,
+  so small ones seen through cloudy glass are noisy, and `--caustics` does not help the
+  glow inside. LightBSDF takes no index below 1.05, so no such medium is free of a surface.
 - A thin film is modelled on glass only; on a metal, a coat or an opaque surface
   it is ignored with a warning.
 - `gltf_pbr`'s attenuation distance and dispersion are ignored with a warning.
@@ -896,6 +904,13 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     with those in 32, and a `light_volume_spectral` whose extinction steps between
     wavelengths with grey volumes, band by band (within 1 %). What a fire lights is as
     bright with lamp samples as without them (within 3 %), with less than 0.6 of the noise.
+
+30. Scattering inside glass: `scripts/check_scatter.py`. Glass that scatters but does not
+    absorb vanishes under a uniform sky, also rough, anisotropic, nested, around a mirror ball and with
+    the camera or a lamp inside (within 0.3 %). A deep slab returns what Chandrasekhar's H
+    function and the Fresnel surface give, for albedo 0.3 and 0.9 and by thirds of the spectrum
+    for a coloured medium (0.7 %). A ball equals one of the subsurface random walk with g = 0
+    and 0.7 (0.5 %), and an image under a lamp is the same with and without `--caustics` (1.2 %; 3 % with the camera inside).
 
 materialx-conformance's `scripts/check-spectral-pt-graphs.py` runs a checker
 proved in Lean on the compiler's output: the register program writes what the
