@@ -6,7 +6,21 @@
 #define LB_MU_MIN 1e-4
 
 // A thin film on the glass interface at one wavelength; all zero: no film.
-struct LbFilm { float weight, ior, thickness, nm; };
+struct LbStack { float n[4], d[4]; };
+#define LB_EMPTY_STACK LbStack(float[4](0,0,0,0),float[4](0,0,0,0))
+struct LbFilm {
+  float weight, ior, thickness, nm;
+#ifdef LB_OPAQUE_FILM
+  LbStack layers;
+  float outside, inside;
+  int rev;
+#endif
+};
+#ifdef LB_OPAQUE_FILM
+#define LB_FILM(w,n,d,l) LbFilm(w,n,d,l,LB_EMPTY_STACK,0.0,0.0,0)
+#else
+#define LB_FILM(w,n,d,l) LbFilm(w,n,d,l)
+#endif
 
 struct LbParams {
   float base_weight; vec3 base_color; float metalness;
@@ -19,6 +33,7 @@ struct LbParams {
   LbFilm film;
 #ifdef LB_OPAQUE_FILM
   vec3 film_nm, metal_n, metal_k;
+  LbStack coat_layers;
 #endif
   float outer_ior; // 0 = air     // on the glass interface only
 };
@@ -58,11 +73,34 @@ float lb_film_f0(float f0, float nf) {
   return e + margin * (1.0-e);
 }
 #endif
+#ifdef LB_OPAQUE_FILM
+/* Compose worst-case normal amplitude magnitudes from the substrate up. */
+float lb_stack_cap(LbStack s, float f0) {
+    float t = sqrt(f0), n = (1.0+t)/(1.0-t), a = 0.0;
+    for (int j = 3; j >= 0; --j) {
+        if (s.d[j] <= 0.0) continue;
+        float b = abs((n-s.n[j])/(n+s.n[j]));
+        a = (a+b)/(1.0+a*b);
+        n = s.n[j];
+    }
+    float b = (n-1.0)/(n+1.0);
+    a = (a+b)/(1.0+a*b);
+    float margin = 0.02 + 0.125*max(0.0,1.0-25.0*f0);
+    return lb_clamp01(a*a+margin*(1.0-a*a));
+}
+#endif
+float lb_coat_budget(LbParams p) {
+  float r = lb_f0(p.coat_ior);
+#ifdef LB_OPAQUE_FILM
+  if ((FILMS & 4u) != 0u && p.coat_layers.d[0] > 0) return lb_stack_cap(p.coat_layers,r);
+#endif
+  return r;
+}
 float lb_spec_f0(LbParams p) {
   float f0 = lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior);
 #ifdef LB_OPAQUE_FILM
   if (FILMS != 0u && p.film.weight > 0.0 && p.film.thickness > 0.0 && p.film_nm.x > 0.0)
-    return f0 + lb_clamp01(p.film.weight) * (lb_film_f0(f0,p.film.ior) - f0);
+    return f0 + lb_clamp01(p.film.weight) * ((p.film.layers.d[0]>0 ? lb_stack_cap(p.film.layers,f0) : lb_film_f0(f0,p.film.ior)) - f0);
 #endif
   return f0;
 }
@@ -72,7 +110,7 @@ LbWeights lb_weights(LbParams p, float mu) {
   float a = lb_alpha(p.specular_roughness), cw = lb_clamp01(p.coat_weight);
   float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
   float ss = lb_clamp01(p.subsurface_weight);
-  float coat_pass = max(0.0, 1.0 - cw * lb_albedo_upper(lb_alpha(p.coat_roughness), lb_f0(p.coat_ior), mu));
+  float coat_pass = max(0.0, 1.0 - cw * lb_albedo_upper(lb_alpha(p.coat_roughness), lb_coat_budget(p), mu));
   w.spec_through = max(0.0, 1.0 - lb_albedo_upper(a, lb_spec_f0(p), mu));
   w.white_through = max(0.0, 1.0 - lb_white_upper(a, mu));
   vec3 bc = lb_clamp013(p.base_color);
@@ -311,8 +349,17 @@ float lb_film_metal(vec2 index, float c, float nf, float d, float nm) {
 
 /* Normalize to the lower of the two bulk indices. Snell angles depend on
  * ratios, and scaling the thickness back preserves the optical length. */
-LbFilm lb_glass_film(LbParams p) {
+LbFilm lb_glass_film(LbParams p, int rev) {
     LbFilm f = p.film;
+#ifdef LB_OPAQUE_FILM
+    if (f.layers.d[0] > 0.0) {
+        f.outside = max(1.0,p.outer_ior);
+        f.inside = max(1.0, min(3.0,p.specular_ior));
+        f.rev = rev;
+        return f;
+    }
+#endif
+
     if (p.outer_ior > 0.0 && lb_film_on(f)) {
         float scale = min(p.outer_ior, max(1.0, min(3.0, p.specular_ior)));
         f.ior /= scale;
@@ -351,9 +398,69 @@ float lb_low_film(float eta, float c, float nf, float d, float nm) {
     return lb_clamp01(0.5*(rs+rp));
 }
 
+#ifdef LB_OPAQUE_FILM
+/* Product of characteristic matrices [A,-iB;-iC,D]. For p use
+ * the dual admittance q/n^2. Normalize after each layer, since a
+ * common real factor cancels from the reflection amplitude. */
+float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float c, float nm) {
+    c = lb_clamp01(c);
+    float t = n0*n0*(1.0-c*c);
+    if (c <= 0.0 || (k == 0.0 && n*n <= t)) return 1.0;
+    float er = n*n-k*k, ei = 2.0*n*k, re = er-t;
+    float h = sqrt(0.5*(sqrt(re*re+ei*ei)+abs(re)));
+    float l = h > 0.0 ? 0.5*ei/h : 0.0;
+    float qr = re >= 0.0 ? h : l, qi = re >= 0.0 ? l : h;
+    float sum = 0.0;
+    for (int pol = 0; pol < 2; ++pol) {
+        float A = 1.0, B = 0.0, C = 0.0, D = 1.0;
+        for (int j = 0; j < 4; ++j) {
+            int i = rev != 0 ? 3-j : j;
+            float d = layers.d[i];
+            if (d <= 0.0) continue;
+            float f2 = layers.n[i]*layers.n[i], q2 = f2-t, q = sqrt(abs(q2));
+            float turn = q*d/nm, u = 1.0, v = 2.0*LB_PI*d/nm;
+            if (turn > 0.00001) {
+                if (q2 < 0.0) {
+                    float e = exp(-4.0*LB_PI*turn);
+                    v = (1.0-e)/((1.0+e)*q);
+                } else {
+                    float sn;
+                    lb_sincos_turn(turn-floor(turn), sn, u);
+                    v = sn/q;
+                }
+            }
+            float w = v*q2;
+            if (pol != 0) { v *= f2; w /= f2; }
+            float aa = A*u-B*w, bb = A*v+B*u, cc = C*u+D*w, dd = D*u-C*v;
+            float scale = max(max(abs(aa),abs(bb)),max(abs(cc),abs(dd)));
+            if (!(scale > 0.0)) return 1.0;
+            A = aa/scale; B = bb/scale; C = cc/scale; D = dd/scale;
+        }
+        float a = n0*c, yr = qr, yi = qi;
+        if (pol != 0) {
+            float den = er*er+ei*ei;
+            a = c/n0;
+            yr = (qr*er+qi*ei)/den;
+            yi = (qi*er-qr*ei)/den;
+        }
+        float x = a*(A+B*yi), y = -a*B*yr, z = D*yr, w = D*yi-C;
+        float den = (x+z)*(x+z)+(y+w)*(y+w);
+        sum += den > 0.0 ? lb_clamp01(((x-z)*(x-z)+(y-w)*(y-w))/den) : 1.0;
+    }
+    return 0.5*sum;
+}
+#endif
 float lb_iface(LbFilm film, float eta, float c) {
   float f = lb_fresnel(eta, c);
   if (!lb_film_on(film)) return f;
+#ifdef LB_OPAQUE_FILM
+    if (film.layers.d[0] > 0.0) {
+        float n0 = film.rev != 0 ? film.inside : film.outside;
+        float n = film.rev != 0 ? film.outside : film.inside;
+        float rstack = lb_stack_power(film.layers, film.rev, n0, n, 0.0, c, film.nm);
+        return f + lb_clamp01(film.weight)*(rstack-f);
+    }
+#endif
   float r = film.ior < 1.0 ? lb_low_film(eta, c, film.ior, film.thickness, film.nm)
                               : lb_film_reflectance(eta, c, film.ior, film.thickness, film.nm);
   return f + lb_clamp01(film.weight) * (r - f);
@@ -386,6 +493,9 @@ bool lb_walk_film(float a, float eta, LbFilm film, vec3 v, uint seed, out vec3 w
       w = vec3(t.x, t.y, -t.z);
       u = 1.0 - u;
       eta = 1.0 / eta;
+#ifdef LB_OPAQUE_FILM
+            film.rev = 1-film.rev;
+#endif
       flipped = !flipped;
       ++crossings;
     }
@@ -396,7 +506,7 @@ bool lb_walk_film(float a, float eta, LbFilm film, vec3 v, uint seed, out vec3 w
   return true;
 }
 bool lb_walk(float a, float eta, vec3 v, uint seed, out vec3 wi, out int bounces, out int crossings) {
-  return lb_walk_film(a, eta, LbFilm(0.0, 0.0, 0.0, 0.0), v, seed, wi, bounces, crossings);
+  return lb_walk_film(a, eta, LB_FILM(0.0, 0.0, 0.0, 0.0), v, seed, wi, bounces, crossings);
 }
 
 #define LB_COAT 0
@@ -420,13 +530,13 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
   s.a = lb_alpha(p.specular_roughness);
   s.ac = lb_alpha(p.coat_roughness);
   s.f0s = lb_spec_f0(p);
-  s.f0c = lb_f0(p.coat_ior);
+  s.f0c = lb_coat_budget(p);
   float n = lb_ior(p.specular_ior);
   if (p.thin_walled && lb_film_on(p.film)) n = max(1.0, min(3.0, p.specular_ior)); // a soap bubble
   // between two media the ratio of their indices counts, which may be below 1
   if (p.outer_ior > 0.0) n = max(1.0 / 3.0, min(3.0, max(1.0, min(3.0, p.specular_ior)) / p.outer_ior));
   s.eta = s.inside && !p.thin_walled ? n : 1.0 / n;
-  s.back = lb_iface(lb_glass_film(p), s.eta, s.v.z);
+  s.back = lb_iface(lb_glass_film(p, int(s.inside)), s.eta, s.v.z);
   s.w = lb_weights(p, s.v.z);
   s.walk = p.compensate && !p.thin_walled;
   float cw = lb_clamp01(p.coat_weight);
@@ -462,8 +572,15 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
     float d = lb_visible_d(s.a, v, h) / (4.0 * voh);
     float dc = lb_visible_d(s.ac, v, h) / (4.0 * voh);
     float g = lb_mask(s.a, v, wi.x, wi.y, wi.z) * d;
-    float coat = cw * lb_schlick(s.f0c, voh) * lb_mask(s.ac, v, wi.x, wi.y, wi.z) * dc;
-    float f = lb_iface(lb_glass_film(p), s.eta, voh);
+    vec3 coat = vec3(cw * lb_schlick(s.f0c, voh) * lb_mask(s.ac, v, wi.x, wi.y, wi.z) * dc);
+#ifdef LB_OPAQUE_FILM
+    if ((FILMS & 4u) != 0u && cw>0 && p.coat_layers.d[0]>0 && p.film_nm.x>0)
+      for (int j=0;j<3;++j) {
+        float rc = lb_stack_power(p.coat_layers,0,1.0,lb_ior(p.coat_ior),0.0,voh,p.film_nm[j]);
+        coat[j] = cw*min(rc,lb_schlick(s.f0c,voh))*lb_mask(s.ac,v,wi.x,wi.y,wi.z)*dc;
+      }
+#endif
+    float f = lb_iface(lb_glass_film(p, int(s.inside)), s.eta, voh);
     float glass = (glass_on ? f * g : 0.0) + (p.thin_walled ? s.w.white_through * s.back * lam : 0.0);
     vec3 bc = lb_clamp013(p.base_color);
     vec3 cos_part = (s.w.diffuse + s.w.metal_comp) * lam;
@@ -481,15 +598,16 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
       vec3 dielectric = vec3(lb_schlick(s.f0s, voh));
       float w = lb_clamp01(p.film.weight), nf = p.film.ior, d = p.film.thickness;
       float f0 = lb_clamp01(p.specular_weight)*lb_f0(p.specular_ior), t = sqrt(f0);
-      float cap = lb_schlick(lb_film_f0(f0,nf),voh);
+      bool stackOn = p.film.layers.d[0]>0;
+      float cap = lb_schlick(stackOn ? lb_stack_cap(p.film.layers,f0) : lb_film_f0(f0,nf),voh);
       for (int j = 0; j < 3; ++j) {
         if (m < 1.0 && tw < 1.0) {
-          float r = lb_film_reflectance((1.0-t)/(1.0+t),voh,nf,d,p.film_nm[j]);
+          float r = stackOn ? lb_stack_power(p.film.layers,0,1.0,(1.0+t)/(1.0-t),0.0,voh,p.film_nm[j]) : lb_film_reflectance((1.0-t)/(1.0+t),voh,nf,d,p.film_nm[j]);
           dielectric[j] = (1.0-w)*lb_schlick(f0,voh)+w*min(r,cap);
         }
         if (m > 0.0) {
           vec2 index = p.metal_n[j] > 0.0 ? vec2(p.metal_n[j],p.metal_k[j]) : lb_metal_index(bc[j]);
-          metal[j] = (1.0-w)*metal[j]+w*lb_film_metal(index,voh,nf,d,p.film_nm[j]);
+          metal[j] = (1.0-w)*metal[j]+w*(stackOn ? lb_stack_power(p.film.layers,0,1.0,index.x,index.y,voh,p.film_nm[j]) : lb_film_metal(index,voh,nf,d,p.film_nm[j]));
         }
       }
       spec = (1.0 - m) * (1.0 - tw) * dielectric * g + m * metal * g;
@@ -501,7 +619,7 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
       vec3 diffuse = min(co * s.w.diffuse, ci * iw.diffuse);
       vec3 mc = min(co * s.w.metal_comp, ci * iw.metal_comp);
       vec3 thin = p.thin_walled ? min(co * s.w.white_through * s.back,
-                       ci * iw.white_through * lb_iface(lb_glass_film(p), s.eta, wi.z)) : vec3(0.0);
+                       ci * iw.white_through * lb_iface(lb_glass_film(p, int(s.inside)), s.eta, wi.z)) : vec3(0.0);
       vec3 beneath = spec + vec3(glass_on ? (1.0 - m) * tw * f * g : 0.0);
       value = vec3(coat) + min(co,ci) * beneath + (diffuse + mc + (1.0 - m) * tw * thin) * lam;
     } else
@@ -515,7 +633,7 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
       float voh = dot(v, h);
       if (voh > 0.0) {
         float d = lb_visible_d(s.a, v, h) / (4.0 * voh);
-        float f = lb_iface(lb_glass_film(p), s.eta, voh);
+        float f = lb_iface(lb_glass_film(p, int(s.inside)), s.eta, voh);
         val = (1.0 - f) * lb_mask(s.a, v, wi.x, wi.y, ci) * d;
         pdf = s.prob[LB_GLASS] * (1.0 - f) * d;
       }
@@ -530,7 +648,7 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
       if (voh > 0.0 && vih < 0.0) {
         float jac = e * e * -vih / ((voh + e * vih) * (voh + e * vih));
         float d = lb_visible_d(s.a, v, h) * jac;
-        float f = lb_iface(lb_glass_film(p), s.eta, voh);
+        float f = lb_iface(lb_glass_film(p, int(s.inside)), s.eta, voh);
         val = (1.0 - f) * lb_mask(s.a, v, wi.x, wi.y, ci) * d;
         pdf = s.prob[LB_GLASS] * (1.0 - f) * d;
       }
@@ -570,7 +688,7 @@ bool lb_sample_mode(LbParams p, bool reciprocal, vec3 wo, vec4 r, uint seed, out
   vec3 l;
   if (s.walk && lobe == LB_GLASS) {
     int bounces, crossings;
-    if (!lb_walk_film(s.a, s.eta, lb_glass_film(p), s.v, seed, l, bounces, crossings)) return false;
+    if (!lb_walk_film(s.a, s.eta, lb_glass_film(p, int(s.inside)), s.v, seed, l, bounces, crossings)) return false;
     l = lb_normalize(l);
     vec3 t = vec3(1.0);
     if (p.transmission_depth <= 0.0)
@@ -599,7 +717,7 @@ bool lb_sample_mode(LbParams p, bool reciprocal, vec3 wo, vec4 r, uint seed, out
   } else {
     vec3 h = lb_half(lobe == LB_COAT ? s.ac : s.a, s.v, r.y, r.z);
     l = lb_reflect(s.v, h);
-    if (lobe == LB_GLASS && r.w >= lb_iface(lb_glass_film(p), s.eta, dot(s.v, h))) {
+    if (lobe == LB_GLASS && r.w >= lb_iface(lb_glass_film(p, int(s.inside)), s.eta, dot(s.v, h))) {
       if (p.thin_walled) l.z = -l.z;
       else l = lb_refract(s.eta, s.v, h);
       if (!(l.z < 0.0)) return false;

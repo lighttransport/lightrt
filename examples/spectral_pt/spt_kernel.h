@@ -670,6 +670,13 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
     LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], t[SPT_LB_FINE], t[SPT_LB_FINE + 1]};
     b->w = w;
     lbs_lane_params(&b->p, b->nm, &b->q);
+    if (g && (g[SPT_GR_STACK+1] > 0 || g[SPT_GR_COAT_STACK+1] > 0))
+        for (int j=0; j<4; ++j) {
+            b->q.film.layers.n[j] = g[SPT_GR_STACK+2*j];
+            b->q.film.layers.d[j] = g[SPT_GR_STACK+2*j+1];
+            b->q.coat_layers.n[j] = g[SPT_GR_COAT_STACK+2*j];
+            b->q.coat_layers.d[j] = g[SPT_GR_COAT_STACK+2*j+1];
+        }
     if (w.wave_weight > 0.0f || w.coat_wave_weight > 0.0f) for (int c = 0; c < 3; c++) b->q.film_nm[c] = 0.0f; /* not with diffraction */
     for (int c = 0; c < 3; c++) {
         b->q.base_color[c] = kd[c];

@@ -547,6 +547,14 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tr
     if (lbf(19u) > 0.0 || lbf(22u) > 0.0) b.q.film_nm = vec3(0.0);
     b.q.base_color = kd3;
     if (HAS_REC) {
+        if ((FILMS & 4u) != 0u) {
+            for (uint j=0u; j<4u; ++j) {
+                b.q.film.layers.n[j] = REC[g_rec+SPT_GR_STACK+2u*j];
+                b.q.film.layers.d[j] = REC[g_rec+SPT_GR_STACK+2u*j+1u];
+                b.q.coat_layers.n[j] = REC[g_rec+SPT_GR_COAT_STACK+2u*j];
+                b.q.coat_layers.d[j] = REC[g_rec+SPT_GR_COAT_STACK+2u*j+1u];
+            }
+        }
         if ((FILMS & 2u) != 0u) {
             vec3 n = rec3(SPT_GR_METAL_N), k = rec3(SPT_GR_METAL_K);
             b.q.metal_n = one_wl ? n.xxx : n;

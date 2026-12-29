@@ -106,7 +106,10 @@
 #define SPT_GR_SCATC 65u /* glass: transmission_scatter at the first three wavelengths */
 #define SPT_GR_METAL_N 68u /* real index and extinction, three wavelengths each */
 #define SPT_GR_METAL_K 71u
-#define SPT_GR_N 74u
+#define SPT_GR_STACK 74u /* four pairs of index and thickness (nm), outermost first */
+#define SPT_GR_COAT_STACK 82u
+#define SPT_GR_N 90u
+#define SPT_GF_STACK 8192u
 
 /* Nested glass: the media a path is inside (spt_med in spt_kernel.h). */
 #define SPT_MED_MAX 4

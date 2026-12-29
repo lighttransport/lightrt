@@ -85,6 +85,54 @@ def reject(a, filename):
     raise ValueError(f"accepted invalid optical constants in {filename}")
 
 
+def stack_power(substrate, layers, nm):
+    """Propagate complex tangential fields from substrate to air at normal incidence."""
+    e, h = 1, substrate
+    for n, d in reversed(layers):
+        phase = 2 * math.pi * n * d / nm
+        u, v = math.cos(phase), -1j * math.sin(phase)
+        e, h = u * e + v * h / n, v * n * e + u * h
+    return abs((e - h) / (e + h)) ** 2
+
+
+def stacks(a, table, sky):
+    layers = [(1.38, 92), (2.2, 57), (1.45, 126), (1.9, 53)]
+    pairs = " ".join(f"{n} {d}" for n, d in layers)
+    glass = "newmtl m\nlb_transmission 1\nlb_ior 1.5\nlb_roughness 0\n"
+    coat = "newmtl m\nKd 0 0 0\nlb_coat 1\nlb_coat_ior 1.5\nlb_coat_roughness 0\nlb_specular 0\n"
+    for tag, mtl in (("gold_stack", BASE + f"lb_film_stack {pairs}\n"),
+                     ("coat_stack", coat + f"lb_coat_film_stack {pairs}\n"),
+                     ("glass_stack", glass + f"lb_film_stack {pairs}\n")):
+        mesh = plate(0)
+        if tag == "glass_stack":
+            mesh += quad("sink", -0.5, 2)
+            mtl += "newmtl sink\nKd 0 0 0\nlb_specular 0\n"
+        got = render(a, tag, mesh, mtl, 2, 256)
+        errors = []
+        for i in range(0, 80, 10):
+            samples = [380.5+5*i+j for j in range(50)]
+            want = sum(stack_power(index(table, nm) if tag == "gold_stack" else 1.5, layers, nm)
+                       for nm in samples)/50
+            errors.append(abs(sum(got[i:i+10])/sum(sky[i:i+10]) - want))
+        print(f"{a.backend} {tag} worst absolute band error {max(errors):.6f}")
+        if not all(e < 0.015 for e in errors):
+            raise ValueError(errors)
+    for label, scalar, stack in (("zero", "", "1.3 0"), ("one", "lb_thin_film_thickness 92\nlb_thin_film_ior 1.38\n", "1.38 92")):
+        first = render(a, label+"_scalar", plate(0), BASE+scalar, 2, 16)
+        second = render(a, label+"_stack", plate(0), BASE+f"lb_film_stack {stack}\n", 2, 16)
+        if first != second:
+            raise ValueError(f"{label}-layer reduction changed the image")
+    if a.backend == "cpu":
+        for bad in ("1.3 -1", "1.3", pairs+" 1.4 80", "nan 2"):
+            try:
+                render(a, "invalid_stack", plate(0), BASE+f"lb_film_stack {bad}\n", 2, 1)
+            except subprocess.CalledProcessError as exc:
+                if b"lb_film_stack" in exc.stderr:
+                    continue
+                raise
+            raise ValueError("invalid stack accepted")
+
+
 def check(a):
     a.out.mkdir(exist_ok=True, parents=True)
     data = GOLD.read_text()
@@ -93,6 +141,7 @@ def check(a):
     if a.backend == "cpu":
         reject_invalid(a)
     sky = render(a, "sky", quad("m", 10, 0.001), "newmtl m\nKd 0 0 0\n", 2, 256)
+    stacks(a, table, sky)
     for name, angle, thickness, weight in (("bare", 0, 0, 1), ("coated", 0, 250, 1),
                                            ("tilted", 45, 250, 1), ("partial", 45, 430, 0.35)):
         mtl = BASE + (f"lb_thin_film_thickness {thickness}\nlb_thin_film_weight {weight}\n"

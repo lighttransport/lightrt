@@ -1403,6 +1403,12 @@ int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo
     op4(g, SPT_G_OUT, 1u, (uint32_t)slot, 0, (S){t.id, 0}, NOSRC, NOSRC, NOSRC);
     return 1;
 }
+/* Emit one real output so that even an otherwise constant MTL stack
+ * gets a full hit record on both the camera and light paths. */
+void spt_graph_stack(SptGraph *g, const float *rec) {
+    g->flags |= SPT_GF_STACK;
+    op4(g, SPT_G_OUT, 1u, SPT_GR_STACK, 0, (S){flt(g,rec[SPT_GR_STACK]).id,0}, NOSRC,NOSRC,NOSRC);
+}
 int spt_graph_map_normal(SptGraph *g, const char *file, char *err, size_t errlen) {
     const Img *m = image(g, file, 0, 0);
     if (!m) { snprintf(err, errlen, "%s", g->err[0] ? g->err : "cannot read the image"); return 0; }

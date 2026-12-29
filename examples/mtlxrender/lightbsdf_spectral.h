@@ -70,6 +70,10 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
     q->coat_weight = p->coat_weight; q->coat_roughness = p->coat_roughness;
     q->coat_ior = lbs_index(p->coat_ior, p->coat_b, p->coat_c, nm[0]);
     q->thin_walled = p->thin_walled; q->compensate = p->compensate;
+    LbStack empty = {{0},{0}};
+    q->film.layers = q->coat_layers = empty;
+    q->film.outside = q->film.inside = 0;
+    q->film.rev = 0;
     q->film.weight = p->film_weight; q->film.ior = p->film_ior;
     q->film.thickness = p->film_thickness; q->film.nm = nm[0];
     for (int i = 0; i < 3; ++i) q->metal_n[i] = q->metal_k[i] = 0.0f;

@@ -99,7 +99,7 @@ static int measured(void) {
     p.metal_n[0] = 0.43f;
     p.metal_k[0] = 2.455f;
     p.film_nm[0] = 548.6f;
-    p.film = (LbFilm){0.35f, 2.2f, 250, 548.6f};
+    p.film = (LbFilm){0.35f, 2.2f, 250, 548.6f, {{0},{0}}, 0, 0, 0};
     double complex index = 0.43 + I * 2.455;
     for (int i = 1; i <= 100; ++i) {
         float c = i / 100.0f, fs = 0;
@@ -124,14 +124,14 @@ static int nested(void) {
         LbParams p = {0};
         p.outer_ior = media[a];
         p.specular_ior = media[b];
-        p.film = (LbFilm){1, layers[j], 430, (float)l};
+        p.film = (LbFilm){1, layers[j], 430, (float)l, {{0},{0}}, 0, 0, 0};
         float c = i/128.0f, eta = media[a]/media[b];
-        double r = lb_iface(lb_glass_film(&p), eta, c);
+        double r = lb_iface(lb_glass_film(&p, 0), eta, c);
         double want = matrix(media[a], layers[j], media[b], c, 430, l);
         if (!(r >= 0 && r <= 1 && isfinite(want))) return 1;
         worst = fmax(worst, fabs(r-want));
         p.film.thickness = 0;
-        if (lb_iface(lb_glass_film(&p), eta, c) != lb_fresnel(eta, c)) return 1;
+        if (lb_iface(lb_glass_film(&p, 0), eta, c) != lb_fresnel(eta, c)) return 1;
     }
     printf("nested film: matrix %.4g\n", worst);
     return worst > 0.001;
@@ -156,7 +156,7 @@ static int grazing(void) {
         double prev = fmax(0, ref-lb_schlick((float)(e+0.02*(1-e)),c));
         LbParams p = {0};
         p.specular_ior = n; p.specular_weight = 1;
-        p.film = (LbFilm){1, nf, ds[j], wavelengths[k]};
+        p.film = (LbFilm){1, nf, ds[j], wavelengths[k], {{0},{0}}, 0, 0, 0};
         p.film_nm[0] = wavelengths[k];
         float fs = 0, fm = 0;
         lb_film_opaque_f(&p, 0, c, &fs, &fm);
@@ -181,7 +181,7 @@ static int film_furnace(void) {
         p.base_weight = p.specular_weight = 1;
         p.specular_ior = iors[n];
         p.specular_roughness = 0.5f*j;
-        p.film = (LbFilm){1, k ? 2.2f : 1.25f, k ? 430.0f : 80.0f, 550};
+        p.film = (LbFilm){1, k ? 2.2f : 1.25f, k ? 430.0f : 80.0f, 550, {{0},{0}}, 0, 0, 0};
         for (int l = 0; l < 3; ++l) {
             p.base_color[l] = 1;
             p.film_nm[l] = 450 + 100*l;
@@ -207,10 +207,29 @@ static int film_furnace(void) {
     return peak > 1.01 || peak < 0.5;
 }
 
+static int stacks(void) {
+    LbStack s = {{1.38f,2.2f,1.45f,1.9f},{92,57,126,53}};
+    LbStack empty = {{0},{0}}, one = {{1.38f},{92}};
+    double peak = 0;
+    for (int i = 1; i <= 100; ++i)
+    for (int nm = 380; nm <= 780; nm += 5) {
+        float c = i/100.f, c3 = sqrtf(1-(1-c*c)/2.25f);
+        float f = lb_stack_power(s,0,1,1.5f,0,c,nm);
+        float b = lb_stack_power(s,1,1.5f,1,0,c3,nm);
+        if (!(f >= 0 && f <= 1 && b >= 0 && b <= 1)) return 1;
+        peak = fmax(peak,fabs(f-b));
+        if (!(fabs(lb_stack_power(empty,0,1,1.5f,0,c,nm)-lb_fresnel(1/1.5f,c)) < 1e-5)) return 1;
+        if (!(fabs(lb_stack_power(one,0,1,1.5f,0,c,nm)-matrix(1,1.38,1.5,c,92,nm)) < 1e-5)) return 1;
+        if (!(fabs(lb_stack_power(one,0,1,.43f,2.455f,c,nm)-matrix(1,1.38,.43+I*2.455,c,92,nm)) < 1e-5)) return 1;
+    }
+    printf("stack: forward/reverse %.5g\n",peak);
+    return peak > 0.0002;
+}
+
 int main(void) {
     const float eta[] = {1.0f, 1.0f / 1.5f, 1.5f, 1.0f / 2.4f, 2.4f}, nf[] = {1.0f, 1.2f, 1.4f, 2.0f};
     const float thickness[] = {10.0f, 100.0f, 320.0f, 500.0f, 1500.0f};
-    int fail = opaque() + measured() + nested() + grazing() + film_furnace(), n = 0;
+    int fail = opaque() + measured() + nested() + grazing() + film_furnace() + stacks(), n = 0;
     double worst = 0.0;
     for (int e = 0; e < 5; ++e)
     for (int f = 0; f < 4; ++f)
@@ -232,7 +251,7 @@ int main(void) {
     printf("film reflectance: %d cases, worst absolute difference %.2g\n", n, worst);
     if (!(worst < 1e-4)) ++fail;
     /* no thickness: the bare interface */
-    LbFilm none = {1.0f, 1.4f, 0.0f, 550.0f};
+    LbFilm none = {1.0f, 1.4f, 0.0f, 550.0f, {{0},{0}}, 0, 0, 0};
     for (int k = 1; k <= 100; ++k)
         if (lb_iface(none, 1.0f / 1.5f, k / 100.0f) != lb_fresnel(1.0f / 1.5f, k / 100.0f)) ++fail;
     printf(fail ? "FAIL %d\n" : "ok\n", fail);

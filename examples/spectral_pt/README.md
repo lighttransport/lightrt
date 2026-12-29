@@ -379,6 +379,29 @@ remaining energy and up to another 12.5 % of it below F0 0.04, sets a Schlick ce
 reflections. It keeps the diffuse and subsurface budgets conservative.
 A film on an opaque base alone keeps all three wavelengths.
 
+**Layer stacks** are available in MTL. Give up to four pairs of real
+index (1–3) and thickness (0–100000 nm) for each stack, ordered from
+the exterior toward its substrate. Each layer is lossless. The substrate
+can be a dielectric or an absorbing metal. For example,
+
+```
+lb_metalness 1
+lb_metal_nk gold-johnson-christy.nk
+lb_film_stack 1.38 92 2.2 57 1.45 126 1.9 53
+lb_coat 0.35
+lb_coat_ior 1.5
+lb_coat_film_stack 1.4 75
+```
+
+Zero thickness removes a layer. A single base layer uses the original
+film evaluation. Use `lb_thin_film_weight` for the base stack and
+`lb_coat` for the independently coated lobe. Stacks use constant indices
+and thicknesses. Do not combine a base stack with a scalar thickness
+or diffraction. Glass uses the layers in reverse order on exit. The
+opaque dielectric and coat responses use a conservative Schlick cap
+from the maximum normal amplitudes of the interfaces. There is no
+coherent interference across the gap between the coat and the base.
+
 **Nested glass**, such as a liquid in a bottle or ice in water, needs no
 settings when the surfaces do not cross: each surface refracts against the
 medium around it, absorption returns to that medium behind it, and a camera
@@ -537,7 +560,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 74-float record that the
+every hit and writes the surface's parameters to a 90-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit
