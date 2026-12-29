@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Thin films on glass in spectral_pt.
+"""Thin films on glass and opaque surfaces in spectral_pt.
 
 A lossless film only divides the light. A soap bubble under a constant sky must
 keep the sky's mean; a sphere of thick glass must have the same mean with a film
 as without one (that glass alone already falls 0.5 % short of the sky). A flat film in front of a black plate, seen head on, shows its
 reflectance, which is compared per 50 nm with a computation from complex
-amplitudes.
+amplitudes. A flat metal and a flat black plastic under a film show theirs the
+same way, the metal with the index the renderer makes from its colour. White
+metal and plastic spheres with a film must not add light. See check_caustics.py for spectral glass caustics.
 
 usage: check_thin_film.py --bin build/spectral_pt --out DIR [--backend cpu]
 """
@@ -48,9 +50,12 @@ def render(a, name, mesh, mtl, fov, spp):
     (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n" + mesh)
     (d / "s.cam").write_text(f"eye 0 0 4\ntarget 0 0 0\nup 0 1 0\nfov {fov}\n")
     (d / "s.env").write_text("env_constant 380 400 1 1\n")
-    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / "s.cam"), "--env", str(d / "s.env"),
+    result = subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / "s.cam"), "--env", str(d / "s.env"),
                     "--w", "64", "--h", "64", "--spp", str(spp), "--depth", "32", "--backend", a.backend,
                     "--out", str(d / name)], check=True, capture_output=True)
+    if a.backend == "vk" and name == "vk_opaque":
+        if b"Vulkan ignores the opaque thin film" not in result.stderr:
+            raise RuntimeError("missing warning for unsupported opaque film")
     w, h, rows = read(d / f"{name}.exr")
     return [sum(sum(r[j]) for r in rows) / (w * h) for j in range(len(rows[0]))]
 
@@ -67,14 +72,59 @@ def reflectance(nm):
     return abs((r12 + r23 * e) / (1 + r12 * r23 * e)) ** 2
 
 
+EDGE = 0.65  # LB_FILM_EDGE in lightbsdf.h
+
+
+def metal_index(r):
+    n = EDGE * (1 - r) / (1 + r) + (1 - EDGE) * (1 + math.sqrt(r)) / (1 - math.sqrt(r))
+    return complex(n, math.sqrt((r * (n + 1) ** 2 - (n - 1) ** 2) / (1 - r)))
+
+
+def stack(base, nf, d, nm):
+    """Normal incidence from air through a film of index nf onto an index that may be complex."""
+    a, b = (1 - nf) / (1 + nf), (nf - base) / (nf + base)
+    e = cmath.exp(4j * math.pi * nf * d / nm)
+    return abs((a + b * e) / (1 + a * b * e)) ** 2
+
+
+def check_disabled(a):
+    """Compare every decoded float, including the sign of zero."""
+    current = a.bin
+    mesh = sphere()
+    good = True
+    for name, params in (("metal", "lb_metalness 1\n"), ("paint", "lb_ior 1.5\n"),
+                         ("mixed", "lb_metalness 0.4\nlb_transmission 0.5\n"),
+                         ("glass", "lb_transmission 1\n"), ("coat", "lb_coat 0.8\n"),
+                         ("wave", "lb_metalness 1\nlb_wave 1\n")):
+        mtl = "newmtl m\nKd 0.7 0.5 0.3\nlb_roughness 0.25\n" + params
+
+        def pixels(tag, extra):
+            render(a, tag, mesh, mtl + extra, 35, 16)
+            return b"".join(b.tobytes() for row in read(a.out / (tag + ".exr"))[2] for b in row)
+
+        a.bin = a.baseline
+        reference = pixels(name + "_reference", "")
+        a.bin = current
+        for label, extra in (("absent", ""), ("zero", "lb_thin_film_thickness 0\n"),
+                             ("off", "lb_thin_film_weight 0\nlb_thin_film_thickness 250\n")):
+            same = pixels(name + "_" + label, extra) == reference
+            print(name, label, "identical" if same else "FAILED")
+            good &= same
+    return good
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, type=pathlib.Path)
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--backend", default="cpu")
+    ap.add_argument("--baseline", type=pathlib.Path, help="only check disabled films against this binary")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     good = True
+
+    if a.baseline:
+        return 0 if check_disabled(a) else 1
 
     sky = render(a, "sky", quad("m", 10, 0.001), "newmtl m\nKd 0 0 0\n", 35, 256)
     bubble = render(a, "bubble", sphere(), film_mtl(1.0, extra="lb_thin_walled 1\n"), 35, 256)
@@ -96,6 +146,35 @@ def main():
         worst = max(worst, abs(sum(got[g:g + 10]) / sum(sky[g:g + 10]) / want - 1))
     print(f"    flat     reflectance: worst of 8 bands {100 * worst:.3f} % (limit 1 %)")
     good &= worst < 0.01
+    if a.backend == "vk":
+        metal = "newmtl m\nKd 0.55 0.55 0.55\nlb_metalness 1\nlb_roughness 0.2\n"
+        plate = quad("m", 0, 1)
+        reference = render(a, "vk_bare", plate, metal, 5, 16)
+        ignored = render(a, "vk_opaque", plate, metal + "lb_thin_film_thickness 250\n", 5, 16)
+        good &= reference == ignored
+        print("Vulkan opaque film warning and fallback:", "passed" if reference == ignored else "FAILED")
+        return 0 if good else 1
+
+    # opaque: the material's film against the exact stack, and no light gained
+    plate = quad("m", 0, 1)
+    for name, base, nf, d, mtl in (
+            ("metal", metal_index(0.55), 2.4, 180.0, "Kd 0.55 0.55 0.55\nlb_metalness 1\n"),
+            ("plastic", 1.5, 1.8, 300.0, "Kd 0 0 0\nlb_ior 1.5\n")):
+        got = render(a, name, plate, f"newmtl m\n{mtl}lb_roughness 0.02\nlb_thin_film_ior {nf}\n"
+                     f"lb_thin_film_thickness {d}\n", 5, 16384)
+        worst = 0.0
+        for g in range(0, 80, 10):
+            want = sum(stack(base, nf, d, 380 + 5 * j + k + 0.5) for j in range(g, g + 10) for k in range(5)) / 50
+            worst = max(worst, abs(sum(got[g:g + 10]) / sum(sky[g:g + 10]) - want))
+        print(f"    {name:8s} reflectance: worst of 8 bands off by {worst:.4f} (limit 0.01)")
+        good &= worst < 0.01
+    for name, mtl in (("whitemetal", "lb_metalness 1\n"), ("whiteplastic", "lb_ior 1.5\n")):
+        got = render(a, name, sphere(), f"newmtl m\nKd 1 1 1\n{mtl}lb_roughness 0.3\nlb_thin_film_ior 2.2\n"
+                     "lb_thin_film_thickness 250\n", 35, 256)
+        ratio = sum(got) / sum(sky)
+        print(f"    {name:12s} furnace: {100 * ratio:.2f} % of the sky (limit 100.1 %)")
+        good &= 0.5 < ratio < 1.001
+
     print("check_thin_film:", "passed" if good else "FAILED")
     return 0 if good else 1
 

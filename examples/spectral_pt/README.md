@@ -241,7 +241,7 @@ spectrum or map; the other parameters are constants or
 | `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
 | `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
 | `lb_thin_walled` | 0 | 1: a sheet without an inside |
-| `lb_thin_film_thickness`, `lb_thin_film_ior`, `lb_thin_film_weight` | 0, 1.4, 1 | a film on glass, thickness in nm |
+| `lb_thin_film_thickness`, `lb_thin_film_ior`, `lb_thin_film_weight` | 0, 1.4, 1 | a film below the coat, thickness in nm |
 
 ```
 newmtl etched
@@ -323,12 +323,30 @@ lb_transmission_depth 0.5
 - **Use `--depth 32` or more.** The default of 8 cuts off long paths inside
   glass and darkens it.
 
-A thin film (`lb_thin_film_thickness` above 0, or the `thin_film` inputs of
-`open_pbr_surface` and `standard_surface`) replaces the glass's Fresnel
-reflectance with the Airy reflectance of a lossless film at each wavelength, so
-a film material traces one wavelength per path and is noisier. A thin wall is one
-interface, which carries the film; with `lb_ior` 1 it is the film alone, a soap
-bubble. The film's inputs are constants.
+**Thin film** sits on the base under the coat. Use positive `lb_thin_film_thickness`
+in nm. Weight and thickness default to 1 and 0 respectively. Either at zero
+keeps the original response. Inputs are constant per material. Weight is
+clamped to [0, 1], index to [1, 3] and thickness to [0, 100000] nm.
+
+| Surface | Weight | Film index | Thickness |
+|---|---|---|---|
+| `open_pbr_surface` | `thin_film_weight` | `thin_film_ior` | `thin_film_thickness` in µm |
+| `standard_surface` | 1 | `thin_film_IOR` | `thin_film_thickness` in nm |
+| `gltf_pbr` | `iridescence` | `iridescence_ior` | `iridescence_thickness` in nm |
+
+On glass, a lossless film changes the probability of reflection and transmission.
+Camera and caustic paths both select one wavelength at the first such event.
+The surviving lane carries three times its previous power. A thin wall carries
+one film interface, so `lb_ior` 1 gives a soap bubble.
+
+CPU and CUDA also evaluate the film separately at each wavelength on metal
+and opaque dielectric highlights. The metal's colour determines normal
+reflectance (limited to 0.999). A fixed edge parameter of 0.65 selects one
+possible complex index. This is an approximation for an unknown metal.
+For plastic the largest normal reflectance over phase, plus 2 % of the
+remaining energy, sets a Schlick ceiling. Clipping to it can darken grazing
+reflections. It keeps the diffuse and subsurface budgets conservative.
+A film on an opaque base alone keeps all three wavelengths.
 
 **Nested glass**, such as a liquid in a bottle or ice in water, needs no
 settings when the surfaces do not cross: each surface refracts against the
@@ -377,8 +395,10 @@ Limits:
   particles that scatter within a radius add their light there. The radius is at most a fifth
   of the mean distance between scatterings, which blurs the glow; next to a surface that the view ray
   does not cross it is up to 1.5 % too dark. LightBSDF takes no index below 1.05, so no such medium is free of a surface.
-- A thin film is modelled on glass only; on a metal, a coat or an opaque surface
-  it is ignored with a warning.
+- Vulkan evaluates the film on glass and warns when it omits an opaque
+  film. Use CPU or CUDA for filmed metals, plastics and the opaque part of
+  mixed surfaces. A separate film on the coat, films with diffraction and
+  films on the skin model are unsupported.
 - `gltf_pbr`: glass absorbs by `attenuation_distance` and `attenuation_color`, and its Abbe number is
   20 / `dispersion`, as in glTF; a dispersion that varies is ignored with a warning. `base_color` does not
   tint the glass and `thickness` is not read: the mesh is thick glass.
@@ -480,7 +500,7 @@ spectral_pt mesh.glb --mtlx materials.mtlx --backend vk --out image     # or mes
 
 Materials bind by name, as in `mtlxrender`. A LightBSDF surface is used as it
 is; `standard_surface`, `open_pbr_surface`, `gltf_pbr`, `disney_principled` and
-`UsdPreviewSurface` are converted to it, which drops sheen, thin film on anything but glass, specular
+`UsdPreviewSurface` are converted to it, which drops sheen, specular
 colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
@@ -554,7 +574,7 @@ may also be the output of a `nodegraph`.
 - What lies below a sheen gets 1 − albedo(view), as in MaterialX: this is not
   reciprocal. The Conty-Kulla albedo is a fit that is up to 6 % too low in the
   tested cases, so that mode can return slightly more light than arrives.
-- Ignored with a warning: thin film on anything but glass, diffuse roughness, sheen below another layer,
+- The BSDF graph translator still ignores films on opaque BSDF nodes. Other inputs ignored with a warning include diffuse roughness, sheen below another layer,
   anisotropic roughness of a dielectric or below a layer, the subsurface radius, the tint of a dielectric reflection, opacity.
 - Errors: more than two dielectrics over a body, more than 16 stacks, a
   multiplied BSDF on top of a layer, a coloured, translucent or hair one below it,
@@ -868,6 +888,14 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     still inside when the path ends. At `--depth 1024` a sphere with flat faces
     returns the sky (0.000 %), one with smooth normals 0.07 % less. Clear glass is
     not rouletted, which would make finite renders dark at its rim.
+    On CPU and CUDA the worst absolute band errors for a flat metal and
+    plastic were 0.0010 and 0.0003. Their white spheres returned 98.58 % and
+    90.98 % of the sky. Pass `--baseline PATH` to compare the decoded spectral
+    pixels of six film-disabled materials against an earlier executable.
+    `--check-glass cpu film` checks all 32 combinations of transmission,
+    film weight, thickness and two Sellmeier flags. `scripts/check_caustics.py`
+    checks 250 and 430 nm films against a forced single-wavelength reference
+    on the receiver over eight seeds and eight wavelength bands.
 24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
     samples, which must be closer to a 4096-sample image with `--mipmaps` than
     without, and with 4096, where both must agree (mean within 0.1 %).
