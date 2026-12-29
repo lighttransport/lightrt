@@ -4,9 +4,9 @@
  * lobes over the tangent offset q from the mirror, x = (s |q| / c)^2, s = L / lambda:
  *     p_j(q) = n s^2 / (pi c^2 (1 + x)^(n+1)),   unit mass on the whole plane.
  * Directions above the horizon are the offsets in the unit disc at distance sin(theta_o)
- * from the mirror, where lobe j has mass M_j (lbs_wl_visible).
+ * from the mirror, where lobe j has mass M_j (lbs_wl_circle).
  * Each direction spreads its residual budget over the lobes: beta_j >= 0 with
- * sum_j beta_j M_j = 1. Lobe j then gets min(raw_j, r_o beta_j(o), r_i beta_j(i)),
+ * sum_j beta_j M_j <= 1 for the exact masses. Lobe j then gets min(raw_j, r_o beta_j(o), r_i beta_j(i)),
  * which is symmetric and integrates to at most r_o whatever the table says; the
  * table only decides the accuracy. Sampling draws offsets with |q| <= R = 1 + sin(theta_o),
  * where lobe j has mass D_j = 1 - (1 + (s R / c)^2)^-n, and drops those below the horizon. Proofs: Lean LightBsdfWaveLobes.
@@ -72,13 +72,20 @@ SP_FN float lbs_wl_disc(int j, float s, float mu) {
 /* M_j, the mass of lobe j above the horizon of the direction with cosine mu. With
  * A = (c/s)^2, S^2 = (A - mu^2)^2 + 4A, x = (A - mu^2)/S, y = (A + mu^2)/S, w = 1 - x^2
  * it is (1 - x)/2 for n = 1 and follows from M_(n+1) = M_n - (A/n) dM_n/dA for n = 4.
- * No term cancels. A is bounded to keep S finite; M decreases in A, so M stays an upper bound. */
-SP_FN float lbs_wl_visible(int j, float s, float mu) {
-    float a = lbs_wl_c[j]/s, m = mu*mu;
-    a = lbs_wl_min(a,1e6f)*lbs_wl_min(a,1e6f);
+ * m is an upper bound on 1 - |projected tangent|^2. Rounding it up moves the
+ * disc towards the lobe centre. The final allowance scales down for wide lobes.
+ * See EXT-006 LightBsdfWaveMass and check-wave-mass-rounding.py. */
+SP_FN float lbs_wl_m(float x, float y, float pad) {
+    return lb_clamp01(1 - (x*x + y*y) + pad);
+}
+SP_FN float lbs_wl_circle(int j, float s, float m) {
+    if (!(s >= 0x1p-16f && s <= 4096)) return 1;
+    float r = s/lbs_wl_c[j], a = lbs_wl_c[j]/s;
+    a *= a;
     float b = a-m, si = 1/sqrtf(b*b+4*a), x = b*si, y = (a+m)*si, w = 4*a*si*si;
     float h = .5f*(x > 0 ? w/(1+x) : 1-x);
-    return lbs_wl_n[j] > 1 ? h+w*(.5f*y+.25f*x-w*(.0625f*y+(1-m)*(.375f*x+.125f*y-.15625f*w*y))) : h;
+    float mass = lbs_wl_n[j] > 1 ? h+w*(.5f*y+.25f*x-w*(.0625f*y+(1-m)*(.375f*x+.125f*y-.15625f*w*y))) : h;
+    return lbs_wl_min(1, mass + 0x1p-14f*lbs_wl_min(1,4*r*r));
 }
 
 /* Mass of a lobe with c = 1 between two parallel lines at distances a, b >= 0 on either side
@@ -87,15 +94,22 @@ SP_FN float lbs_wl_half(int j, float x) {
     float u = x/sqrtf(1+x*x), w = u*u;
     return lbs_wl_n[j] > 1 ? 1.09375f*u*(1+w*(-1+w*(.6f-w*(1/7.0f)))) : .5f*u;
 }
-/* Upper bound of the mass above the horizon of a brushed lobe. The unit disc lies in the ellipse's
- * circumscribed circle, whose mass is M_j, and between its tangents along the axes and
- * along v; se is the width scale of the lobe along it. */
+/* Enlarge both half widths before evaluating the increasing strip primitive.
+ * The offset can exceed one slightly on rounded unit directions. */
+SP_FN float lbs_wl_strip(int j, float s, float o) {
+    float k = s/lbs_wl_c[j], u = k*(1+0x1p-16f);
+    float near_x = u*lbs_wl_max(0,1-o+0x1p-19f), far_x = u*(1+o+0x1p-19f);
+    return lbs_wl_half(j,near_x)+lbs_wl_half(j,far_x)+0x1p-14f*lbs_wl_min(1,k);
+}
+/* Upper bound from the circumscribed circle and three pairs of tangents. */
 SP_FN float lbs_wl_visible2(int j, float sx, float sy, LbV v, float st, float se) {
-    float s = lbs_wl_max(sx,sy), qx = sx/s*v.x, qy = sy/s*v.y, c = 1/lbs_wl_c[j];
-    float m = lbs_wl_visible(j,s,sqrtf(lbs_wl_max(0,1-qx*qx-qy*qy)));
-    m = lbs_wl_min(m,lbs_wl_half(j,sx*c*(1-lbs_wl_min(fabsf(v.x),1)))+lbs_wl_half(j,sx*c*(1+fabsf(v.x))));
-    m = lbs_wl_min(m,lbs_wl_half(j,sy*c*(1-lbs_wl_min(fabsf(v.y),1)))+lbs_wl_half(j,sy*c*(1+fabsf(v.y))));
-    return lbs_wl_min(m,lbs_wl_half(j,se*c*(1-st))+lbs_wl_half(j,se*c*(1+st)));
+    float s = lbs_wl_max(sx,sy);
+    if (!(lbs_wl_min(sx,sy) >= 0x1p-16f && s <= 4096)) return 1;
+    float m = lbs_wl_m(sx/s*v.x, sy/s*v.y, 0x1p-18f);
+    float mass = lbs_wl_circle(j,s,m);
+    mass = lbs_wl_min(mass,lbs_wl_strip(j,sx,fabsf(v.x)));
+    mass = lbs_wl_min(mass,lbs_wl_strip(j,sy,fabsf(v.y)));
+    return st > 0x1p-20f ? lbs_wl_min(mass,lbs_wl_strip(j,se,st)) : mass;
 }
 
 /* Row of the budget table lbs_wl_need below g = 2^-7 ... 2^12, the fraction to the
@@ -116,10 +130,11 @@ SP_FN float lbs_wl_need_at(int i, float f, float scale, int j) {
 
 /* beta_j for the direction with cosine mu; k = 2 pi sigma / lambda. The shares
  * are the largest that lobe j needs for partners up to half its width from the
- * mirror. disc gets D_j; beta M sums to 1. Returns the sum of beta D, at least 1: the
+ * mirror. disc gets D_j; beta M sums to 1 for positive total need in real arithmetic. Returns the sum of beta D: the
  * sampler picks lobe j with probability beta_j D_j over it. */
-SP_FN float lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
+SP_FN float lbs_wl_budget(LbV v, float k, float s, float beta[LBS_WL_N],
                          float disc[LBS_WL_N]) {
+    float mu = v.z, m = lbs_wl_m(v.x,v.y,0x1p-20f);
     float st = sqrtf(lbs_wl_max(0,1-mu*mu)), sum = 0, g = 2*k*mu, f, scale;
     int i = lbs_wl_need_row(g*g,&f,&scale);
     for (int j=0;j<LBS_WL_N;j++) beta[j] = lbs_wl_need_at(i,f,scale,j);
@@ -129,7 +144,7 @@ SP_FN float lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
         i = lbs_wl_need_row(g*g,&f,&scale);
         beta[j] = lbs_wl_max(beta[j],lbs_wl_need_at(i,f,scale,j));
     }
-    for (int j=0;j<LBS_WL_N;j++) sum += beta[j]*lbs_wl_visible(j,s,mu);
+    for (int j=0;j<LBS_WL_N;j++) sum += beta[j]*lbs_wl_circle(j,s,m);
     f = 0;
     for (int j=0;j<LBS_WL_N;j++) {
         beta[j] = sum > 0 ? beta[j]/sum : 0;
@@ -142,7 +157,7 @@ SP_FN float lbs_wl_budget(float mu, float k, float s, float beta[LBS_WL_N],
  * quarter of and twice the partner distance: a lobe can be wide next to the disc. */
 SP_FN float lbs_wl_budget2(LbV v, float k, float sx, float sy, float beta[LBS_WL_N],
                           float disc[LBS_WL_N]) {
-    float mu = v.z, st = lbs_wl_min(1,sqrtf(v.x*v.x+v.y*v.y)), sum = 0, f, scale;
+    float mu = v.z, st = sqrtf(v.x*v.x+v.y*v.y), sum = 0, f, scale;
     float ex = st > 0 ? v.x/st : 1, ey = st > 0 ? v.y/st : 0;
     float wx = ex/sx, wy = ey/sy, se = 1/sqrtf(wx*wx+wy*wy);
     wx = sx*(1+fabsf(v.x)); wy = sy*(1+fabsf(v.y));
@@ -167,7 +182,7 @@ SP_FN float lbs_wl_budget2(LbV v, float k, float sx, float sy, float beta[LBS_WL
     return f;
 }
 
-/* Budgets of recent directions. They depend only on (mu, k, s) (brushed: also on v and sy), not on the
+/* Budgets of recent directions. Both round and brushed entries depend on the full view and scales, not on the
  * material, so the lanes of a collapsed hero set and repeated evaluations at a
  * path vertex share them. An entry with s = 0 is empty: zero-initialize. */
 typedef struct {
@@ -180,16 +195,6 @@ typedef struct {
 typedef struct { LbsWlBudget e[LBS_WL_WAYS]; unsigned next; } LbsWlSet;
 typedef struct { LbsWlSet out, in; } LbsWaveCache;   /* apart, so light samples keep out */
 
-SP_FN const LbsWlBudget *lbs_wl_cached(LbsWlSet *c, float mu, float k, float s) {
-    for (int i=0;i<LBS_WL_WAYS;i++)
-        if (c->e[i].mu == mu && c->e[i].k == k && c->e[i].s == s && c->e[i].sy == s) return &c->e[i];
-    LbsWlBudget *b = &c->e[c->next];
-    c->next = (c->next+1)%LBS_WL_WAYS;
-    b->mu = mu; b->k = k; b->s = b->sy = s;
-    b->total = lbs_wl_budget(mu,k,s,b->beta,b->disc);
-    return b;
-}
-
 SP_FN float lbs_wl_density(int j, float s, float q2) {
     float a = s/lbs_wl_c[j], x = 1+a*a*q2, n = lbs_wl_n[j], d = x*x;
     if (n > 1) d = d*d*x;             /* n is 1 or 4 */
@@ -197,7 +202,6 @@ SP_FN float lbs_wl_density(int j, float s, float q2) {
 }
 
 SP_FN const LbsWlBudget *lbs_wl_cached2(LbsWlSet *c, LbV v, float k, float s, float sy) {
-    if (s == sy) return lbs_wl_cached(c,v.z,k,s);
     for (int i=0;i<LBS_WL_WAYS;i++) {
         const LbsWlBudget *b = &c->e[i];
         if (b->mu == v.z && b->k == k && b->s == s && b->sy == sy && b->vx == v.x && b->vy == v.y) return b;
@@ -205,7 +209,7 @@ SP_FN const LbsWlBudget *lbs_wl_cached2(LbsWlSet *c, LbV v, float k, float s, fl
     LbsWlBudget *b = &c->e[c->next];
     c->next = (c->next+1)%LBS_WL_WAYS;
     b->mu = v.z; b->k = k; b->s = s; b->sy = sy; b->vx = v.x; b->vy = v.y;
-    b->total = lbs_wl_budget2(v,k,s,sy,b->beta,b->disc);
+    b->total = s == sy ? lbs_wl_budget(v,k,s,b->beta,b->disc) : lbs_wl_budget2(v,k,s,sy,b->beta,b->disc);
     return b;
 }
 SP_FN float lbs_wl_density2(int j, float sx, float sy, float qx, float qy) {

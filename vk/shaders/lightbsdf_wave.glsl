@@ -34,21 +34,26 @@ float lbs_wl_within(int j, float r) {
 float lbs_wl_disc(int j, float s, float mu) {
   return lbs_wl_within(j, s * (1.0 + sqrt(max(0.0, 1.0 - mu * mu))) / lbs_wl_c[j]);
 }
-float lbs_wl_visible(int j, float s, float mu) {
-  float a = min(lbs_wl_c[j] / s, 1e6), m = mu * mu;
+// Outward allowances shared with wave_lobes.h. Use tangent coordinates even
+// for round lobes because the prepared cosine has a grazing floor.
+float lbs_wl_circle(int j, float s, float m) {
+  if (!(s >= 1.0/65536.0 && s <= 4096.0)) return 1.0;
+  float r = s / lbs_wl_c[j], a = lbs_wl_c[j] / s;
   a *= a;
   float b = a - m, si = 1.0 / sqrt(b * b + 4.0 * a), x = b * si, y = (a + m) * si, w = 4.0 * a * si * si;
   float h = 0.5 * (x > 0.0 ? w / (1.0 + x) : 1.0 - x);
-  return lbs_wl_n[j] > 1.0
+  float mass = lbs_wl_n[j] > 1.0
     ? h + w * (0.5 * y + 0.25 * x - w * (0.0625 * y + (1.0 - m) * (0.375 * x + 0.125 * y - 0.15625 * w * y))) : h;
+  return min(1.0, mass + (1.0/16384.0)*min(1.0,4.0*r*r));
 }
 float lbs_wl_half(int j, float x) {
   float u = x / sqrt(1.0 + x * x), w = u * u;
   return lbs_wl_n[j] > 1.0 ? 1.09375 * u * (1.0 + w * (-1.0 + w * (0.6 - w * (1.0 / 7.0)))) : 0.5 * u;
 }
 float lbs_wl_strip(int j, float s, float o) { // between the tangents of the disc at offset o
-  s /= lbs_wl_c[j];
-  return lbs_wl_half(j, s * (1.0 - min(o, 1.0))) + lbs_wl_half(j, s * (1.0 + o));
+  float k = s / lbs_wl_c[j], u = k*(1.0+1.0/65536.0);
+  float near_x = u*max(0.0,1.0-o+1.0/524288.0), far_x = u*(1.0+o+1.0/524288.0);
+  return lbs_wl_half(j,near_x)+lbs_wl_half(j,far_x)+(1.0/16384.0)*min(1.0,k);
 }
 float lbs_wl_need_g(float g, int j) {
   float scale = g < 0.0078125 ? g * 128.0 : 1.0;
@@ -58,7 +63,8 @@ float lbs_wl_need_g(float g, int j) {
   float lo = lbs_wl_need[i * LBS_WL_N + j], hi = lbs_wl_need[(i + 1) * LBS_WL_N + j];
   return scale * (lo + f * (hi - lo));
 }
-float lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
+float lbs_wl_budget(vec3 v, float k, float s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
+  float mu = v.z, m = clamp(1.0 - (v.x*v.x + v.y*v.y) + 1.0/1048576.0, 0.0, 1.0);
   float st = sqrt(max(0.0, 1.0 - mu * mu)), sum = 0.0, g0 = 2.0 * k * mu;
   for (int j = 0; j < LBS_WL_N; ++j) {
     float b = lbs_wl_need_g(g0 * g0, j);
@@ -68,7 +74,7 @@ float lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out fl
       b = max(b, lbs_wl_need_g(g * g, j));
     }
     beta[j] = b;
-    sum += b * lbs_wl_visible(j, s, mu);
+    sum += b * lbs_wl_circle(j, s, m);
   }
   float total = 0.0;
   for (int j = 0; j < LBS_WL_N; ++j) {
@@ -80,11 +86,11 @@ float lbs_wl_budget(float mu, float k, float s, out float beta[LBS_WL_N], out fl
 }
 // lbs_wl_budget2: the budget of a brushed surface
 float lbs_wl_budget2(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
-  float st = min(1.0, sqrt(v.x * v.x + v.y * v.y)), sum = 0.0, sm = max(s.x, s.y);
+  float st = sqrt(v.x * v.x + v.y * v.y), sum = 0.0, sm = max(s.x, s.y);
   vec2 e = st > 0.0 ? v.xy / st : vec2(1.0, 0.0), w = e / s, av = abs(v.xy), q = s / sm * v.xy;
   float se = 1.0 / sqrt(w.x * w.x + w.y * w.y);
   w = s * (1.0 + av);
-  float reach = min(sm * (1.0 + st), sqrt(w.x * w.x + w.y * w.y)), mq = sqrt(max(0.0, 1.0 - q.x * q.x - q.y * q.y));
+  float reach = min(sm * (1.0 + st), sqrt(w.x * w.x + w.y * w.y)), mq = clamp(1.0 - (q.x*q.x + q.y*q.y) + 1.0/262144.0, 0.0, 1.0);
   for (int j = 0; j < LBS_WL_N; ++j) {
     float h = 0.5 * lbs_wl_c[j] / se, b = 0.0;
     for (int i = 0; i < 5; ++i) {
@@ -94,8 +100,12 @@ float lbs_wl_budget2(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out floa
       b = max(b, lbs_wl_need_g(g * g, j));
     }
     beta[j] = b;
-    sum += b * min(min(lbs_wl_visible(j, sm, mq), lbs_wl_strip(j, se, st)),
-                   min(lbs_wl_strip(j, s.x, av.x), lbs_wl_strip(j, s.y, av.y)));
+    float mass = 1.0;
+    if (min(s.x,s.y) >= 1.0/65536.0 && sm <= 4096.0) {
+      mass = min(lbs_wl_circle(j, sm, mq), min(lbs_wl_strip(j, s.x, av.x), lbs_wl_strip(j, s.y, av.y)));
+      if (st > 1.0/1048576.0) mass = min(mass,lbs_wl_strip(j,se,st));
+    }
+    sum += b * mass;
   }
   float total = 0.0;
   for (int j = 0; j < LBS_WL_N; ++j) {
@@ -106,7 +116,7 @@ float lbs_wl_budget2(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out floa
   return total;
 }
 float lbs_wl_budgets(vec3 v, float k, vec2 s, out float beta[LBS_WL_N], out float disc[LBS_WL_N]) {
-  return s.x == s.y ? lbs_wl_budget(v.z, k, s.x, beta, disc) : lbs_wl_budget2(v, k, s, beta, disc);
+  return s.x == s.y ? lbs_wl_budget(v, k, s.x, beta, disc) : lbs_wl_budget2(v, k, s, beta, disc);
 }
 float lbs_wl_density2(int j, vec2 s, vec2 q) {
   vec2 a = s / lbs_wl_c[j], y = a * q;
