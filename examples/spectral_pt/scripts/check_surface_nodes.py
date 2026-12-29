@@ -154,16 +154,36 @@ def main():
                          F("melanin_redness", .3) + '</deon_hair_absorption_from_melanin>' +
                          hair(N("absorption_coefficient", "vector3", "ab"), *lobes),
                          hair(V("absorption_coefficient", "vector3", fmt(melanin)), *lobes))}
+    # Same metal and film in three source conventions. OpenPBR uses micrometres.
+    metal = (C("base_color", GOLD), F("base_metalness", 1), rough)
+    coated = pbr(*metal, F("thin_film_weight", 1), F("thin_film_thickness", .25), F("thin_film_ior", 2))
+    exact["film_std"] = ('<standard_surface name="s" type="surfaceshader">' + C("base_color", GOLD) +
+                         F("metalness", 1) + rough + F("thin_film_thickness", 250) +
+                         F("thin_film_IOR", 2) + '</standard_surface>', coated)
+    exact["film_gltf"] = ('<gltf_pbr name="s" type="surfaceshader">' + C("base_color", GOLD) +
+                          F("metallic", 1) + F("roughness", .3) + F("iridescence", 1) +
+                          F("iridescence_thickness", 250) + F("iridescence_ior", 2) + '</gltf_pbr>', coated)
     for k in (600, 1500, 3000, 6500):
         exact[f"blackbody{k}"] = (f'<blackbody name="bb" type="color3">{F("temperature", k)}</blackbody><multiply name="hb" type="color3">' +
                                   N("in1", "color3", "bb") + F("in2", .25) + '</multiply>' + pbr(N("base_color", "color3", "hb"), rough),
                                   pbr(C("base_color", fmt([.25*v for v in blackbody(k)])), rough))
     for name, (x, y) in exact.items():
         p, q = (render(name+t, body, spp=64) for t, body in (("", x), ("_twin", y)))
+        if name == "film_std":
+            film_image = q
+        if name.startswith("film_"):
+            for scene in (p.parent, q.parent):
+                subprocess.run([str(a.bin), "--check-graph", str(scene/"s.obj"), str(scene/"s.mtlx"),
+                                a.backend], check=True, capture_output=True)
         same = p.read_bytes() == q.read_bytes()
         e, _ = compare(blocks(p, 1), blocks(q, 1))
         ok &= same or e < 1e-5
         print(f"    {name:12} against its twin: " + ("identical" if same else f"rel RMSE {e:.1e}"))
+
+    bare = render("film_disabled", pbr(*metal), spp=64)
+    delta, _ = compare(blocks(bare, 1), blocks(film_image, 1))
+    print(f"    film against bare metal: rel RMSE {delta:.3%}")
+    ok &= (delta == 0 if a.backend == "vk" else delta > .01)
 
     ramp = ('<texcoord name="st" type="vector2"/><dotproduct name="tk" type="float">' + N("in1", "vector2", "st") + V("in2", "vector2", "26000, 1500") +
             '</dotproduct><blackbody name="bb" type="color3">' + N("temperature", "float", "tk") + '</blackbody>')

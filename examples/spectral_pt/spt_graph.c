@@ -1567,6 +1567,7 @@ static const SurfIn surf_in[] = {
     {C, "attenuation_distance", 0, SPT_GR_TDEPTH, 0}, {C, "attenuation_color", 0, SPT_GR_TRANSC, 1}, {C, "dispersion", 0, ABBE, 0},
     {C, "clearcoat", 0, SPT_LB_COAT, 0}, {C, "clearcoat_roughness", 0, SPT_LB_COAT_ROUGH, 0}, {C, "normal", 0, SPT_GR_NORMAL, 0},
     {C, "sheen_color", 0, DROP, 0}, {C, "specular_color", 0, DROP, 1}, {C, "alpha", 0, OPAQUE, 1},
+    {C, "iridescence", 0, FILMW, 0}, {C, "iridescence_ior", 0, FILMI, 1.3f}, {C, "iridescence_thickness", 0, FILMT, 100},
 #undef C
 #define C "UsdPreviewSurface"
     {C, "diffuseColor", 0, SPT_GR_BASE, 0.8f}, {C, "metallic", 0, SPT_LB_METAL, 0}, {C, "roughness", 0, SPT_LB_ROUGH, 0.5f},
@@ -1679,9 +1680,9 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     weight[0] = weight[1] = weight[2] = flt(g, 0.0f);
     float abbe = 0.0f, disp = 1.0f, phase = 0.0f;
     int thin = 0, scatters = 0;
-    /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight */
+    /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight; glTF: weight and nanometres */
     const int pbr = !strcmp(cat, "open_pbr_surface");
-    float filmw = pbr ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
+    float filmw = pbr || gltf ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
     int filmvaries = 0;
     char dropped[256] = "";
     V emit = flt(g, gltf || usd ? 1.0f : 0.0f);
@@ -1755,12 +1756,10 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
     if (pbr) filmt *= 1000.0f;
     if (filmvaries) filmw = 0.0f;
-    if (filmw > 0.0f && filmt > 0.0f && !present(g, weight[2]))
-        fprintf(stderr, "warning: material %s: a thin film is only on glass; ignored\n", m->name);
+    rec[SPT_LB_FILM] = fminf(fmaxf(filmw, 0.0f), 1.0f);
+    rec[SPT_LB_FILM + 1] = fminf(fmaxf(filmi, 1.0f), 3.0f);
+    rec[SPT_LB_FILM + 2] = fminf(fmaxf(filmt, 0.0f), 1e5f);
     if (present(g, weight[2])) {
-        rec[SPT_LB_FILM] = fminf(fmaxf(filmw, 0.0f), 1.0f);
-        rec[SPT_LB_FILM + 1] = fminf(fmaxf(filmi, 1.0f), 3.0f);
-        rec[SPT_LB_FILM + 2] = fminf(fmaxf(filmt, 0.0f), 1e5f);
         g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
         put(g, rec, SPT_GR_TDEPTH, tdepth, 1);
         if (!thin && scatters && present(g, tdepth)) { /* OpenPBR's shift of a negative absorption */

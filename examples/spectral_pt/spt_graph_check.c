@@ -256,9 +256,9 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
                 if (p->abbe > 0.0f) lb_sellmeier_from_abbe(lb_ior(p->specular_ior), p->abbe, want + SPT_LB_B, want + SPT_LB_C);
             }
             const v3 col[4] = {p->base_color, p->coat_color, p->subsurface_color, p->transmission_color};
-            /* a film is kept on glass only, and one that is off in both has no other parameters */
+            /* a film that is off in both has no other parameters */
             const float *f = rec + i * SPT_GR_N + SPT_LB_FILM;
-            const int here = p->transmission > 0.0f && p->thin_film_weight > 0.0f && p->thin_film_thickness > 0.0f;
+            const int here = p->thin_film_weight > 0.0f && p->thin_film_thickness > 0.0f;
             want[SPT_LB_FILM] = here ? p->thin_film_weight : (f[2] > 0.0f ? 0.0f : f[0]);
             want[SPT_LB_FILM + 1] = here ? p->thin_film_ior : f[1];
             want[SPT_LB_FILM + 2] = here ? p->thin_film_thickness : f[2];

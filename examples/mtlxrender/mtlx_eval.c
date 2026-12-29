@@ -2208,6 +2208,9 @@ int mtlx_eval_surface(ShadeContext *ctx, int surface_node, OpenPBRParams *out) {
         out->transmission = in_float(ctx, n, "transmission", 0.0f);
         out->transmission_depth = fmaxf(in_float(ctx, n, "attenuation_distance", 0.0f), 0.0f);
         if (out->transmission_depth > 0.0f) out->transmission_color = in_color(ctx, n, "attenuation_color", v3_splat(1.0f));
+        out->thin_film_weight = in_float(ctx, n, "iridescence", 0.0f);
+        out->thin_film_thickness = in_float(ctx, n, "iridescence_thickness", 100.0f); /* nm */
+        out->thin_film_ior = in_float(ctx, n, "iridescence_ior", 1.3f);
         { float d = in_float(ctx, n, "dispersion", 0.0f); /* KHR_materials_dispersion */
           out->abbe = d > 0.0f ? 20.0f / d : 0.0f; }
         out->coat_weight = in_float(ctx, n, "clearcoat", 0.0f);

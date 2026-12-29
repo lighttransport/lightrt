@@ -263,8 +263,8 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
                 "lb_metalness 0 and a coat; ignored\n", d->name);
     memcpy(d->lb, v, sizeof d->lb);
     int glass = v[SPT_GR_TRANS] > 0.0f;
-    if (!glass && v[SPT_LB_FILM] > 0.0f && v[SPT_LB_FILM + 2] > 0.0f)
-        fprintf(stderr, "warning: material %s: a thin film is only on glass; ignored\n", d->name);
+    if ((v[SPT_LB_WAVE] > 0.0f || v[SPT_LB_WAVE + 3] > 0.0f) && v[SPT_LB_FILM] > 0.0f && v[SPT_LB_FILM + 2] > 0.0f)
+        fprintf(stderr, "warning: material %s: no thin film with diffraction; ignored\n", d->name);
     if (!maps && !glass) return 1;
     spt_graph_begin(g, NULL);
     memcpy(d->rec0, v, sizeof d->rec0);
