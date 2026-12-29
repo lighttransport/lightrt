@@ -375,7 +375,7 @@ and opaque dielectric highlights. The metal's colour determines normal
 reflectance (limited to 0.999). A fixed edge parameter of 0.65 selects one
 possible complex index. This is an approximation for an unknown metal.
 For plastic the largest normal reflectance over phase, plus 2 % of the
-remaining energy, sets a Schlick ceiling. Clipping to it can darken grazing
+remaining energy and up to another 12.5 % of it below F0 0.04, sets a Schlick ceiling. Clipping to it can darken grazing
 reflections. It keeps the diffuse and subsurface budgets conservative.
 A film on an opaque base alone keeps all three wavelengths.
 

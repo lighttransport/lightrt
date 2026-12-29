@@ -114,15 +114,16 @@ LB_FN int lb_film_opaque(const LbParams *p) {
     return p->film.weight > 0.0f && p->film.thickness > 0.0f && p->film_nm[0] > 0.0f;
 }
 /* The film's reflectance on the opaque highlight is cut to Schlick's with this F0: the largest it has at normal
- * incidence for any thickness, and a fiftieth of the rest. The cut takes nothing from common films on a base of
- * index 1.5, and at most 0.14 close to grazing on one of 1.05. */
+ * incidence for any thickness plus a reserve for grazing. Low-F0 bases
+ * need more headroom. At and above F0=0.04 the reserve stays at 2%. */
 LB_FN float lb_film_f0(float f0, float nf) {
     float t = sqrtf(f0), n = (1.0f + t) / (1.0f - t);
     nf = fmaxf(1.0f, nf);
     float a = (1.0f - nf) / (1.0f + nf), b = (nf - n) / (nf + n);
     float x = (a + b) / (1.0f + a * b), y = (a - b) / (1.0f - a * b);
     float e = fmaxf(x * x, y * y);
-    return e + 0.02f * (1.0f - e);
+    float margin = 0.02f + 0.125f * fmaxf(0.0f, 1.0f - 25.0f * f0);
+    return e + margin * (1.0f - e);
 }
 /* F0 of the opaque highlight, and with a film that of a Schlick reflectance never below the mix of both.
  * The layers under the highlight get what this leaves. */

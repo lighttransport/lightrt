@@ -137,10 +137,80 @@ static int nested(void) {
     return worst > 0.001;
 }
 
+/* Compare the old cap and the actual film against the same optical matrix.
+ * Keep a high-index control, where the old reserve should still suffice. */
+static int grazing(void) {
+    const float ns[] = {1.05f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 2, 3};
+    const float films[] = {1, 1.05f, 1.1f, 1.2f, 1.33f, 1.4f, 1.5f, 1.8f, 2, 2.2f, 2.5f, 3};
+    const float ds[] = {50,100,250,430,800,1200}, wavelengths[] = {380,450,550,650,780};
+    double old = 0, now = 0, old2 = 0, now2 = 0;
+    int count = 0;
+    for (int a = 0; a < 9; ++a)
+    for (int b = 0; b < 12; ++b)
+    for (int i = 1; i <= 50; ++i)
+    for (int j = 0; j < 6; ++j)
+    for (int k = 0; k < 5; ++k) {
+        float n = ns[a], nf = films[b], c = i/100.0f;
+        double ref = matrix(1,nf,n,c,ds[j],wavelengths[k]);
+        double e = fmax(lb_f0(n), pow((nf*nf-n)/(nf*nf+n),2));
+        double prev = fmax(0, ref-lb_schlick((float)(e+0.02*(1-e)),c));
+        LbParams p = {0};
+        p.specular_ior = n; p.specular_weight = 1;
+        p.film = (LbFilm){1, nf, ds[j], wavelengths[k]};
+        p.film_nm[0] = wavelengths[k];
+        float fs = 0, fm = 0;
+        lb_film_opaque_f(&p, 0, c, &fs, &fm);
+        if (!(fs >= 0 && fs <= 1 && isfinite(ref))) return 1;
+        double err = fabs(fs-ref);
+        old = fmax(old,prev); now = fmax(now,err);
+        old2 += prev*prev; now2 += err*err; ++count;
+    }
+    printf("grazing %d: peak %.5g -> %.5g, RMS %.5g -> %.5g\n",
+           count,old,now,sqrt(old2/count),sqrt(now2/count));
+    return !(old > 0.13 && now < 0.07 && now2 < old2/9);
+}
+
+static int film_furnace(void) {
+    const float iors[] = {1.05f,1.33f,1.5f}, mu[] = {0.03f,0.2f,0.8f};
+    double peak = 0, loss = 0;
+    for (int n = 0; n < 3; ++n)
+    for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+    for (int k = 0; k < 2; ++k) {
+        LbParams p = {0};
+        p.base_weight = p.specular_weight = 1;
+        p.specular_ior = iors[n];
+        p.specular_roughness = 0.5f*j;
+        p.film = (LbFilm){1, k ? 2.2f : 1.25f, k ? 430.0f : 80.0f, 550};
+        for (int l = 0; l < 3; ++l) {
+            p.base_color[l] = 1;
+            p.film_nm[l] = 450 + 100*l;
+        }
+        LbV wo = lb_v(sqrtf(1-mu[i]*mu[i]),0,mu[i]);
+        double sum[3] = {0};
+        for (int t = 0; t < 16384; ++t) {
+            LbSample q;
+            float u = uniform(), x = uniform(), y = uniform(), z = uniform();
+            if (lb_sample_mode(&p,1,wo,u,x,y,z,1234,&q))
+                for (int l = 0; l < 3; ++l) sum[l] += q.weight[l];
+        }
+        for (int l = 0; l < 3; ++l) {
+            if (!(sum[l] >= 0 && isfinite(sum[l]))) return 1;
+            peak = fmax(peak,sum[l]/16384);
+        }
+        float r = lb_f0(p.specular_ior), nf = p.film.ior;
+        float e = fmaxf(r,powf((nf*nf-p.specular_ior)/(nf*nf+p.specular_ior),2));
+        float old = lb_albedo_upper(lb_alpha(p.specular_roughness),e+0.02f*(1-e),mu[i]);
+        loss = fmax(loss,1-old-lb_weights(&p,mu[i]).spec_through);
+    }
+    printf("film furnace: peak %.5g, largest throughput reduction %.5g\n",peak,loss);
+    return peak > 1.01 || peak < 0.5;
+}
+
 int main(void) {
     const float eta[] = {1.0f, 1.0f / 1.5f, 1.5f, 1.0f / 2.4f, 2.4f}, nf[] = {1.0f, 1.2f, 1.4f, 2.0f};
     const float thickness[] = {10.0f, 100.0f, 320.0f, 500.0f, 1500.0f};
-    int fail = opaque() + measured() + nested(), n = 0;
+    int fail = opaque() + measured() + nested() + grazing() + film_furnace(), n = 0;
     double worst = 0.0;
     for (int e = 0; e < 5; ++e)
     for (int f = 0; f < 4; ++f)

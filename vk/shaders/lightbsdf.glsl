@@ -54,7 +54,8 @@ float lb_film_f0(float f0, float nf) {
   float a = (1.0-nf)/(1.0+nf), b = (nf-n)/(nf+n);
   float x = (a+b)/(1.0+a*b), y = (a-b)/(1.0-a*b);
   float e = max(x*x,y*y);
-  return e + 0.02*(1.0-e);
+  float margin = 0.02 + 0.125 * max(0.0, 1.0 - 25.0 * f0);
+  return e + margin * (1.0-e);
 }
 #endif
 float lb_spec_f0(LbParams p) {
