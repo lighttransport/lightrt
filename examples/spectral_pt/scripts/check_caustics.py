@@ -180,7 +180,7 @@ def lamp(s, mat, x, h):
     s.quad(mat, [(x - h, 2, -h), (x + h, 2, -h), (x + h, 2, h), (x - h, 2, h)])
 
 
-def build(name, d):
+def build(name, d, *, forced=False):
     s, graph = Scene(), name in ("graph", "texture")
     if name.startswith("film"):
         floor(s, ["matte"] * 4)
@@ -189,6 +189,13 @@ def build(name, d):
         s.write(d, "env_constant 380 400 0 0\n", False)
         path = d / "s.mtl"
         film = f"lb_thin_film_ior 2.2\nlb_thin_film_thickness {name[4:]}\n"
+        if name == "film430" and not forced:
+            # The light path must sample the thickness map. The forced reference
+            # uses the equivalent constant 430 nm, with no texture lookup.
+            from check_surface_nodes import png
+            png(d / "film.png", 4, 4, lambda x, y: (128, 128, 128))
+            film = ("lb_thin_film_ior 2.2\nlb_thin_film_thickness 856.640625\n"
+                    "map_lb_thin_film_thickness film.png\n")
         path.write_text(path.read_text().replace("newmtl ball\n", "newmtl ball\n" + film))
     elif name == "small":
         floor(s, ["matte"] * 4)
@@ -295,7 +302,7 @@ def main():
             # An unused coat with Sellmeier B != 0 forces the independent
             # dispersion path to choose one wavelength without changing the BSDF.
             ref = d / "forced"
-            build(name, ref)
+            build(name, ref, forced=True)
             path = ref / "s.mtl"
             marker = "newmtl ball\n"
             assert marker in path.read_text()

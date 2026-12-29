@@ -924,7 +924,13 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     `--check-glass cpu film` checks all 32 combinations of transmission,
     film weight, thickness and two Sellmeier flags. `scripts/check_caustics.py`
     checks 250 and 430 nm films against a forced single-wavelength reference
-    on the receiver over eight seeds and eight wavelength bands.
+    on the receiver over eight seeds and eight wavelength bands. The 430 nm
+    case uses a thickness map against a scalar reference.
+    `scripts/check_film_optics.py` compares bare, coated and partly coated
+    gold at normal and oblique incidence with a double-precision transfer
+    matrix integrated directly over the source measurements. The absolute
+    error limit is 0.01 per 50 nm band. It also checks MTL against MaterialX,
+    CUDA and Vulkan against CPU, and rejection of malformed tables.
 24. Mip levels: `scripts/check_mipmaps.py` renders that floor with 1, 4 and 16
     samples, which must be closer to a 4096-sample image with `--mipmaps` than
     without, and with 4096, where both must agree (mean within 0.1 %).

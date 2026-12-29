@@ -44,7 +44,7 @@ def quad(mtl, z, s):
             "f -4 -3 -2\nf -4 -2 -1\n")
 
 
-def render(a, name, mesh, mtl, fov, spp):
+def render(a, name, mesh, mtl, fov, spp, extra=()):
     d = a.out
     (d / f"{name}.mtl").write_text(mtl)
     (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n" + mesh)
@@ -52,7 +52,7 @@ def render(a, name, mesh, mtl, fov, spp):
     (d / "s.env").write_text("env_constant 380 400 1 1\n")
     subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / "s.cam"), "--env", str(d / "s.env"),
                     "--w", "64", "--h", "64", "--spp", str(spp), "--depth", "32", "--backend", a.backend,
-                    "--out", str(d / name)], check=True, capture_output=True)
+                    "--out", str(d / name), *extra], check=True, capture_output=True)
     w, h, rows = read(d / f"{name}.exr")
     return [sum(sum(r[j]) for r in rows) / (w * h) for j in range(len(rows[0]))]
 
