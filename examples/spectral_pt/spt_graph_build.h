@@ -33,6 +33,7 @@ int spt_graph_node(SptGraph *g, int node, SptMaterial *m, char *err, size_t errl
 int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo, float hi, char *err,
                   size_t errlen);
 /* Glass for the lb_* keys: colour is an RGB triple or a spectrum as MaterialX text. */
+int spt_graph_metal_nk(SptGraph *g, const char *dir, const char *file, char *err, size_t errlen);
 int spt_graph_glass(SptGraph *g, const char *colour, int thin, char *err, size_t errlen);
 /* The same for a tangent-space normal map. */
 int spt_graph_map_normal(SptGraph *g, const char *file, char *err, size_t errlen);

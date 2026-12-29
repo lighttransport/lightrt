@@ -58,6 +58,7 @@ typedef struct {
     LbFilm film;
     float outer_ior; /* index of the medium outside the surface; 0 = air */
     float film_nm[3]; /* wavelength of each channel, for the film on metal and the opaque highlight; 0 = none there */
+    float metal_n[3], metal_k[3]; /* positive n selects explicit optical constants */
 } LbParams;
 
 typedef struct { float x, y, z; } LbV;
@@ -147,7 +148,12 @@ LB_FN LbWeights lb_weights(const LbParams *p, float mu) {
         w.diffuse[i] = (1.0f - m) * (1.0f - tw) * w.spec_through *
             ((1.0f - ss) * (lb_clamp01(p->base_weight) * bc) +
              ss * lb_clamp01(p->subsurface_color[i]));
-        w.metal_comp[i] = m * w.white_through * bc;
+        float metal = bc;
+        if (p->metal_n[i] > 0.0f) {
+            float n = p->metal_n[i], k = p->metal_k[i];
+            metal = ((n-1)*(n-1)+k*k) / ((n+1)*(n+1)+k*k);
+        }
+        w.metal_comp[i] = m * w.white_through * metal;
     }
     return w;
 }
@@ -499,8 +505,8 @@ LB_FN void lb_film_opaque_f(const LbParams *p, int i, float c, float *fs, float 
         *fs = (1.0f - w) * lb_schlick(f0, c) + w * fminf(r, lb_schlick(lb_film_f0(f0, p->film.ior), c));
     }
     if (m > 0.0f) {
-        float n, k;
-        lb_metal_index(lb_clamp01(p->base_color[i]), &n, &k);
+        float n = p->metal_n[i], k = p->metal_k[i];
+        if (!(n > 0.0f)) lb_metal_index(lb_clamp01(p->base_color[i]), &n, &k);
         *fm = (1.0f - w) * *fm + w * lb_film_metal(n, k, c, p->film.ior, p->film.thickness, nm);
     }
 }
@@ -593,6 +599,8 @@ LB_FN float lb_eval_terms_mode(const LbState *s, LbV wi, float out[3], float dif
             float bc = lb_clamp01(p->base_color[i]);
             float cos_part = s->w.diffuse[i] * lam + s->w.metal_comp[i] * lam;
             float fs = lb_schlick(s->f0s, voh), fm = lb_schlick(bc, voh);
+            if (m > 0.0f && p->metal_n[i] > 0.0f && (!opaque || p->film.weight < 1.0f))
+                fm = lb_film_metal(p->metal_n[i], p->metal_k[i], voh, 1.0f, 0.0f, 550.0f);
             if (opaque) lb_film_opaque_f(p, i, voh, &fs, &fm);
             float spec = (1.0f - m) * (1.0f - tw) * fs * g + m * fm * g;
             if (reciprocal) {

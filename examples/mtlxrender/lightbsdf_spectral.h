@@ -72,6 +72,7 @@ SP_FN void lbs_lane_params(const LbsParams *p, const float nm[SP_NWL], LbParams 
     q->thin_walled = p->thin_walled; q->compensate = p->compensate;
     q->film.weight = p->film_weight; q->film.ior = p->film_ior;
     q->film.thickness = p->film_thickness; q->film.nm = nm[0];
+    for (int i = 0; i < 3; ++i) q->metal_n[i] = q->metal_k[i] = 0.0f;
     /* the skin model has its own highlight budget, which knows no film */
     for (int i = 0; i < 3; ++i) q->film_nm[i] = p->skin.weight > 0.0f ? 0.0f : nm[disp ? 0 : i];
     float x[3], T[3][8], v[4];

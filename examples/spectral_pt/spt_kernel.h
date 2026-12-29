@@ -674,6 +674,8 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
     for (int c = 0; c < 3; c++) {
         b->q.base_color[c] = kd[c];
         if (g) {
+            b->q.metal_n[c] = g[SPT_GR_METAL_N + (one ? 0 : c)];
+            b->q.metal_k[c] = g[SPT_GR_METAL_K + (one ? 0 : c)];
             b->q.coat_color[c] = g[SPT_GR_COATC + (one ? 0 : c)];
             b->q.subsurface_color[c] = g[SPT_GR_SSC + (one ? 0 : c)];
         }

@@ -1832,6 +1832,62 @@ static void spectral_colour(SptGraph *g, const MtlxNode *n, const char *name, in
     SpVar v;
     if (spectrum(g, n, name, def, 1, &v)) put_table(g, slot, &v);
 }
+/* Strictly increasing nm, real index, extinction. Resample onto the same
+ * 5 nm grid as Kd, retaining indices and extinction coefficients above one. */
+int spt_graph_metal_nk(SptGraph *g, const char *dir, const char *file, char *err, size_t errlen) {
+    char path[4096], line[1024];
+    if (!dir || file[0] == '/') dir = "";
+    int len = snprintf(path, sizeof path, "%s%s%s", dir, *dir && dir[strlen(dir)-1] != '/' ? "/" : "", file);
+    if (!file[0] || len < 0 || (size_t)len >= sizeof path) {
+        snprintf(err, errlen, "invalid metal_nk path");
+        return 0;
+    }
+    FILE *fp = fopen(path, "r");
+    if (!fp) { snprintf(err, errlen, "cannot open metal_nk '%s'", file); return 0; }
+    double prev[3] = {0};
+    float table[2][SPT_NB];
+    int at = 0, row = 0, valid = 1;
+    while (fgets(line, sizeof line, fp)) {
+        ++row;
+        if (!strchr(line, '\n') && !feof(fp)) { valid = 0; break; }
+        line[strcspn(line, "#")] = 0;
+        char *p = line + strspn(line, " \t\r\n");
+        if (!*p) continue;
+        double x[3];
+        for (int j = 0; j < 3; ++j) {
+            char *end;
+            x[j] = strtod(p, &end);
+            if (end == p || !isfinite(x[j]) || (j < 2 && !strspn(end, " \t"))) { valid = 0; break; }
+            p = end + strspn(end, " \t\r\n");
+        }
+        if (!valid || *p || !(x[0] > prev[0]) || x[1] < 1e-6 || x[1] > 1e6 || x[2] < 0 || x[2] > 1e6 ||
+            (!prev[0] && x[0] > SPT_LAMBDA0)) { valid = 0; break; }
+        if (prev[0]) {
+            while (at < SPT_NB && SPT_LAMBDA0 + at*SPT_DLAMBDA <= x[0]) {
+                double t = (SPT_LAMBDA0 + at*SPT_DLAMBDA - prev[0]) / (x[0] - prev[0]);
+                for (int j = 0; j < 2; ++j) table[j][at] = (float)((1-t)*prev[j+1] + t*x[j+1]);
+                ++at;
+            }
+        }
+        memcpy(prev, x, sizeof prev);
+    }
+    valid &= !ferror(fp);
+    fclose(fp);
+    if (!valid || at != SPT_NB) {
+        snprintf(err, errlen, "bad metal_nk '%s' at line %d: expected increasing nm n k covering 380-780 nm", file, row);
+        return 0;
+    }
+    float *tab = (float *)realloc(g->tab, (size_t)(g->ntab + 2)*SPT_NB*sizeof(float));
+    if (!tab) { snprintf(err, errlen, "out of memory for metal_nk"); return 0; }
+    g->tab = tab;
+    memcpy(tab + g->ntab*SPT_NB, table, sizeof table);
+    for (int j = 0; j < 2; ++j)
+        op4(g, SPT_G_OUTTAB, j ? SPT_GR_METAL_K : SPT_GR_METAL_N,
+            (uint32_t)(g->ntab++ * SPT_NB), 0, NOSRC, NOSRC, NOSRC, NOSRC);
+    g->flags |= SPT_GF_NK;
+    return 1;
+}
+
 static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, SptMaterial *m) {
     static const struct { const char *name; int slot, n; float def; } P[] = {
         {"base_weight", SPT_GR_BASEW, 1, 1}, {"base_metalness", SPT_LB_METAL, 1, 0}, {"specular_weight", SPT_LB_SPEC, 1, 1},
@@ -1858,6 +1914,13 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         if (P[i].slot >= 0) put(g, m->rec0, P[i].slot, v, P[i].n);
         else if (P[i].slot == THIN && is_const(g, v.id)) thin = cval(g, v)[0] != 0.0f;
         else if (!is_const(g, v.id) || cval(g, v)[0] != 0.0f) fail(g, "input '%s' is not supported", P[i].name);
+    }
+    const MtlxInput *nk = find(n, "metal_nk");
+    if (nk) {
+        char why[256];
+        if (wave || !nk->has_value || nk->has_connection || nk->type != MV_FILENAME || !nk->value.s)
+            fail(g, "metal_nk requires a constant filename on lightbsdf_spectral_surface");
+        else if (!spt_graph_metal_nk(g, dir, nk->value.s, why, sizeof why)) fail(g, "%s", why);
     }
     if (!wave && find(n, "thin_film_thickness_nm")) {
         V w = clamp(g, to_float(g, in_f(g, n, "thin_film_weight", 1)), 0, 1);

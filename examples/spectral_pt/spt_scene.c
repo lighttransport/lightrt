@@ -199,7 +199,7 @@ int spt_scene_finish(SptScene *out, char *err, size_t errlen) {
  * Kd spectrum. Lengths in nm. map_lb_* names an image whose first channel is
  * multiplied by the lb_* value if that is given; map_lb_normal is a normal map.
  * Returns 0 with a message on a bad key or value. */
-static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *err, size_t errlen) {
+static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, SptGraph *g, char *err, size_t errlen) {
     static const struct { const char *key; int at, n; float lo, hi; } K[] = {
         {"lb_metalness", SPT_LB_METAL, 1, 0, 1}, {"lb_roughness", SPT_LB_ROUGH, 1, 0, 1},
         {"lb_specular", SPT_LB_SPEC, 1, 0, 1}, {"lb_ior", SPT_LB_IOR, 1, 1, 3},
@@ -219,7 +219,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         {"lb_thin_film_thickness", SPT_LB_FILM + 2, 1, 0, 1e5f}}; /* nm */
     enum { NK = sizeof K / sizeof K[0] };
     float v[SPT_GR_N] = {0};
-    const char *tcol = "1";
+    const char *tcol = "1", *nk = NULL;
     int thin = 0;
     unsigned given = 0u;
     int maps = 0;
@@ -231,6 +231,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
         if (key && !strncmp(key, "map_lb_", 7)) { maps = d->has_lb = 1; continue; }
         if (!key || strncmp(key, "lb_", 3) != 0) continue;
+        if (!strcmp(key, "lb_metal_nk") && p) { nk = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_transmission_color") && p) { tcol = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_thin_walled") && p) { thin = atoi(p) != 0; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_priority") && p) {
@@ -265,9 +266,16 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
     int glass = v[SPT_GR_TRANS] > 0.0f;
     if ((v[SPT_LB_WAVE] > 0.0f || v[SPT_LB_WAVE + 3] > 0.0f) && v[SPT_LB_FILM] > 0.0f && v[SPT_LB_FILM + 2] > 0.0f)
         fprintf(stderr, "warning: material %s: no thin film with diffraction; ignored\n", d->name);
-    if (!maps && !glass) return 1;
+    if (!maps && !glass && !nk) return 1;
     spt_graph_begin(g, NULL);
     memcpy(d->rec0, v, sizeof d->rec0);
+    if (nk) {
+        if (v[SPT_LB_WAVE] > 0 || v[SPT_LB_WAVE+3] > 0) {
+            snprintf(err, errlen, "material %s: lb_metal_nk cannot be combined with diffraction", d->name);
+            return 0;
+        }
+        if (!spt_graph_metal_nk(g, dir, nk, err, errlen)) return 0;
+    }
     d->rec0[SPT_GR_BASEW] = 1.0f;
     for (int c = 0; c < 3; c++) d->rec0[SPT_GR_COATC + c] = 1.0f;
     for (size_t i = 0; i < m->num_unknown_params; i++) {
@@ -278,6 +286,10 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         for (size_t n = strlen(file); n && strchr(" \t\r", file[n - 1]); n--) file[n - 1] = '\0';
         int k = 0, ok = 0;
         while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1)) k++;
+        if (nk && k < NK && (K[k].at == SPT_LB_WAVE || K[k].at == SPT_LB_WAVE+3)) {
+            snprintf(err, errlen, "material %s: lb_metal_nk cannot be combined with diffraction", d->name);
+            return 0;
+        }
         if (!strcmp(key, "map_lb_normal")) ok = spt_graph_map_normal(g, file, why, sizeof why);
         else if (k < NK)
             ok = spt_graph_map(g, file, K[k].at, given >> k & 1u ? v[K[k].at] : 1.0f, K[k].lo, K[k].hi, why, sizeof why);
@@ -398,7 +410,7 @@ int spt_scene_load(const char *obj_path, SptScene *out, char *err,
             }
         }
         if (ok && !graph) graph = spt_graph_new(out, images);
-        if (ok) ok = lb_parse(m, d, graph, err, errlen);
+        if (ok) ok = lb_parse(m, dir, d, graph, err, errlen);
         if (ok && d->has_lb && d->sss) {
             snprintf(err, errlen, "material %s: lb_* and sss_* keys cannot be combined", d->name);
             ok = 0;

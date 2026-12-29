@@ -18,7 +18,7 @@ struct LbParams {
   bool compensate; // multiple scattering in thick glass
   LbFilm film;
 #ifdef LB_OPAQUE_FILM
-  vec3 film_nm;
+  vec3 film_nm, metal_n, metal_k;
 #endif
   float outer_ior; // 0 = air     // on the glass interface only
 };
@@ -78,6 +78,12 @@ LbWeights lb_weights(LbParams p, float mu) {
   w.coat_through = (vec3(1.0) - cw * (vec3(1.0) - lb_clamp013(p.coat_color))) * coat_pass;
   w.diffuse = (1.0 - m) * (1.0 - tw) * w.spec_through *
       ((1.0 - ss) * (lb_clamp01(p.base_weight) * bc) + ss * lb_clamp013(p.subsurface_color));
+#ifdef LB_OPAQUE_FILM
+  if ((FILMS & 2u) != 0u) {
+    vec3 n = p.metal_n, k = p.metal_k;
+    bc = mix(bc, ((n-1.0)*(n-1.0)+k*k)/((n+1.0)*(n+1.0)+k*k), greaterThan(n,vec3(0.0)));
+  }
+#endif
   w.metal_comp = m * w.white_through * bc;
   return w;
 }
@@ -270,11 +276,15 @@ float lb_airy_c(float r, float x, float y, float cs, float sn) {
   float num = (r+a)*(r+a)+b*b, den = (1.0+r*a)*(1.0+r*a)+r*b*(r*b);
   return den > 1e-12 ? num/den : 1.0;
 }
-float lb_film_metal(float r, float c, float nf, float d, float nm) {
+vec2 lb_metal_index(float r) {
   r = clamp(r,0.0,0.999);
   float t = sqrt(r);
   float n = 0.65*(1.0-r)/(1.0+r)+(1.0-0.65)*(1.0+t)/(1.0-t);
   float k = sqrt(max(0.0,(r*(n+1.0)*(n+1.0)-(n-1.0)*(n-1.0))/(1.0-r)));
+  return vec2(n,k);
+}
+float lb_film_metal(vec2 index, float c, float nf, float d, float nm) {
+  float n = index.x, k = index.y;
   nf = max(1.0,nf);
   c = lb_clamp01(c);
   float k2 = ((nf-1.0)*(nf+1.0)+c*c)/(nf*nf);
@@ -416,7 +426,14 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
     vec3 metal = vec3(lb_schlick(bc.x, voh), lb_schlick(bc.y, voh), lb_schlick(bc.z, voh));
     vec3 spec = vec3((1.0 - m) * (1.0 - tw) * lb_schlick(s.f0s, voh) * g) + m * metal * g;
 #ifdef LB_OPAQUE_FILM
-    if (FILMS != 0u && lb_film_on(p.film) && p.film_nm.x > 0.0) {
+    bool coated = FILMS != 0u && lb_film_on(p.film) && p.film_nm.x > 0.0;
+    if ((FILMS & 2u) != 0u && m > 0.0 && (!coated || p.film.weight < 1.0)) {
+      for (int j = 0; j < 3; ++j)
+        if (p.metal_n[j] > 0.0)
+          metal[j] = lb_film_metal(vec2(p.metal_n[j],p.metal_k[j]),voh,1.0,0.0,550.0);
+      spec = (1.0-m)*(1.0-tw)*lb_schlick(s.f0s,voh)*g + m*metal*g;
+    }
+    if (coated) {
       vec3 dielectric = vec3(lb_schlick(s.f0s, voh));
       float w = lb_clamp01(p.film.weight), nf = p.film.ior, d = p.film.thickness;
       float f0 = lb_clamp01(p.specular_weight)*lb_f0(p.specular_ior), t = sqrt(f0);
@@ -426,7 +443,10 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
           float r = lb_film_reflectance((1.0-t)/(1.0+t),voh,nf,d,p.film_nm[j]);
           dielectric[j] = (1.0-w)*lb_schlick(f0,voh)+w*min(r,cap);
         }
-        if (m > 0.0) metal[j] = (1.0-w)*metal[j]+w*lb_film_metal(bc[j],voh,nf,d,p.film_nm[j]);
+        if (m > 0.0) {
+          vec2 index = p.metal_n[j] > 0.0 ? vec2(p.metal_n[j],p.metal_k[j]) : lb_metal_index(bc[j]);
+          metal[j] = (1.0-w)*metal[j]+w*lb_film_metal(index,voh,nf,d,p.film_nm[j]);
+        }
       }
       spec = (1.0 - m) * (1.0 - tw) * dielectric * g + m * metal * g;
     }

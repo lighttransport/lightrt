@@ -104,7 +104,9 @@
 #define SPT_GR_AX 63u    /* and SPT_LOBE_ANISO's GGX widths along the uv tangent and across */
 #define SPT_GR_AY 64u
 #define SPT_GR_SCATC 65u /* glass: transmission_scatter at the first three wavelengths */
-#define SPT_GR_N 68u
+#define SPT_GR_METAL_N 68u /* real index and extinction, three wavelengths each */
+#define SPT_GR_METAL_K 71u
+#define SPT_GR_N 74u
 
 /* Nested glass: the media a path is inside (spt_med in spt_kernel.h). */
 #define SPT_MED_MAX 4
@@ -139,6 +141,7 @@
 #define SPT_GF_POLISH 512u /* set by the host for spt_light.h: opaque, smooth in places (spt_polished) */
 #define SPT_GF_MIRROR 256u /* set by the host for spt_light.h: smooth metal or a clear, smooth thin wall */
 #define SPT_GF_VARY 1024u /* the absorption of this glass depends on where it is met */
+#define SPT_GF_NK 4096u /* explicit spectral conductor index */
 #define SPT_GF_FILM 2048u /* film parameters can change at each hit */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 

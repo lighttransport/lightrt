@@ -241,6 +241,7 @@ spectrum or map; the other parameters are constants or
 | `lb_transmission`, `lb_transmission_color` | 0, white | [glass](#glass): weight, and colour as RGB or as `nm:value` pairs |
 | `lb_transmission_depth` | 0 | distance at which light inside has that colour; 0 tints at the surface |
 | `lb_thin_walled` | 0 | 1: a sheet without an inside |
+| `lb_metal_nk` | absent | filename of measured metal optical constants |
 | `lb_thin_film_thickness`, `lb_thin_film_ior`, `lb_thin_film_weight` | 0, 1.4, 1 | a film below the coat, thickness in nm |
 
 ```
@@ -322,6 +323,29 @@ lb_transmission_depth 0.5
   Sellmeier curve (`../mtlxrender/dispersion.h`).
 - **Use `--depth 32` or more.** The default of 8 cuts off long paths inside
   glass and darkens it.
+
+**Measured metal** uses a complex index for the metallic part of the base.
+For gold, place [the Johnson and Christy table](data/gold-johnson-christy.nk)
+beside the OBJ and use the following MTL entries.
+
+```
+lb_metalness 1
+lb_metal_nk gold-johnson-christy.nk
+lb_thin_film_thickness 250
+lb_thin_film_ior 2.2
+```
+
+On `lightbsdf_spectral_surface`, set the constant filename input `metal_nk`
+relative to the MaterialX document. Each whitespace-separated row gives
+wavelength in nm, real index n (1e-6 to 1e6) and extinction k (0 to 1e6).
+Use strictly increasing positive wavelengths covering 380–780 nm. Lines
+may contain # comments. The loader interpolates n and k linearly onto a
+5 nm grid, then the shader interpolates at each sampled wavelength.
+
+The table controls both bare and coated metal, including the bare share of
+a partial film. The base colour still controls diffuse reflection. Without
+a table the renderer derives metal optics from the base colour. Diffraction
+and measured indices cannot be combined.
 
 **Thin film** sits on the base under the coat. Use positive `lb_thin_film_thickness`
 in nm. Weight and thickness default to 1 and 0 respectively. Either at zero
@@ -510,7 +534,7 @@ colour and opacity (a warning names what was ignored).
 
 Each graph is compiled once (`spt_graph.c`) to a register program of four-word
 instructions on 32 vec4 registers. A pass between trace and shade runs it at
-every hit and writes the surface's parameters to a 62-float record that the
+every hit and writes the surface's parameters to a 74-float record that the
 shading kernel reads. The interpreter is `spt_graph.h` on the CPU and CUDA and
 `vk/spt_graph.comp` on Vulkan; `spt_graph_ops.h` is the instruction set.
 Constant subgraphs are folded by the compiler. RGB textures are stored as 8-bit

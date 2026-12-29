@@ -488,7 +488,7 @@ SPT_FN void spt_g_run(const uint32_t *code, uint32_t n, const float *K, const ui
         case SPT_G_OUTTAB:
             for (uint32_t i = 0u; i < 3u; i++) {
                 float x = spt_tex(tex, imm, 1u, 1u, 0.0f, 0.0f, lam[i]);
-                rec[ext + i] = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+                rec[ext + i] = (ext == SPT_GR_METAL_N || ext == SPT_GR_METAL_K) ? x : lb_clamp01(x);
             }
             continue;
         default: break;

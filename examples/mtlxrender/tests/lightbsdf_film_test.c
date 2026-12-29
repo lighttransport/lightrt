@@ -93,10 +93,30 @@ static int opaque(void) {
     return power > 2.5e-3 || recovery > 1e-5 || cap > 1e-6 || reciprocal > 1e-4;
 }
 
+static int measured(void) {
+    LbParams p = {0};
+    p.base_metalness = 1;
+    p.metal_n[0] = 0.43f;
+    p.metal_k[0] = 2.455f;
+    p.film_nm[0] = 548.6f;
+    p.film = (LbFilm){0.35f, 2.2f, 250, 548.6f};
+    double complex index = 0.43 + I * 2.455;
+    for (int i = 1; i <= 100; ++i) {
+        float c = i / 100.0f, fs = 0;
+        float fm = lb_film_metal(p.metal_n[0], p.metal_k[0], c, 1, 0, 550);
+        double bare = matrix(1, 1, index, c, 0, 548.6);
+        if (!(fabs(fm - bare) < 1e-5)) return 1;
+        lb_film_opaque_f(&p, 0, c, &fs, &fm);
+        double coated = matrix(1, 2.2, index, c, 250, 548.6);
+        if (!(fabs(fm - (0.65 * bare + 0.35 * coated)) < 1e-5)) return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     const float eta[] = {1.0f, 1.0f / 1.5f, 1.5f, 1.0f / 2.4f, 2.4f}, nf[] = {1.0f, 1.2f, 1.4f, 2.0f};
     const float thickness[] = {10.0f, 100.0f, 320.0f, 500.0f, 1500.0f};
-    int fail = opaque(), n = 0;
+    int fail = opaque() + measured(), n = 0;
     double worst = 0.0;
     for (int e = 0; e < 5; ++e)
     for (int f = 0; f < 4; ++f)
