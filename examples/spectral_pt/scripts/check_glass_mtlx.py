@@ -5,6 +5,7 @@ A glass sphere and block stand on a grey plate in a corner of a bright and a
 dark wall, under a constant sky of radiance 1. Both renderers read the same
 OBJ and .mtlx and share the BSDF code; the interior medium, light sampling
 through glass, dispersion, path tracing and wavelength sampling differ. The
+glTF cases must also give the image of the same glass in open_pbr_surface. The
 images are compared on 16x16-pixel blocks. The random walk in thick glass is
 what --energy-mode conservative turns on in mtlxrender.
 
@@ -27,7 +28,7 @@ import sys
 
 import check_mtlx_graph as base
 
-STD, PBR = "standard_surface", "open_pbr_surface"
+STD, PBR, GLTF = "standard_surface", "open_pbr_surface", "gltf_pbr"
 CASES = {
     "clear": (STD, dict(transmission=1, specular_roughness=0, specular_IOR=1.52)),
     "tinted": (STD, dict(transmission=1, specular_roughness=0.1, transmission_color="0.2, 0.1, 1")),
@@ -41,7 +42,15 @@ CASES = {
                              transmission_dispersion_abbe_number=20)),
     "film": (STD, dict(transmission=1, specular_roughness=0.1, thin_film_thickness=450, thin_film_IOR=1.4)),
     "bubble": (PBR, dict(transmission_weight=1, specular_roughness=0, specular_ior=1.0, thin_film_weight=1,
-                         thin_film_thickness=0.5, thin_film_ior=1.4, geometry_thin_walled=True))}
+                         thin_film_thickness=0.5, thin_film_ior=1.4, geometry_thin_walled=True)),
+    "gltf": (GLTF, dict(metallic=0, transmission=1, roughness=0.1, ior=1.5, dispersion=0.5,
+                        attenuation_distance=0.5, attenuation_color="0.3, 0.8, 0.5")),
+    "gltfclear": (GLTF, dict(metallic=0, transmission=1, roughness=0.1, ior=1.5, attenuation_color="0.3, 0.8, 0.5"))}
+# what the glTF glass is in OpenPBR: the same image
+TWIN = {"gltf": (PBR, dict(transmission_weight=1, specular_roughness=0.1, specular_ior=1.5, transmission_depth=0.5,
+                           transmission_color="0.3, 0.8, 0.5", transmission_dispersion_scale=1,
+                           transmission_dispersion_abbe_number=40)),
+        "gltfclear": (PBR, dict(transmission_weight=1, specular_roughness=0.1, specular_ior=1.5))}
 
 
 def surface(name, node, inputs):
@@ -65,11 +74,11 @@ def block():
                                         for a, b, d, e in faces]) + "\n"
 
 
-def write(d, case, lights):
+def write(d, case, lights, twin=False):
     d.mkdir(parents=True, exist_ok=True)
     grey = {n: (STD, dict(base=1, base_color=f"{v}, {v}, {v}", specular_roughness=0.5))
             for n, v in (("plate", 0.4), ("bright", 0.8), ("dark", 0.03))}
-    mats = {"glass": CASES[case], **grey}
+    mats = {"glass": (TWIN if twin else CASES)[case], **grey}
     geoms = {"ball": "glass", "block": "glass", "plate": "plate", "bright": "bright", "dark": "dark"}
     text, env = base.obj() + block(), "env_constant 380 400 1 1\n"
     if lights:
@@ -106,6 +115,16 @@ def run(a, case, threads):
     size = ["--w", "160", "--h", "128", "--spp", str(a.spp)]
     scene = [str(a.bin), str(mesh), "--mtlx", str(mtlx), "--cam", str(d / "s.cam"),
              "--env", str(d / "s.env"), "--depth", "32"] + size
+    if case in TWIN:
+        write(d / "twin", case, a.lights, True)
+        out = []
+        for e in (d, d / "twin"):
+            subprocess.run([str(a.bin), str(e / "s.obj"), "--mtlx", str(e / "s.mtlx"), "--cam", str(e / "s.cam"),
+                            "--env", str(e / "s.env"), "--depth", "32", "--backend", a.backend, "--out", str(e / "same")]
+                           + size, check=True, capture_output=True, env=env)
+            out.append((e / "same.ppm").read_bytes())
+        if out[0] != out[1]:
+            return False, "not the image of the same glass in open_pbr_surface"
     if a.lights:
         for be in ("cpu", a.backend):
             if be != "cpu" or not (d / "cpu.exr").exists():

@@ -379,7 +379,9 @@ Limits:
   does not cross it is up to 1.5 % too dark. LightBSDF takes no index below 1.05, so no such medium is free of a surface.
 - A thin film is modelled on glass only; on a metal, a coat or an opaque surface
   it is ignored with a warning.
-- `gltf_pbr`'s attenuation distance and dispersion are ignored with a warning.
+- `gltf_pbr`: glass absorbs by `attenuation_distance` and `attenuation_color`, and its Abbe number is
+  20 / `dispersion`, as in glTF; a dispersion that varies is ignored with a warning. `base_color` does not
+  tint the glass and `thickness` is not read: the mesh is thick glass.
 - Glass cannot be combined with diffraction (`lb_wave`, `lb_coat_wave`).
 
 A 512×512 image of a rough glass ball and block with 64 samples and

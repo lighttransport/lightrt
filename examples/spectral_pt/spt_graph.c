@@ -1564,7 +1564,7 @@ static const SurfIn surf_in[] = {
 #define C "gltf_pbr"
     {C, "base_color", 0, SPT_GR_BASE, 0.8f}, {C, "metallic", 0, SPT_LB_METAL, 1}, {C, "roughness", 0, SPT_LB_ROUGH, 0.5f},
     {C, "specular", 0, SPT_LB_SPEC, 1}, {C, "ior", 0, SPT_LB_IOR, 1.5f}, {C, "transmission", 0, SPT_GR_TRANS, 0},
-    {C, "attenuation_distance", 0, DROP, 0}, {C, "dispersion", 0, DROP, 0},
+    {C, "attenuation_distance", 0, SPT_GR_TDEPTH, 0}, {C, "attenuation_color", 0, SPT_GR_TRANSC, 1}, {C, "dispersion", 0, ABBE, 0},
     {C, "clearcoat", 0, SPT_LB_COAT, 0}, {C, "clearcoat_roughness", 0, SPT_LB_COAT_ROUGH, 0}, {C, "normal", 0, SPT_GR_NORMAL, 0},
     {C, "sheen_color", 0, DROP, 0}, {C, "specular_color", 0, DROP, 1}, {C, "alpha", 0, OPAQUE, 1},
 #undef C
@@ -1728,10 +1728,10 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         if (e->slot == EMIT) {
             emit = v;
         } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot <= FILMW) {
-            if (!fixed && e->slot <= FILMW) { /* a film and PHASE are constant: one that varies is left out */
+            if (!fixed && (e->slot <= FILMW || gltf)) { /* a film and PHASE are constant: one that varies is left out */
                 size_t k = strlen(dropped);
                 snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
-                filmvaries |= e->slot != PHASE;
+                filmvaries |= e->slot <= FILMW && e->slot != PHASE;
                 continue;
             }
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
@@ -1746,6 +1746,10 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
             size_t k = strlen(dropped);
             snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
         }
+    }
+    if (gltf) {
+        if (abbe > 0.0f) abbe = 20.0f / abbe; /* KHR_materials_dispersion */
+        if (!present(g, tdepth)) colour[2] = flt(g, 1.0f); /* its colour is that of a distance, never of the surface */
     }
     for (int k = 0; k < 3; k++) /* a layer that is absent everywhere needs no colour */
         if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
