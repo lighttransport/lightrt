@@ -479,7 +479,56 @@ static int film_lanes(void) {
     return 1;
 }
 
+#ifdef SPT_HAVE_CUDA
+int spt_cuda_check_phase(const SptPhase *ev, int nev);
+#endif
+
+static int phase_bad(const char *backend, const SptPhase *ev, int n) {
+#ifdef SPT_HAVE_CUDA
+    if (!strcmp(backend, "cuda")) return spt_cuda_check_phase(ev, n);
+#endif
+#ifdef SPT_HAVE_VK
+    if (!strcmp(backend, "vk")) {
+        int32_t empty[9] = {0};
+        return spt_vk_check_media((const int32_t *)ev, n, empty, 1, 2);
+    }
+#endif
+    if (strcmp(backend, "cpu")) return -1;
+    int bad = 0;
+    for (int i = 0; i < n; ++i) bad += spt_phase_bad(ev+i);
+    return bad;
+}
+
+static int phase_check(const char *backend) {
+    const float depth[] = {0, 0.001f, 250, 430, 550, 1000, 99999, 100000};
+    const int n = 81 * 5 * 33 * 8;
+    SptPhase *ev = (SptPhase *)calloc(n, sizeof *ev);
+    if (!ev) return 0;
+    int i = 0;
+    for (int nm = 380; nm <= 780; nm += 5)
+    for (int j = 0; j <= 4; ++j)
+    for (int k = 0; k <= 32; ++k)
+    for (int l = 0; l < 8; ++l) {
+        float *f = ev[i++].f;
+        f[0] = 1 + 0.5f*j; f[1] = depth[l]; f[2] = k/32.0f; f[3] = (float)nm;
+        double t = (double)f[0]*f[1]*f[2]/nm;
+        f[4] = (float)t;
+        f[5] = (float)sin(6.283185307179586*t);
+        f[6] = (float)cos(6.283185307179586*t);
+    }
+    int bad = phase_bad(backend, ev, n);
+    ev[0].f[6] = -1;
+    int control = phase_bad(backend, ev, 1);
+    free(ev);
+    printf("film phase: %d/%d outside bounds, negative control %d\n", bad, n, control);
+    return bad == 0 && control == 1;
+}
+
 int spt_check_glass(const char *backend, const char *part) {
+    if (!part || !strcmp(part, "phase")) {
+        int passed = phase_check(backend);
+        if (!passed || part) return !passed;
+    }
     const int cpu = !strcmp(backend, "cpu"), all = !part;
     int ok = 1;
     if (cpu && (all || !strcmp(part, "film"))) ok &= film_lanes();

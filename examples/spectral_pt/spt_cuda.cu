@@ -361,6 +361,28 @@ __global__ void k_media(const SptMedSeq *seq, int nseq, const SptMedEv *ev, int 
     if (i < nseq) atomicAdd(bad, spt_med_replay(&seq[i], ev));
 }
 
+__global__ void k_phase(const SptPhase *ev, int nev, int *bad) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < nev) atomicAdd(bad, spt_phase_bad(&ev[i]));
+}
+
+/* Film phase against the host references. */
+extern "C" int spt_cuda_check_phase(const SptPhase *ev, int nev) {
+    SptPhase *dev = NULL;
+    int *dbad = NULL, bad = -1, zero = 0;
+    if (cudaMalloc(&dev, nev * sizeof *ev) == cudaSuccess && cudaMalloc(&dbad, sizeof *dbad) == cudaSuccess &&
+        cudaMemcpy(dev, ev, nev * sizeof *ev, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dbad, &zero, sizeof zero, cudaMemcpyHostToDevice) == cudaSuccess) {
+        k_phase<<<(nev + 127) / 128, 128>>>(dev, nev, dbad);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(&bad, dbad, sizeof bad, cudaMemcpyDeviceToHost) != cudaSuccess)
+            bad = -1;
+    }
+    cudaFree(dev);
+    cudaFree(dbad);
+    return bad;
+}
+
 __global__ void k_absorb(const SptAbsorbEv *ev, int nev, int *bad) {
     int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < nev) atomicAdd(bad, spt_absorb_replay(&ev[i]));

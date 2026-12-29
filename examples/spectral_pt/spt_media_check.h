@@ -10,6 +10,17 @@
 #ifndef SPT_MEDIA_CHECK_H
 #define SPT_MEDIA_CHECK_H
 
+/* Inputs and rounded double references for the half-turn certificate.
+ * 16 floats per record to share the Vulkan replay transport. */
+typedef struct { float f[16]; } SptPhase;
+SPT_FN int spt_phase_bad(const SptPhase *p) {
+    const float *f = p->f;
+    float turn = f[0] * f[1] * f[2] / f[3], s, c;
+    lb_sincos_turn(turn - floorf(turn), &s, &c);
+    return !(fabsf(turn - f[4]) <= 0.00025f && fabsf(s-f[5]) <= 0.002f && fabsf(c-f[6]) <= 0.002f);
+}
+
+
 typedef struct SptMedEv {
     signed char mat, inside, sent, left, outer, through, crossed;
     short stack;

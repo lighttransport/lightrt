@@ -15,6 +15,17 @@ uint mats(uint word) { return uint(g_prio[word / 24u]) << 16; } // only the word
 struct Surf { vec3 ng; };
 Surf surf(uint tri, float u, float v) { return Surf(vec3(0.0, 0.0, 1.0)); }
 #include "spt_media.glsl"
+#include "../../../vk/shaders/lightbsdf.glsl"
+
+// Mode 2 uses the same 16-word input stride as mode 1.
+void phase_check(uint i) {
+    float f[7];
+    for (int k = 0; k < 7; k++) f[k] = intBitsToFloat(seqs[16u*i+uint(k)]);
+    float turn = f[0]*f[1]*f[2]/f[3], s, c;
+    lb_sincos_turn(turn-floor(turn), s, c);
+    if (!(abs(turn-f[4]) <= 0.00025 && abs(s-f[5]) <= 0.002 && abs(c-f[6]) <= 0.002))
+        atomicAdd(bad, 1u);
+}
 
 void surfaces(uint i, uint b) {
     const uint q = i * 5u;
@@ -74,5 +85,6 @@ void main() {
     const uint b = i * uint(SPT_MED_N);
     for (uint k = 0u; k < uint(SPT_MED_N); k++) REC[b + k] = 0.0;
     if (pc.mode == 0u) surfaces(i, b);
-    else stretch(i, b);
+    else if (pc.mode == 1u) stretch(i, b);
+    else phase_check(i);
 }

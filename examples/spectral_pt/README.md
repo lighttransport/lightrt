@@ -921,6 +921,13 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     plastic were 0.0010 and 0.0003. Their white spheres returned 98.58 % and
     90.98 % of the sky. Pass `--baseline PATH` to compare the decoded spectral
     pixels of six film-disabled materials against an earlier executable.
+    `--check-glass BACKEND phase` compares 106,920 one-way optical turns
+    and their sine and cosine with double references on CPU, CUDA and
+    Vulkan. It includes an intentionally incorrect cosine. The comparison
+    allows for storing the reference as float. The Lean bounds apply to
+    separately rounded operations on prepared inputs. CUDA builds disable
+    FMA contraction and the GLSL polynomial uses precise intermediates.
+    These tests sample backend behavior without assuming exact shader division.
     `--check-glass cpu film` checks all 32 combinations of transmission,
     film weight, thickness and two Sellmeier flags. `scripts/check_caustics.py`
     checks 250 and 430 nm films against a forced single-wavelength reference
