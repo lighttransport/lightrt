@@ -439,6 +439,24 @@ Limits:
   prints a warning.
 - Light can stay inside thick glass for hundreds of bounces; raise `--depth` if
   its rim is dark.
+- For a homogeneous medium specify one or both of the following MTL properties
+  on thick glass with positive `lb_transmission`. Each is a nonnegative constant
+  or wavelength curve in inverse scene units. A missing coefficient is zero.
+
+  ```
+  lb_absorption_coefficient 0.5
+  lb_scattering_coefficient 380:0.25:h 500:0:h 600:2:h 780:2
+  ```
+
+  On an unmixed `lightbsdf_spectral_surface` the corresponding renderer inputs
+  are `absorption_coefficient` and `scattering_coefficient` (constant strings or
+  spectrum curves). Omit transmission colour and depth. Optional constant
+  `transmission_scatter_anisotropy` controls the phase function. The coefficients
+  use the 81-sample grid from 380 to 780 nm and follow the active glass priority.
+  For a scattering maximum above four times the minimum, paths with three
+  wavelengths keep only the first and triple its weight before the first flight
+  in this material. This limits noise from repeated mixture weights.
+  See `scripts/check_coefficients.py` for sky, slab and nested tests.
 - Thick glass scatters inside where `transmission_scatter` is above 0 (OpenPBR honey,
   juice, opal; `spt_scatter.h`): scattering is `transmission_scatter / transmission_depth`
   and absorption what is left of the extinction that `transmission_color` gives, shifted

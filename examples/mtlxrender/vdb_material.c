@@ -316,7 +316,16 @@ static int light_part(VdbMaterial *m, const VdbSpec *sp, const char *seen, VdbPa
     p->ks = fmaxf(p->ks, 0.0f) * sp->density_scale;
     p->bb = fmaxf(p->bb, 0.0f);
     p->gw = fminf(fmaxf(p->gw, 0.0f), 1.0f);
-    if (spectral) {
+    const int direct = input(n,"absorption_coefficient") || input(n,"scattering_coefficient");
+    if (direct) {
+        if (!spectral || input(n,"extinction") || input(n,"extinction_color") || input(n,"scattering_albedo")) {
+            fprintf(stderr,"vdb: direct coefficients require light_volume_spectral without extinction or albedo\n");
+            return 1;
+        }
+        if (spectrum(m->doc,n,"absorption_coefficient",0,0,p->table[0]) ||
+            spectrum(m->doc,n,"scattering_coefficient",0,0,p->table[1]) ||
+            spectrum(m->doc,n,"emission_color",1,0,p->table[2])) return 1;
+    } else if (spectral) {
         if (spectrum(m->doc, n, "extinction_color", 1.0f, 0, p->table[1]) || spectrum(m->doc, n, "scattering_albedo", 0.9f, 1, ta) ||
             spectrum(m->doc, n, "emission_color", 1.0f, 0, p->table[2])) return 1;
     } else {
@@ -334,9 +343,14 @@ static int light_part(VdbMaterial *m, const VdbSpec *sp, const char *seen, VdbPa
         vdb_part_rgb(p, 2, mc);
     }
     for (int j = 0; j < VDB_NB; j++) {
-        const float e = ext * p->table[1][j];
-        p->table[1][j] = e * ta[j];
-        p->table[0][j] = e - p->table[1][j];
+        if (direct) {
+            p->table[0][j] *= sp->density_scale;
+            p->table[1][j] *= sp->density_scale;
+        } else {
+            const float e = ext * p->table[1][j];
+            p->table[1][j] = e * ta[j];
+            p->table[0][j] = e - p->table[1][j];
+        }
         p->table[2][j] *= em;
     }
     if (spectral) for (int k = 0; k < 3; k++) table_rgb(p, k);

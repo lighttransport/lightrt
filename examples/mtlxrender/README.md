@@ -184,6 +184,11 @@ which also runs them on CUDA and Vulkan. tinyvdb reads the files (`vendor_deps.s
 
 - `light_volume` and `light_volume_spectral` (with `spectrum8` or `spectrum_curve` inputs) are
   defined in materialx-conformance, `materialx/lighttransport/1.0/light_volume.mtlx`.
+  LightRT also accepts direct `absorption_coefficient` and `scattering_coefficient`
+  spectra on `light_volume_spectral`. Supply either or both in inverse scene units
+  at unit density. Omitted coefficients default to zero. The renderer multiplies
+  both by density and the density scale, and adds soot separately. Omit
+  `extinction`, `extinction_color` and `scattering_albedo` in this mode.
 - The standard `volume` works with `absorption_vdf` and `anisotropic_vdf`, and their `add`,
   `mix`, `multiply` and `layer`, plus an EDF.
 - `geompropvalue` reads a scalar grid of the file by its name.

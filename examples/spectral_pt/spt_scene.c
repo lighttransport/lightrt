@@ -242,7 +242,7 @@ static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, Spt
         {"lb_thin_film_thickness", SPT_LB_FILM + 2, 1, 0, 1e5f}}; /* nm */
     enum { NK = sizeof K / sizeof K[0] };
     float v[SPT_GR_N] = {0};
-    const char *tcol = "1", *nk = NULL;
+    const char *tcol = NULL, *nk = NULL, *absorb = NULL, *scatter = NULL;
     int thin = 0;
     unsigned given = 0u;
     int maps = 0;
@@ -264,6 +264,8 @@ static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, Spt
             continue;
         }
         if (!strcmp(key, "lb_metal_nk") && p) { nk = p; d->has_lb = 1; continue; }
+        if (!strcmp(key, "lb_absorption_coefficient") && p) { absorb = p; d->has_lb = 1; continue; }
+        if (!strcmp(key, "lb_scattering_coefficient") && p) { scatter = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_transmission_color") && p) { tcol = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_thin_walled") && p) { thin = atoi(p) != 0; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_priority") && p) {
@@ -312,6 +314,10 @@ static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, Spt
     int glass = v[SPT_GR_TRANS] > 0.0f;
     if ((v[SPT_LB_WAVE] > 0.0f || v[SPT_LB_WAVE + 3] > 0.0f) && v[SPT_LB_FILM] > 0.0f && v[SPT_LB_FILM + 2] > 0.0f)
         fprintf(stderr, "warning: material %s: no thin film with diffraction; ignored\n", d->name);
+    if ((absorb || scatter) && (!glass || thin || tcol || v[SPT_GR_TDEPTH] > 0)) {
+        snprintf(err,errlen,"material %s: direct coefficients require thick glass without tint or depth",d->name);
+        return 0;
+    }
     if (!maps && !glass && !nk && !layers) return 1;
     spt_graph_begin(g, NULL);
     memcpy(d->rec0, v, sizeof d->rec0);
@@ -337,6 +343,10 @@ static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, Spt
             snprintf(err, errlen, "material %s: lb_metal_nk cannot be combined with diffraction", d->name);
             return 0;
         }
+        if ((absorb || scatter) && k < NK && K[k].at == SPT_GR_TDEPTH) {
+            snprintf(err,errlen,"material %s: cannot map depth with direct coefficients",d->name);
+            return 0;
+        }
         if (v[SPT_GR_STACK+1] && k < NK && (K[k].at == SPT_LB_FILM+1 || K[k].at == SPT_LB_FILM+2)) {
             snprintf(err,errlen,"material %s: use only weight maps for a film stack",d->name);
             return 0;
@@ -353,7 +363,12 @@ static int lb_parse(const tobj_material *m, const char *dir, SptMaterial *d, Spt
             snprintf(err, errlen, "material %s: diffraction cannot be combined with transmission", d->name);
             return 0;
         }
-        if (!spt_graph_glass(g, tcol, thin, why, sizeof why)) {
+        if (absorb || scatter) {
+            if (!spt_graph_coefficients(g,d,absorb,scatter,why,sizeof why)) {
+                snprintf(err,errlen,"material %s: invalid volume coefficient: %.300s",d->name,why);
+                return 0;
+            }
+        } else if (!spt_graph_glass(g, tcol ? tcol : "1", thin, why, sizeof why)) {
             snprintf(err, errlen, "material %s: lb_transmission_color: %.300s", d->name, why);
             return 0;
         }

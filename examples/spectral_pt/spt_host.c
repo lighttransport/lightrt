@@ -370,6 +370,11 @@ static int host_glass_tables(SptKHost *o, const uint32_t *tris, size_t n, int st
         host_glass_mean(o, tris, n, mat, area[mat], 1, row);
         for (int b = 0; b < SPT_NB; b++) most = fmaxf(most, row[b]);
         if (!(most > 0.0f)) continue;
+        /* Decide from the whole spectrum, independently of the sampled wavelengths.
+         * Repeated mixture weights can otherwise have very high variance. */
+        if (tex[m->lb + SPT_GR_TSCAT] == SPT_DIRECT_SIGMA)
+            for (int b = 0; b < SPT_NB; b++)
+                if (4.0f * row[b] < most) m->g_flags |= SPT_GF_HERO_SCATTER;
         m->ss_off = (uint32_t)o->ntex;
         k->scatter = 1u;
         o->ntex += SPT_NB;

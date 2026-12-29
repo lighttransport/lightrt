@@ -71,6 +71,11 @@ SPT_FN void spt_k_scatter(const SptKScene *s, uint32_t i, SptPath *P, SptRay *ra
     if (!md || !p->alive || p->medium || h->prim_id == SPT_VOL_HIT) return;
     const uint32_t mat = spt_med_scatter(s, md, p->lam, ss);
     if (!mat) return;
+    if (!p->mono && (s->mats[mat - 1u].g_flags & SPT_GF_HERO_SCATTER)) {
+        p->mono = 1u;
+        p->T[0] *= 3.0f;
+        p->T[1] = p->T[2] = 0.0f;
+    }
     const uint32_t d = p->depth;
     const int n = p->mono ? 1 : 3; /* the other lanes are empty */
     int k = (int)(spt_rnd(i, p->sample, d, 21u, s->seed) * (float)n);

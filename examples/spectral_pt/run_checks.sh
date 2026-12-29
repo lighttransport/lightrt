@@ -327,6 +327,7 @@ for be in cpu cuda vk; do
         python3 "$HERE/scripts/check_film_optics.py" --bin "$BIN" --out "$OUT/optics" --backend "$be"
         python3 "$HERE/scripts/check_nested.py" --bin "$BIN" --out "$OUT/nested" --backend "$be"
         python3 "$HERE/scripts/check_scatter.py" --bin "$BIN" --out "$OUT/scatter" --backend "$be"
+        python3 "$HERE/scripts/check_coefficients.py" --bin "$BIN" --out "$OUT/coefficients" --backend "$be"
         [ "$be" = cpu ] || python3 "$HERE/scripts/check_glass_mtlx.py" --bin "$BIN" --lights --spp 64 \
             --out "$OUT/glass_lights" --backend "$be" --jobs 2
     fi

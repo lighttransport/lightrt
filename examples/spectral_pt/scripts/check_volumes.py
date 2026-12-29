@@ -170,6 +170,27 @@ def op(node, name, a, b):
     return f'<{node} name="{name}" type="float">{v("in1", a)}{v("in2", b)}</{node}>'
 
 
+def coefficients():
+    """The two parameterizations must lead to the same heterogeneous cloud."""
+    s, d = scene("coefficients", "", SKY1), a.out / "coefficients"
+    def trace(name, inputs):
+        m = material(d, grid("d", "density"),
+                     '<light_volume_spectral name="V" type="volumeshader">'
+                     '<input name="density" type="float" nodename="d"/>' + inputs + '</light_volume_spectral>')
+        out = d / (a.backend+"_"+name)
+        run([a.bin, *s, "--w", 48, "--h", 48, "--vdb", *SMOKE, *m, "--vdb-density", 5,
+             "--spp", 64, "--backend", a.backend, "--out", out])
+        return blocks(str(out)+".exr", 8)
+    direct = trace("direct", '<input name="absorption_coefficient" type="spectrum_curve" value="380:0:h 500:0.5:h 600:1.5:h 780:1.5"/>'
+                   '<input name="scattering_coefficient" type="spectrum_curve" value="380:2:h 500:1.5:h 600:0.5:h 780:0.5"/>')
+    ref = trace("reference", '<input name="extinction" type="float" value="2"/>'
+                '<input name="scattering_albedo" type="spectrum_curve" value="380:1:h 500:0.75:h 600:0.25:h 780:0.25"/>')
+    rms, mean = compare(direct, ref)
+    control = trace("absorb", '<input name="absorption_coefficient" type="spectrum8" value="2"/>')
+    delta = compare(direct, control)[0]
+    return rms < 0.001 and delta > 0.01, f"direct vs albedo RMS {rms:.5f}, absorbing control {delta:.4f}"
+
+
 def spectrum():
     s, d = scene("spectrum", "", SKY1), a.out / "spectrum"
     m = material(d, grid("d", "density"), '<light_volume_spectral name="V" type="volumeshader"><input name="density" type="float" nodename="d"/>'
@@ -243,7 +264,7 @@ SKY1 = "env_constant 380 400 1 1\n"
 jobs = [("furnace sky", lambda: furnace("sky", "", SKY1)),
         ("furnace glowing box", lambda: furnace("box", box(8, "room", "glow", True), "")),
         ("furnace glass ball", lambda: furnace("glass", ball((0, 0, 0), 0.4, "glass"), SKY1)),
-        ("spectrum", spectrum), ("memory", memory), ("lamp", lamp)]
+        ("coefficients", coefficients), ("spectrum", spectrum), ("memory", memory), ("lamp", lamp)]
 if a.backend != "cpu":
     jobs += [("scene", lights), ("fire", fire)]
 if a.mtlxrender:

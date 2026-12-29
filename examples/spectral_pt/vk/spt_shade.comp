@@ -784,6 +784,7 @@ bool lobe_draw(Lb b, vec4 u, out vec3 l, out vec3 weight, out float pdf) {
 }
 
 vec3 glass_sigma(vec3 colour) { // spt_glass_sigma, for the glass at g_rec
+    if (REC[g_rec + SPT_GR_TSCAT] == SPT_DIRECT_SIGMA) return colour;
     const float dist = REC[g_rec + SPT_GR_TDEPTH];
     if (!(dist > 0.0)) return vec3(0.0);
     const uint sc = g_rec + SPT_GR_SCATC;
@@ -1530,6 +1531,10 @@ void scatter_step(uint i) {
     if (!GLASS || P[i].alive == 0u || P[i].medium != 0u || prim == VOL_HIT) return;
     const uint m = med_scatter(med_base(i), P[i].lam.xyz, ss);
     if (m == 0u) return;
+    if (P[i].mono == 0u && (mats((m - 1u) * 24u + 23u) & SPT_GF_HERO_SCATTER) != 0u) {
+        P[i].mono = 1u;
+        P[i].T.xyz = vec3(3.0 * P[i].T.x, 0.0, 0.0);
+    }
     const uint d = P[i].depth, pass_ = P[i].sample_;
     const int n = P[i].mono != 0u ? 1 : 3; // the other lanes are empty
     const int k = min(int(rnd(i, pass_, d, 21u) * float(n)), n - 1);

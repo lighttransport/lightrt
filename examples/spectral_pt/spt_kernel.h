@@ -742,6 +742,7 @@ SPT_FN int spt_lb_glass_draw(const SptLb *b, int inside, float u, float x, float
  * transmission_depth by absorption and scattering together. shift: in units of 1 / depth,
  * so that the least of red, green and blue is not negative */
 SPT_FN float spt_glass_sigma(float colour, float depth, float scatter, float shift) {
+    if (shift == SPT_DIRECT_SIGMA) return colour;
     if (!(depth > 0.0f)) return 0.0f; /* the surface tints instead */
     float s = -logf(fminf(fmaxf(colour, 1e-3f), 1.0f)) / depth;
     return fmaxf(s + (shift - scatter) / depth, 0.0f);

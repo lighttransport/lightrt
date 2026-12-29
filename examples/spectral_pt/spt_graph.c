@@ -1375,11 +1375,33 @@ static void put_rgb(SptGraph *g, int slot, V v) {
     if (g->uplift < 0) g->uplift = 0; /* the rows are the pool's first constants */
     op4(g, SPT_G_OUTRGB, (uint32_t)slot, 0, 0, (S){to_v3(g, v, MV_COLOR3).id, 0}, NOSRC, NOSRC, NOSRC);
 }
-static void put_table(SptGraph *g, int slot, const SpVar *s) {
+static void put_table_limit(SptGraph *g, int slot, const SpVar *s, float hi) {
     g->tab = (float *)realloc(g->tab, (size_t)(g->ntab + 1) * SPT_NB * sizeof(float));
     for (int b = 0; b < SPT_NB; b++)
-        g->tab[g->ntab * SPT_NB + b] = spv_eval(s, SPT_LAMBDA0 + SPT_DLAMBDA * (float)b, 0.0f, 1.0f);
+        g->tab[g->ntab * SPT_NB + b] = spv_eval(s, SPT_LAMBDA0 + SPT_DLAMBDA * (float)b, 0.0f, hi);
     op4(g, SPT_G_OUTTAB, (uint32_t)slot, (uint32_t)(g->ntab++ * SPT_NB), 0, NOSRC, NOSRC, NOSRC, NOSRC);
+}
+
+static void put_table(SptGraph *g, int slot, const SpVar *s) {
+    put_table_limit(g,slot,s,1.0f);
+}
+
+static void coefficients(SptGraph *g, SptMaterial *m, const SpVar *a, const SpVar *s) {
+    m->rec0[SPT_GR_TSCAT] = SPT_DIRECT_SIGMA;
+    m->rec0[SPT_GR_TDEPTH] = 1.0f;
+    g->flags |= SPT_GF_GLASS;
+    put_table_limit(g,SPT_GR_TRANSC,a,1e30f);
+    put_table_limit(g,SPT_GR_SCATC,s,1e30f);
+}
+
+int spt_graph_coefficients(SptGraph *g, SptMaterial *m, const char *absorb, const char *scatter,
+                           char *err, size_t errlen) {
+    SpVar a, s;
+    SpvReport rep;
+    if (spv_parse(absorb ? absorb : "0",0,spv_default_budget(),&a,&rep,err,errlen) ||
+        spv_parse(scatter ? scatter : "0",0,spv_default_budget(),&s,&rep,err,errlen)) return 0;
+    coefficients(g,m,&a,&s);
+    return 1;
 }
 
 int spt_graph_node(SptGraph *g, int id, SptMaterial *m, char *err, size_t errlen) {
@@ -1943,9 +1965,17 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
     spectral_colour(g, n, "base_color", SPT_GR_BASE, 0.8f, dir);
     spectral_colour(g, n, "subsurface_color", SPT_GR_SSC, 0.8f, dir);
     spectral_colour(g, n, "coat_color", SPT_GR_COATC, 1.0f, dir);
+    int direct = find(n,"absorption_coefficient") || find(n,"scattering_coefficient");
+    if (direct && (!glass || thin || g->part || find(n,"transmission_color") || find(n,"transmission_depth")))
+        fail(g, "direct coefficients require unmixed thick glass without transmission_color or transmission_depth");
     if (glass) {
         g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
-        spectral_colour(g, n, "transmission_color", SPT_GR_TRANSC, 1.0f, dir);
+        if (direct) {
+            SpVar a, s;
+            if (spectrum(g,n,"absorption_coefficient",0,0,&a) &&
+                spectrum(g,n,"scattering_coefficient",0,0,&s)) coefficients(g,m,&a,&s);
+            m->g = fminf(0.99f,fmaxf(-0.99f,in_static(g,n,"transmission_scatter_anisotropy",0)));
+        } else spectral_colour(g, n, "transmission_color", SPT_GR_TRANSC, 1.0f, dir);
         if (diffracts) fail(g, "diffraction cannot be combined with transmission");
     }
     put_normal(g, m->rec0, find(n, "geometry_normal"));

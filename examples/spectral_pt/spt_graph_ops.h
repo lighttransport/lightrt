@@ -94,6 +94,9 @@
 #define SPT_GR_NORMAL 45u /* unit shading normal, on the viewer's side */
 #define SPT_GR_TRANS 48u  /* glass: transmission_weight, transmission_depth, */
 #define SPT_GR_TDEPTH 49u
+/* A negative shift selects direct coefficients. TRANSC and SCATC then
+ * contain absorption and scattering per scene unit, with TDEPTH = 1. */
+#define SPT_DIRECT_SIGMA (-1)
 #define SPT_GR_TSCAT 50u  /* what keeps the absorption from being negative (spt_glass_sigma), */
 #define SPT_GR_TRANSC 51u /* and transmission_color at the first three wavelengths */
 #define SPT_GR_EMIT 54u  /* emission: factors of the material's ke spectrum at the first */
@@ -110,6 +113,7 @@
 #define SPT_GR_COAT_STACK 82u
 #define SPT_GR_N 90u
 #define SPT_GF_STACK 8192u
+#define SPT_GF_HERO_SCATTER 16384u /* high contrast direct scattering spectrum */
 
 /* Nested glass: the media a path is inside (spt_med in spt_kernel.h). */
 #define SPT_MED_MAX 4
