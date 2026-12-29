@@ -41,7 +41,8 @@
 #define LB_PI 3.14159265358979323846f
 #define LB_MU_MIN 1e-4f
 
-/* A thin film on the glass interface, seen at one wavelength. All zero: no film. */
+/* A thin film on the base, under the coat. nm is for the glass interface, seen at one wavelength.
+ * All zero: no film. */
 typedef struct {
     float weight, ior, thickness, nm; /* thickness and wavelength in nm */
 } LbFilm;
@@ -54,8 +55,9 @@ typedef struct {
     float coat_weight, coat_color[3], coat_roughness, coat_ior;
     int thin_walled;
     int compensate; /* multiple scattering in thick glass */
-    LbFilm film;    /* on the glass interface only */
+    LbFilm film;
     float outer_ior; /* index of the medium outside the surface; 0 = air */
+    float film_nm[3]; /* wavelength of each channel, for the film on metal and the opaque highlight; 0 = none there */
 } LbParams;
 
 typedef struct { float x, y, z; } LbV;
@@ -107,6 +109,28 @@ typedef struct {
     float metal_comp[3];   /* metal compensation coefficient below the coat */
 } LbWeights;
 
+LB_FN int lb_film_opaque(const LbParams *p) {
+    return p->film.weight > 0.0f && p->film.thickness > 0.0f && p->film_nm[0] > 0.0f;
+}
+/* The film's reflectance on the opaque highlight is cut to Schlick's with this F0: the largest it has at normal
+ * incidence for any thickness, and a fiftieth of the rest. The cut takes nothing from common films on a base of
+ * index 1.5, and at most 0.14 close to grazing on one of 1.05. */
+LB_FN float lb_film_f0(float f0, float nf) {
+    float t = sqrtf(f0), n = (1.0f + t) / (1.0f - t);
+    nf = fmaxf(1.0f, nf);
+    float a = (1.0f - nf) / (1.0f + nf), b = (nf - n) / (nf + n);
+    float x = (a + b) / (1.0f + a * b), y = (a - b) / (1.0f - a * b);
+    float e = fmaxf(x * x, y * y);
+    return e + 0.02f * (1.0f - e);
+}
+/* F0 of the opaque highlight, and with a film that of a Schlick reflectance never below the mix of both.
+ * The layers under the highlight get what this leaves. */
+LB_FN float lb_spec_f0(const LbParams *p) {
+    float f0 = lb_clamp01(p->specular_weight) * lb_f0(p->specular_ior);
+    if (!lb_film_opaque(p)) return f0;
+    return f0 + lb_clamp01(p->film.weight) * (lb_film_f0(f0, p->film.ior) - f0);
+}
+
 LB_FN LbWeights lb_weights(const LbParams *p, float mu) {
     LbWeights w;
     float a = lb_alpha(p->specular_roughness);
@@ -115,8 +139,7 @@ LB_FN LbWeights lb_weights(const LbParams *p, float mu) {
     float ss = lb_clamp01(p->subsurface_weight);
     float coat_pass = fmaxf(0.0f, 1.0f - cw * lb_albedo_upper(lb_alpha(p->coat_roughness),
                                                              lb_f0(p->coat_ior), mu));
-    w.spec_through = fmaxf(0.0f, 1.0f - lb_albedo_upper(a,
-        lb_clamp01(p->specular_weight) * lb_f0(p->specular_ior), mu));
+    w.spec_through = fmaxf(0.0f, 1.0f - lb_albedo_upper(a, lb_spec_f0(p), mu));
     w.white_through = fmaxf(0.0f, 1.0f - lb_white_upper(a, mu));
     for (int i = 0; i < 3; ++i) {
         float bc = lb_clamp01(p->base_color[i]);
@@ -423,6 +446,65 @@ LB_FN int lb_walk(float a, float eta, LbV v, uint32_t *seed, LbWalk *out) {
 
 enum { LB_COAT, LB_SPEC, LB_GLASS, LB_UP, LB_DOWN, LB_LOBES };
 
+/* A metal of normal reflectance r as an index n + ik (Gulbrandsen 2014): n between its bounds. The colour alone
+ * leaves this open. LB_FILM_EDGE is within 0.03 of measured titanium and iron under an oxide of index 2.4 (RMS over
+ * thickness, angle and wavelength), 0.14 for gold; a real index is 0.15 to 0.2 off. */
+#define LB_FILM_EDGE 0.65f
+LB_FN void lb_metal_index(float r, float *n, float *k) {
+    r = fmaxf(0.0f, fminf(0.999f, r));
+    float t = sqrtf(r);
+    *n = LB_FILM_EDGE * (1.0f - r) / (1.0f + r) + (1.0f - LB_FILM_EDGE) * (1.0f + t) / (1.0f - t);
+    *k = sqrtf(fmaxf(0.0f, (r * (*n + 1.0f) * (*n + 1.0f) - (*n - 1.0f) * (*n - 1.0f)) / (1.0f - r)));
+}
+/* |r + z|^2 / |1 + r z|^2 for the amplitudes r at the film's outer and x + iy at its inner face, whose
+ * phase has turned by (cs, sn) on the way through the film and back. */
+LB_FN float lb_airy_c(float r, float x, float y, float cs, float sn) {
+    float a = x * cs - y * sn, b = x * sn + y * cs;
+    float n = (r + a) * (r + a) + b * b, d = (1.0f + r * a) * (1.0f + r * a) + r * b * (r * b);
+    return d > 1e-12f ? n / d : 1.0f;
+}
+/* Unpolarised reflectance at cosine c in air of a film (index nf, d nm) on a metal n + ik. */
+LB_FN float lb_film_metal(float n, float k, float c, float nf, float d, float nm) {
+    nf = fmaxf(1.0f, nf);
+    c = lb_clamp01(c);
+    float k2 = ((nf - 1.0f) * (nf + 1.0f) + c * c) / (nf * nf);
+    if (!(k2 > 0.0f)) return 1.0f;
+    float c2 = sqrtf(k2), turn = nf * d * c2 / nm, sp, cp;
+    lb_sincos_turn(turn - floorf(turn), &sp, &cp);
+    float cs = 1.0f - 2.0f * sp * sp, sn = 2.0f * sp * cp;
+    float er = n * n - k * k, ei = 2.0f * n * k; /* the metal's index squared */
+    /* Avoid subtracting nearly equal numbers for a black metal at grazing,
+     * and reconstruct the smaller root component from 2 qr qi = ei. */
+    float re = (n - 1.0f) * (n + 1.0f) - k * k + c * c;
+    float mod = sqrtf(re * re + ei * ei);
+    float hi = sqrtf(0.5f * (mod + fabsf(re)));
+    float lo = hi > 0.0f ? 0.5f * ei / hi : 0.0f;
+    float qr = re >= 0.0f ? hi : lo, qi = re >= 0.0f ? lo : hi;
+    float a = nf * c2, den = (a + qr) * (a + qr) + qi * qi, sum = 0.0f;
+    if (!(den > 0.0f)) return 1.0f;
+    sum += lb_airy_c((c - a) / (c + a), (a * a - qr * qr - qi * qi) / den, -2.0f * a * qi / den, cs, sn);
+    float ur = er * c2, ui = ei * c2, vr = nf * qr, vi = nf * qi; /* (u - v) / (u + v) */
+    float xr = ur - vr, xi = ui - vi, yr = ur + vr, yi = ui + vi;
+    den = yr * yr + yi * yi;
+    if (!(den > 0.0f)) return 1.0f;
+    sum += lb_airy_c((nf * c - c2) / (nf * c + c2), (xr * yr + xi * yi) / den, (xi * yr - xr * yi) / den, cs, sn);
+    return lb_clamp01(0.5f * sum);
+}
+/* Under a film: the reflectances of the opaque highlight and of the metal in channel i. */
+LB_FN void lb_film_opaque_f(const LbParams *p, int i, float c, float *fs, float *fm) {
+    float w = lb_clamp01(p->film.weight), nm = p->film_nm[i], m = lb_clamp01(p->base_metalness);
+    if (m < 1.0f && lb_clamp01(p->transmission_weight) < 1.0f) {
+        float f0 = lb_clamp01(p->specular_weight) * lb_f0(p->specular_ior), t = sqrtf(f0);
+        float r = lb_film_reflectance((1.0f - t) / (1.0f + t), c, p->film.ior, p->film.thickness, nm);
+        *fs = (1.0f - w) * lb_schlick(f0, c) + w * fminf(r, lb_schlick(lb_film_f0(f0, p->film.ior), c));
+    }
+    if (m > 0.0f) {
+        float n, k;
+        lb_metal_index(lb_clamp01(p->base_color[i]), &n, &k);
+        *fm = (1.0f - w) * *fm + w * lb_film_metal(n, k, c, p->film.ior, p->film.thickness, nm);
+    }
+}
+
 typedef struct {
     LbParams p;
     LbWeights w;
@@ -441,7 +523,7 @@ LB_FN int lb_prepare(const LbParams *p, LbV wo, LbState *s) {
     if (s->v.z < LB_MU_MIN) s->v.z = LB_MU_MIN;
     s->a = lb_alpha(p->specular_roughness);
     s->ac = lb_alpha(p->coat_roughness);
-    s->f0s = lb_clamp01(p->specular_weight) * lb_f0(p->specular_ior);
+    s->f0s = lb_spec_f0(p);
     s->f0c = lb_f0(p->coat_ior);
     float n = lb_ior(p->specular_ior);
     /* A thin wall of index 1 under a film is the film alone, a soap bubble. */
@@ -502,6 +584,7 @@ LB_FN float lb_eval_terms_mode(const LbState *s, LbV wi, float out[3], float dif
          * layer budgets. Keep the sampling probabilities view-conditioned. */
         LbWeights in_w = s->w;
         float back = s->back;
+        int opaque = lb_film_opaque(p);
         if (reciprocal) {
             in_w = lb_weights(p, wi.z);
             if (p->thin_walled) back = lb_iface(p->film, s->eta, wi.z);
@@ -509,8 +592,9 @@ LB_FN float lb_eval_terms_mode(const LbState *s, LbV wi, float out[3], float dif
         for (int i = 0; i < 3; ++i) {
             float bc = lb_clamp01(p->base_color[i]);
             float cos_part = s->w.diffuse[i] * lam + s->w.metal_comp[i] * lam;
-            float spec = (1.0f - m) * (1.0f - tw) * lb_schlick(s->f0s, voh) * g +
-                         m * lb_schlick(bc, voh) * g;
+            float fs = lb_schlick(s->f0s, voh), fm = lb_schlick(bc, voh);
+            if (opaque) lb_film_opaque_f(p, i, voh, &fs, &fm);
+            float spec = (1.0f - m) * (1.0f - tw) * fs * g + m * fm * g;
             if (reciprocal) {
                 float co = s->w.coat_through[i], ci = in_w.coat_through[i];
                 float diffuse = fminf(co * s->w.diffuse[i], ci * in_w.diffuse[i]);

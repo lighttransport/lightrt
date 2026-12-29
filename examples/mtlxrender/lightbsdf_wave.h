@@ -137,6 +137,13 @@ SP_FN float lbs_wave_terms_prepared(const LbsParams *p, LbsWave w, LbV v, LbV wi
 
 SP_FN float lbs_wave_terms(const LbsParams *p, LbsWave w, LbV v, LbV wi,
                                    const float *nm, float *out, float *delta, LbsWaveCache *cache) {
+    LbsParams plain;
+    if (p->film_weight > 0 && p->transmission_weight <= 0 &&
+        (w.wave_weight > 0 || w.coat_wave_weight > 0)) {
+        plain = *p;
+        plain.film_weight = 0;
+        p = &plain;
+    }
     float pdf = delta ? 0 : lbs_eval(p,v,wi,nm,out);
     if (!lbs_wave_mix(p,w,v)) return pdf;
     LbParams q;
@@ -197,6 +204,13 @@ SP_FN int lbs_wave_draw(const LbsParams *p, LbsWave w, LbV v, float x, float y, 
 
 SP_FN int lbs_wave_sample(const LbsParams *p,LbsWave w,LbV v,float u,float x,float y,
                                   float z,uint32_t seed,const float *nm,LbSample *o) {
+    LbsParams plain;
+    if (p->film_weight > 0 && p->transmission_weight <= 0 &&
+        (w.wave_weight > 0 || w.coat_wave_weight > 0)) {
+        plain = *p;
+        plain.film_weight = 0;
+        p = &plain;
+    }
     float t = lbs_wave_mix(p,w,v);
     if (!t) return lbs_sample(p,v,u,x,y,z,seed,nm,o);
     t = lbs_wave_pick(p,t);

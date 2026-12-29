@@ -31,6 +31,8 @@ SP_FN float spec_colour(const SpecSurface *s, int slot, float nm) {
 
 SP_FN void spec_lane_params(const SpecSurface *s, const float nm[3], LbParams *q) {
     lbs_lane_params(&s->lp, nm, q);
+    if (s->wave[0] > 0 || s->wave[3] > 0)
+        for (int i = 0; i < 3; ++i) q->film_nm[i] = 0;
     if (!s->any_var) return;
     int disp = lbs_dispersive(&s->lp);
     for (int slot = 0; slot < 4; ++slot) {

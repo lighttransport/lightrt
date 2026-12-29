@@ -7,12 +7,12 @@
 #include "../lightbsdf.h"
 
 /* Reflectance from the 2x2 matrix, both polarisations, in double. */
-static double matrix(double n1, double nf, double n3, double c1, double d, double nm) {
+static double matrix(double n1, double nf, double complex n3, double c1, double d, double nm) {
     double s2 = 1.0 - c1 * c1;
-    double complex c2 = csqrt(1.0 - n1 * n1 * s2 / (nf * nf));
-    double k3 = 1.0 - n1 * n1 * s2 / (n3 * n3);
-    if (k3 <= 0.0) return 1.0;
-    double c3 = sqrt(k3), r = 0.0;
+    double complex c2 = csqrt((nf - n1) * (nf + n1) + n1 * n1 * c1 * c1) / nf;
+    if (cimag(n3) == 0 && creal(n3) * creal(n3) <= n1 * n1 * s2) return 1.0;
+    double complex c3 = csqrt((n3 - n1) * (n3 + n1) + n1 * n1 * c1 * c1) / n3;
+    double r = 0.0;
     double complex delta = 2.0 * 3.14159265358979323846 * nf * d * c2 / nm;
     for (int pol = 0; pol < 2; ++pol) {
         double complex p1 = pol ? n1 / c1 : n1 * c1, p2 = pol ? nf / c2 : nf * c2, p3 = pol ? n3 / c3 : n3 * c3;
@@ -24,10 +24,79 @@ static double matrix(double n1, double nf, double n3, double c1, double d, doubl
     return r;
 }
 
+static float uniform(void) {
+    static uint32_t seed = 17;
+    seed = 1664525u * seed + 1013904223u;
+    return (seed >> 8) * 0x1p-24f;
+}
+
+static LbV direction(void) {
+    float z = 0.01f + 0.99f * uniform();
+    float phi = 6.2831853f * uniform(), t = sqrtf(1 - z * z);
+    return lb_v(t * cosf(phi), t * sinf(phi), z);
+}
+
+static int opaque(void) {
+    double power = 0, recovery = 0, cap = 0, reciprocal = 0;
+    for (int i = 0; i < 300000; ++i) {
+        float r = i % 10 ? uniform() : (i % 20 ? 1 : 0);
+        float c = i % 200 ? uniform() : 1e-4f;
+        float nf = i % 23 ? 1 + 2 * uniform() : 1;
+        float d = 2000 * uniform();
+        float nm = 380 + 400 * uniform();
+        float n, k;
+        lb_metal_index(r, &n, &k);
+        double complex index = n + I * (double)k;
+        double f0 = pow(cabs((index - 1) / (index + 1)), 2);
+        double got = lb_film_metal(n, k, c, nf, d, nm);
+        double ref = matrix(1, nf, index, c, d, nm);
+        double thick = lb_film_metal(n, k, c, nf, 100000, nm);
+        if (!(got >= 0 && got <= 1 && thick >= 0 && thick <= 1 && isfinite(ref) && isfinite(f0))) return 1;
+        power = fmax(power, fabs(got - ref));
+        recovery = fmax(recovery, fabs(f0 - fmin(r, .999)));
+
+        LbParams p = {0};
+        p.base_weight = 1;
+        p.specular_weight = uniform();
+        p.specular_ior = 1 + 2 * uniform();
+        p.specular_roughness = uniform();
+        p.base_metalness = i % 3 ? uniform() : 0;
+        p.coat_weight = uniform();
+        p.coat_ior = 1.5f;
+        p.film.weight = uniform();
+        p.film.ior = nf;
+        p.film.thickness = d;
+        for (int j = 0; j < 3; ++j) {
+            p.base_color[j] = r;
+            p.coat_color[j] = 1;
+            p.film_nm[j] = nm;
+        }
+        float bound = lb_schlick(lb_spec_f0(&p), c), fs = bound, fm = lb_schlick(r, c);
+        lb_film_opaque_f(&p, 0, c, &fs, &fm);
+        if (!(fs >= 0 && fs <= 1 && fm >= 0 && fm <= 1 && isfinite(bound))) return 1;
+        cap = fmax(cap, fs - bound);
+
+        LbV v = direction();
+        LbV x = direction();
+        float a[3], b[3];
+        LbState state;
+        lb_prepare(&p, v, &state);
+        lb_eval_terms_mode(&state, x, a, NULL, 1, 1);
+        lb_prepare(&p, x, &state);
+        lb_eval_terms_mode(&state, v, b, NULL, 1, 1);
+        double err = fabs(a[0] * v.z - b[0] * x.z) / (a[0] * v.z + 1e-3);
+        if (!isfinite(err)) return 1;
+        reciprocal = fmax(reciprocal, err);
+    }
+    printf("opaque film: matrix %.3g, F0 %.3g, cap excess %.3g, reciprocity %.3g\n",
+           power, recovery, cap, reciprocal);
+    return power > 2.5e-3 || recovery > 1e-5 || cap > 1e-6 || reciprocal > 1e-4;
+}
+
 int main(void) {
     const float eta[] = {1.0f, 1.0f / 1.5f, 1.5f, 1.0f / 2.4f, 2.4f}, nf[] = {1.0f, 1.2f, 1.4f, 2.0f};
     const float thickness[] = {10.0f, 100.0f, 320.0f, 500.0f, 1500.0f};
-    int fail = 0, n = 0;
+    int fail = opaque(), n = 0;
     double worst = 0.0;
     for (int e = 0; e < 5; ++e)
     for (int f = 0; f < 4; ++f)
