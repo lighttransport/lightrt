@@ -460,6 +460,15 @@ static int vk_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth, fl
         uint32_t alive = 0;
         ok = vk_cmd_end_submit(e, cb) && read_device(e, &b[B_ALIVE], &alive, sizeof alive);
         if (alive || !ok) continue;
+        if (light && (step & 1u) && kl.gather > 0.0f) { /* what the view points got, to their pixels */
+            cb = vk_cmd_begin(e);
+            ok = cb != VK_NULL_HANDLE;
+            if (!ok) break;
+            sp.mode = 8;
+            record(cb, shade, set_shade, &sp, sizeof sp, G, 1);
+            ok = vk_cmd_end_submit(e, cb);
+            if (!ok) break;
+        }
         if (!kh->k.caustics || !v->shade[1].valid) break;
         if (!light) {
             light = 1;

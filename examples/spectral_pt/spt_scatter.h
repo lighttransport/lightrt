@@ -41,32 +41,28 @@ SPT_FN float spt_ball_inside(float h, float r) {
 }
 /* The particle travels along dir, and its weight T is that of the flight to pos. */
 SPT_FN void spt_scatter_gather(const SptKScene *s, const SptPath *q, const float *T, uint32_t mat, const float *pos, const float *dir,
-                               uint32_t d1, float *xyz, float *bands) {
-    const float rmax = spt_uint_float(s->grid[0]), cell = 2.0f * rmax, g = s->mats[mat - 1u].g;
+                               uint32_t d1) {
+    const float cell = spt_grid_cell(s), g = s->mats[mat - 1u].g;
     const float scale = (float)s->spp / (s->perpix * (float)(s->w * s->h));
-    int32_t b[3], c[3], a[3];
-    if (!(rmax > 0.0f)) return;
-    for (int k = 0; k < 3; k++) b[k] = (int32_t)floorf(pos[k] / cell - 0.5f);
-    for (int n = 0; n < 8; n++) {
-        for (int k = 0; k < 3; k++) c[k] = b[k] + (n >> k & 1);
-        for (uint32_t i = s->grid[spt_grid_slot(s, c)]; i != SPT_NO_HIT; i = s->views[i].next) {
-            const SptView *v = &s->views[i];
+    int32_t c[3];
+    if (!(cell > 0.0f)) return;
+    for (int n = 0; n < SPT_GRID_CELLS; n++) {
+        for (uint32_t i = spt_grid_first(s, pos, cell, n, c); i != SPT_NO_HIT; i = s->views[i].next) {
+            SptView *v = &s->views[i];
             float d[3], L[SPT_NLAMBDA];
-            for (int k = 0; k < 3; k++) { d[k] = pos[k] - v->p[k]; a[k] = (int32_t)floorf(v->p[k] / cell); }
-            if (!(v->info & SPT_VIEW_INSIDE) || v->ng[0] != (float)mat || !(spt_dot(d, d) < v->r * v->r)) continue;
-            if (a[0] != c[0] || a[1] != c[1] || a[2] != c[2] || SPT_VIEW_DEPTH(v->info) + d1 >= s->max_depth) continue;
+            for (int k = 0; k < 3; k++) d[k] = pos[k] - v->p[k];
+            if (!(spt_dot(d, d) < v->r * v->r) || !(v->info & SPT_VIEW_INSIDE) || v->ng[0] != (float)mat) continue;
+            if (!spt_grid_in(v, cell, c) || SPT_VIEW_DEPTH(v->info) + d1 >= s->max_depth) continue;
             const float e = 1.0f + g * g + 2.0f * g * spt_dot(dir, v->dir);
             const float phase = (1.0f - g * g) / (4.0f * SPT_PI * e * sqrtf(e));
             const float w = scale * phase / (4.0f / 3.0f * SPT_PI * v->r * v->r * v->r) / ((v->info & 1u) && q->mono ? 3.0f : 1.0f);
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = j < 3 ? T[j] * v->T[j] * w : 0.0f;
-            spt_splat(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, q->lam, L);
-            spt_aim_learn(s, q, L);
+            spt_view_add(s, q, v, L);
         }
     }
 }
 
-SPT_FN void spt_k_scatter(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays, SptHit *hits, SptRay *srays, SptShadow *S,
-                          float *xyz, float *bands) {
+SPT_FN void spt_k_scatter(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays, SptHit *hits, SptRay *srays, SptShadow *S) {
     SptPath *p = &P[i];
     SptHit *h = &hits[i];
     SptRay *r = &rays[i];
@@ -116,7 +112,7 @@ SPT_FN void spt_k_scatter(const SptKScene *s, uint32_t i, SptPath *P, SptRay *ra
     if (light && d && gather) { /* its weight has the coefficient that the view point has too */
         float T[3];
         for (int j = 0; j < 3; j++) T[j] = ss[j] > 0.0f ? p->T[j] / ss[j] : 0.0f;
-        spt_scatter_gather(s, p, T, mat, pos, r->dir, d + 1u, xyz, bands);
+        spt_scatter_gather(s, p, T, mat, pos, r->dir, d + 1u);
     }
     h->prim_id = SPT_VOL_HIT;
     S[i].valid = 0u;

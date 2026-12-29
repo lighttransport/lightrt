@@ -759,6 +759,37 @@ _Static_assert(sizeof(SptRay) == sizeof(lrt_ray), "SptRay must match lrt_ray");
 _Static_assert(sizeof(SptHit) == sizeof(lrt_hit), "SptHit must match lrt_hit");
 _Static_assert(sizeof(SptMatK) == 96, "SptMatK is 24 words: vk/spt_shade.comp mats(i) stride");
 
+/* Puts the views in the order of the grid's lists, so that a search reads memory in a row. */
+static void host_views_pack(SptKScene *k, SptView **spare) {
+    enum { PART = 1024 };
+    const long parts = (long)((k->gridn + PART - 1u) / PART);
+    uint32_t *at = (uint32_t *)calloc((size_t)parts + 1u, sizeof *at);
+    SptView *from = k->views, *to = *spare;
+    if (!at) return; /* only slower */
+#pragma omp parallel for schedule(static)
+    for (long q = 0; q < parts; q++)
+        for (uint32_t c = (uint32_t)q * PART; c < k->gridn && c < (uint32_t)(q + 1) * PART; c++)
+            for (uint32_t i = k->grid[1u + c]; i != SPT_NO_HIT; i = from[i].next) at[q + 1]++;
+    for (long q = 0; q < parts; q++) at[q + 1] += at[q];
+#pragma omp parallel for schedule(static)
+    for (long q = 0; q < parts; q++) {
+        uint32_t n = at[q];
+        for (uint32_t c = (uint32_t)q * PART; c < k->gridn && c < (uint32_t)(q + 1) * PART; c++) {
+            uint32_t i = k->grid[1u + c];
+            if (i != SPT_NO_HIT) k->grid[1u + c] = n;
+            for (; i != SPT_NO_HIT; n++) {
+                to[n] = from[i];
+                i = from[i].next;
+                if (i != SPT_NO_HIT) to[n].next = n + 1u;
+            }
+        }
+    }
+    for (uint32_t n = at[parts]; n < k->w * k->h; n++) to[n].info = 0u; /* the rest are none */
+    free(at);
+    k->views = to;
+    *spare = from;
+}
+
 static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
                        float *xyz, float *bands, int32_t *prim_mat) {
     SptTracer *tr = ((HostRenderer *)rr)->tr;
@@ -789,7 +820,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         }
         if (kk.scatter) {
 #pragma omp parallel for schedule(dynamic, 1024)
-            for (long i = 0; i < (long)N; i++) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
+            for (long i = 0; i < (long)N; i++) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
         }
         if (kk.prog) {
 #pragma omp parallel for schedule(dynamic, 1024)
@@ -813,6 +844,7 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         for (long i = 0; i < (long)N; i++)
             alive += spt_k_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
     }
+    SptView *spare = NULL;
     if (ok && kk.caustics) { /* spt_light.h */
         kk.cone_px = 0.0f; /* a particle has no footprint */
         spt_light_iteration(&kk, 0u);
@@ -821,7 +853,8 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         if (ok && kk.gather > 0.0f) {
             kk.views = (SptView *)malloc((size_t)N * sizeof(SptView));
             kk.grid = (uint32_t *)malloc(((size_t)kk.gridn + 1u) * sizeof(uint32_t));
-            ok = kk.views && kk.grid;
+            spare = (SptView *)malloc((size_t)N * sizeof(SptView));
+            ok = kk.views && kk.grid && spare;
         }
     }
     /* each iteration: view paths, if any, then particles */
@@ -837,9 +870,9 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         tr->closest(tr, (const lrt_ray *)rays, (lrt_hit *)hits, N);
 #pragma omp parallel for schedule(dynamic, 1024)
         for (long i = 0; i < (long)N; i++) {
-            if (kk.scatter) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
+            if (kk.scatter) spt_k_scatter(&kk, (uint32_t)i, P, rays, hits, srays, S);
             if (kk.prog && hits[i].prim_id != SPT_VOL_HIT) spt_k_graph(&kk, (uint32_t)i, P, rays, hits);
-            spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S, xyz, bands);
+            spt_k_light_shade(&kk, (uint32_t)i, P, rays, hits, srays, S);
         }
         tr->occluded(tr, (const lrt_ray *)srays, occ, N);
         alive = 0;
@@ -847,12 +880,18 @@ static int host_render(SptRenderer *rr, const SptKHost *kh, int spp, int depth,
         for (long i = 0; i < (long)N; i++)
             alive += spt_k_light_resolve(&kk, (uint32_t)i, P, rays, S, occ[i], xyz, bands);
       }
-      if (step & 1u) continue;
+      if (step & 1u) {
+          if (!(kk.gather > 0.0f)) continue;
+#pragma omp parallel for
+          for (long i = 0; i < (long)N; i++) spt_k_view_flush(&kk, (uint32_t)i, xyz, bands);
+          continue;
+      }
 #pragma omp parallel for
       for (long i = 0; i < (long)N; i++) spt_k_view_insert(&kk, (uint32_t)i);
+      host_views_pack(&kk, &spare);
     }
     if (ok && kk.glass && kk.rec) spt_med_notes(kk.rec + (size_t)N * SPT_GR_N, N, rr->notes);
-    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(kk.grid); free(kk.aim);
+    free(P); free(S); free(rays); free(srays); free(hits); free(occ); free(kk.rec); free(kk.views); free(spare); free(kk.grid); free(kk.aim);
     return ok;
 }
 

@@ -27,6 +27,15 @@ const uint LIGHT_PASS = 0x80000000u, VIEW_VALID = 0x80000000u, VIEW_INSIDE = 0x4
 uint view_depth(uint info) { return (info & 0x3FFFFFFFu) >> 1; }
 uint grid_slot(ivec3 c) { return 1u + (hash4(uint(c.x), uint(c.y), uint(c.z), 0u) & (pc.gridn - 1u)); }
 
+const int GRID_SIDE = 3; // SPT_GRID_SIDE
+float grid_cell() { return 2.0 / float(GRID_SIDE - 1) * uintBitsToFloat(grid[0]); }
+uint grid_first(vec3 p, float cell, int n, out ivec3 c) {
+    const float rmax = uintBitsToFloat(grid[0]);
+    c = ivec3(floor(p / cell - 0.5 * float(GRID_SIDE - 1))) + ivec3(n, n / GRID_SIDE, n / (GRID_SIDE * GRID_SIDE)) % GRID_SIDE;
+    const vec3 a = vec3(c) * cell - p, d = max(max(a, -a - cell), 0.0);
+    return dot(d, d) < 1.001 * rmax * rmax ? grid[grid_slot(c)] : NO_HIT;
+}
+
 // where particles start, learned (spt_k_aim_build): the sums and the table follow the grid
 void aim_learn(uint cell, vec3 L) {
     const uint a = 1u + pc.gridn + cell;
@@ -36,7 +45,23 @@ void aim_learn(uint cell, vec3 L) {
     while ((seen = atomicCompSwap(grid[a], old, floatBitsToUint(uintBitsToFloat(old) + sum))) != old) old = seen;
 }
 
+void view_add(uint i, uint cell, vec3 L) { // spt_view_add
+    for (uint k = 0u; k < 3u; k++) {
+        if (!(L[k] > 0.0)) continue;
+        uint old = views[i].sum[k], seen;
+        while ((seen = atomicCompSwap(views[i].sum[k], old, floatBitsToUint(uintBitsToFloat(old) + L[k]))) != old) old = seen;
+    }
+    aim_learn(cell, L);
+}
+
 #ifndef SPT_LB
+void view_flush(uint i) {
+    if (views[i].info == 0u) return;
+    const vec3 x = pc.hero + vec3(0.0, 1.0, 2.0) / 3.0;
+    splat(i, LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)).xyzx,
+          vec4(uintBitsToFloat(views[i].sum[0]), uintBitsToFloat(views[i].sum[1]), uintBitsToFloat(views[i].sum[2]), 0.0));
+}
+
 const float AIM_KEEP = 0.25; // SPT_AIM_KEEP
 #define AIM_CELLS ((pc.aim & 0xFFFFu) * (pc.aim & 0xFFFFu))
 float sun_share() { return HAS_SUN != 0u ? P_SUN / (P_SUN + P_LIGHT) : 0.0; }
@@ -74,6 +99,7 @@ void view_start(uint i) {
     if (i < pc.gridn) grid[1u + i] = NO_HIT;
     if (i == 0u) grid[0] = 0u;
     views[i].info = 0u;
+    for (uint k = 0u; k < 3u; k++) views[i].sum[k] = 0u;
     S[i].valid = 0u;
     P[i].sample_ = 0x40000000u | pc.iter; // SPT_VIEW_PASS
     start_path(i);
@@ -89,7 +115,7 @@ void view_start(uint i) {
 
 void view_insert(uint i) {
     if (views[i].info == 0u) return;
-    views[i].next = atomicExchange(grid[grid_slot(ivec3(floor(views[i].p / (2.0 * uintBitsToFloat(grid[0])))))], i);
+    views[i].next = atomicExchange(grid[grid_slot(ivec3(floor(views[i].p / grid_cell())))], i);
 }
 
 uint cdf_find(uint at, uint n, float u) {
@@ -270,23 +296,23 @@ float light_camera() { // spt_light_camera
 }
 
 void light_gather(uint cell_, vec4 T, vec3 p, vec3 ng, vec3 wi, uint d1, float scale) {
-    const float rmax = uintBitsToFloat(grid[0]), cell = 2.0 * rmax;
-    if (!(rmax > 0.0)) return;
-    const ivec3 b = ivec3(floor(p / cell - 0.5));
-    for (int n = 0; n < 8; n++) {
-        const ivec3 c = b + ivec3(n & 1, n >> 1 & 1, n >> 2);
-        for (uint i = grid[grid_slot(c)]; i != NO_HIT; i = views[i].next) {
-            const uint info = views[i].info;
-            const vec3 vp = views[i].p, vn = views[i].ng, d = p - vp;
+    const float cell = grid_cell();
+    if (!(cell > 0.0)) return;
+    ivec3 c;
+    for (int n = 0; n < GRID_SIDE * GRID_SIDE * GRID_SIDE; n++) {
+        for (uint i = grid_first(p, cell, n, c); i != NO_HIT; i = views[i].next) {
+            const vec3 vp = views[i].p, d = p - vp;
             const float r = views[i].r;
             vec4 f;
-            if (!(dot(d, d) < r * r) || !(abs(dot(d, vn)) < 0.2 * r) || !(dot(ng, vn) > 0.9)) continue;
+            if (!(dot(d, d) < r * r)) continue;
+            const uint info = views[i].info;
+            const vec3 vn = views[i].ng;
+            if (!(abs(dot(d, vn)) < 0.2 * r) || !(dot(ng, vn) > 0.9)) continue;
             if (ivec3(floor(vp / cell)) != c) continue;
             if ((info & VIEW_INSIDE) != 0u || view_depth(info) + d1 >= pc.max_depth || !light_eval(views[i].dir, wi, 0, f)) continue;
             const float w = scale / (PI * r * r) / ((info & 1u) != 0u && h_mono ? 3.0 : 1.0);
             const vec3 L = T.xyz * views[i].T * f.xyz * w;
-            splat(i, h_lam, vec4(L, 0.0));
-            aim_learn(cell_, L);
+            view_add(i, cell_, L);
         }
     }
 }
@@ -400,7 +426,7 @@ void light_shade(uint i) {
         if (depth != 0u) T.xyz /= here ? end : 1.0 - end;
         if (here) {
             const float r = pc.gather * P[i].sigma.w;
-            views[i] = View(sp.p, r, -wi, 0u, T.xyz * light_camera(), VIEW_VALID | depth << 1 | P[i].mono, sp.ng, 0.0);
+            views[i] = View(sp.p, r, sp.ng, 0u, -wi, VIEW_VALID | depth << 1 | P[i].mono, T.xyz * light_camera(), i, uint[3](0u, 0u, 0u), 0u);
             atomicMax(grid[0], floatBitsToUint(r));
             return;
         }

@@ -434,6 +434,8 @@ is the radius of that disc at K = 16; it shrinks with K^(-1/6). This part, and o
 this, is slightly blurred, and dimmer along edges, where the disc hangs over; what the
 camera sees directly stays sharp and unbiased. `--caustic-blur 0` turns it off: then
 such caustics, and light from mirrors, stay with the camera and are noisy.
+All particles of an iteration share three wavelengths, so each disc keeps three sums and
+adds them to its pixel once, at the end.
 
 Particles learn where to start: those of the first iterations show which lamps' and
 casters' parts reach the image, and three quarters of the later ones start there, with

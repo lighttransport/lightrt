@@ -107,12 +107,15 @@ typedef struct SptPath {
 
 /* spt_light.h: where a pixel's view path ended, for particles that land within r */
 typedef struct SptView {
-    float p[3], r, dir[3];
+    float p[3], r; /* these first: a search reads them of many that are too far away */
+    float ng[3];
     uint32_t next; /* in its cell of the grid */
+    float dir[3];
+    uint32_t info; /* 0: none, else 2^31 | SPT_VIEW_INSIDE | vertices before it << 1 | mono */
     float T[3];
-    uint32_t info; /* 0: none, else 2^31 | vertices before it << 1 | mono */
-    float ng[3], pad;
-} SptView; /* 16 words */
+    uint32_t pixel;
+    float sum[3], pad; /* light so far at lanes 0-2, which all particles of an iteration share */
+} SptView; /* 20 words */
 
 typedef struct SptShadow {
     float L[SPT_NLAMBDA];

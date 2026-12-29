@@ -244,6 +244,8 @@ SPT_FN void spt_k_view_start(const SptKScene *s, uint32_t i, SptPath *P, SptRay 
     if (i < s->gridn) s->grid[1u + i] = SPT_NO_HIT;
     if (i == 0u) s->grid[0] = 0u;
     s->views[i].info = 0u;
+    s->views[i].pixel = i;
+    s->views[i].sum[0] = s->views[i].sum[1] = s->views[i].sum[2] = 0.0f;
     S[i].valid = 0u;
     p->sample = SPT_VIEW_PASS | s->iter;
     spt_start_path(s, i, p, &rays[i]);
@@ -260,11 +262,38 @@ SPT_FN void spt_k_view_start(const SptKScene *s, uint32_t i, SptPath *P, SptRay 
 SPT_FN uint32_t spt_grid_slot(const SptKScene *s, const int32_t *c) {
     return 1u + (spt_hash4((uint32_t)c[0], (uint32_t)c[1], (uint32_t)c[2], 0u) & (s->gridn - 1u));
 }
-/* After all view paths: cells are twice as wide as the largest radius, so a particle searches eight. */
+/* A particle searches SPT_GRID_SIDE cells each way: with 2 a cell is twice as wide as the largest radius,
+ * with 3 as wide. More of them hold fewer views that are too far away, which pays on a GPU. */
+#ifndef SPT_GRID_SIDE
+#ifdef __CUDA_ARCH__
+#define SPT_GRID_SIDE 3
+#else
+#define SPT_GRID_SIDE 2
+#endif
+#endif
+#define SPT_GRID_CELLS (SPT_GRID_SIDE * SPT_GRID_SIDE * SPT_GRID_SIDE)
+SPT_FN float spt_grid_cell(const SptKScene *s) { return 2.0f / (float)(SPT_GRID_SIDE - 1) * spt_uint_float(s->grid[0]); }
+/* The n-th cell c around p and its first view; none if the cell is farther than the largest radius. */
+SPT_FN uint32_t spt_grid_first(const SptKScene *s, const float *p, float cell, int n, int32_t *c) {
+    const float rmax = spt_uint_float(s->grid[0]);
+    float d2 = 0.0f;
+    for (int k = 0; k < 3; k++, n /= SPT_GRID_SIDE) {
+        c[k] = (int32_t)floorf(p[k] / cell - 0.5f * (float)(SPT_GRID_SIDE - 1)) + n % SPT_GRID_SIDE;
+        const float a = (float)c[k] * cell - p[k], d = fmaxf(fmaxf(a, -a - cell), 0.0f);
+        d2 += d * d;
+    }
+    return d2 < 1.001f * rmax * rmax ? s->grid[spt_grid_slot(s, c)] : SPT_NO_HIT;
+}
+/* Is a view in cell c, or in another with the same slot? */
+SPT_FN int spt_grid_in(const SptView *v, float cell, const int32_t *c) {
+    for (int k = 0; k < 3; k++) if ((int32_t)floorf(v->p[k] / cell) != c[k]) return 0;
+    return 1;
+}
+/* After all view paths. */
 SPT_FN void spt_k_view_insert(const SptKScene *s, uint32_t i) {
     SptView *v = &s->views[i];
     if (!v->info) return;
-    const float cell = 2.0f * spt_uint_float(s->grid[0]);
+    const float cell = spt_grid_cell(s);
     int32_t c[3];
     for (int k = 0; k < 3; k++) c[k] = (int32_t)floorf(v->p[k] / cell);
     v->next = spt_swap(&s->grid[spt_grid_slot(s, c)], i);
@@ -330,34 +359,49 @@ SPT_FN int spt_light_eval(const SptKScene *s, const SptPath *p, const SptLHit *h
     return pdf > 0.0f;
 }
 
+/* A particle's light for a view point. */
+SPT_FN void spt_view_add(const SptKScene *s, const SptPath *q, SptView *v, const float *L) {
+    for (int j = 0; j < 3; j++) if (L[j] > 0.0f) spt_splat_add(&v->sum[j], L[j]);
+    spt_aim_learn(s, q, L);
+}
+/* After the particles of an iteration: what the view point got is its pixel's. */
+SPT_FN void spt_k_view_flush(const SptKScene *s, uint32_t i, float *xyz, float *bands) {
+    const SptView *v = &s->views[i];
+    float lam[SPT_NLAMBDA], L[SPT_NLAMBDA];
+    if (!v->info) return;
+    for (int j = 0; j < SPT_NLAMBDA; j++) {
+        const float x = s->hero + (float)(j % 3) / 3.0f; /* as spt_k_view_start */
+        lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+        L[j] = j < 3 ? v->sum[j] : 0.0f;
+    }
+    spt_splat(s->cmf, xyz + v->pixel * 3u, bands + v->pixel * (uint32_t)SPT_NBANDS, lam, L);
+}
+
 /* Light of a particle from wi at p, d1 vertices from its lamp, for the view points around it; scale: for its power. */
 SPT_FN void spt_light_gather(const SptKScene *s, const SptPath *q, const SptLHit *h, const float *p, const float *ng,
-                             const float *wi, uint32_t d1, float scale, float *xyz, float *bands) {
-    const float rmax = spt_uint_float(s->grid[0]), cell = 2.0f * rmax;
-    if (!(rmax > 0.0f)) return;
-    int32_t b[3], c[3], a[3];
-    for (int k = 0; k < 3; k++) b[k] = (int32_t)floorf(p[k] / cell - 0.5f);
-    for (int n = 0; n < 8; n++) {
-        for (int k = 0; k < 3; k++) c[k] = b[k] + (n >> k & 1);
-        for (uint32_t i = s->grid[spt_grid_slot(s, c)]; i != SPT_NO_HIT; i = s->views[i].next) {
-            const SptView *v = &s->views[i];
+                             const float *wi, uint32_t d1, float scale) {
+    const float cell = spt_grid_cell(s);
+    int32_t c[3];
+    if (!(cell > 0.0f)) return;
+    for (int n = 0; n < SPT_GRID_CELLS; n++) {
+        for (uint32_t i = spt_grid_first(s, p, cell, n, c); i != SPT_NO_HIT; i = s->views[i].next) {
+            SptView *v = &s->views[i];
             float d[3], f[SPT_NLAMBDA], L[SPT_NLAMBDA];
-            for (int k = 0; k < 3; k++) { d[k] = p[k] - v->p[k]; a[k] = (int32_t)floorf(v->p[k] / cell); }
+            for (int k = 0; k < 3; k++) d[k] = p[k] - v->p[k];
             if (!(spt_dot(d, d) < v->r * v->r) || !(fabsf(spt_dot(d, v->ng)) < 0.2f * v->r) || !(spt_dot(ng, v->ng) > 0.9f)) continue;
-            if (a[0] != c[0] || a[1] != c[1] || a[2] != c[2]) continue; /* another cell with the same slot */
+            if (!spt_grid_in(v, cell, c)) continue;
             if ((v->info & SPT_VIEW_INSIDE) || SPT_VIEW_DEPTH(v->info) + d1 >= s->max_depth || !spt_light_eval(s, q, h, v->dir, wi, 0, f)) continue;
             /* lane 0 stands for all three once, though both paths were cut to it */
             const float w = scale / (SPT_PI * v->r * v->r) / ((v->info & 1u) && q->mono ? 3.0f : 1.0f);
             for (int j = 0; j < SPT_NLAMBDA; j++) L[j] = j < 3 ? q->T[j] * v->T[j] * f[j] * w : 0.0f;
-            spt_splat(s->cmf, xyz + i * 3u, bands + i * (uint32_t)SPT_NBANDS, q->lam, L);
-            spt_aim_learn(s, q, L);
+            spt_view_add(s, q, v, L);
         }
     }
 }
 
 /* One vertex of a particle, or of a view path. */
 SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay *rays, const SptHit *hits,
-                              SptRay *srays, SptShadow *S, float *xyz, float *bands) {
+                              SptRay *srays, SptShadow *S) {
     SptPath *p = &P[i];
     SptShadow *sh = &S[i];
     SptRay *r = &rays[i], *sr = &srays[i];
@@ -453,7 +497,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
             for (int j = 0; j < 3; j++) p->T[j] *= h.g[SPT_GR_SCALE + j] * h.g[SPT_GR_SCALES];
     }
     if (!view && !spec && depth && s->gather > 0.0f)
-        spt_light_gather(s, p, &h, sp.p, sp.ng, wi, d1, (float)s->spp / (s->perpix * (float)(s->w * s->h) * cg), xyz, bands);
+        spt_light_gather(s, p, &h, sp.p, sp.ng, wi, d1, (float)s->spp / (s->perpix * (float)(s->w * s->h) * cg));
     if (!view && !spec && depth && d1 < s->max_depth) { /* a camera path of d1 vertices would need one more to see the lamp */
         float e[3];
         for (int c = 0; c < 3; c++) e[c] = s->cam.eye[c] - sp.p[c];

@@ -97,7 +97,7 @@ layout(std430, binding = 9) buffer Bands { float bands[]; };
 layout(std430, binding = 10) buffer PrimMat { int prim_mat[]; };
 layout(std430, binding = 11) buffer Count { uint count_alive; };
 
-struct View { vec3 p; float r; vec3 dir; uint next; vec3 T; uint info; vec3 ng; float pad; }; // SptView
+struct View { vec3 p; float r; vec3 ng; uint next; vec3 dir; uint info; vec3 T; uint pixel; uint sum[3]; uint pad; }; // SptView; sum: bits
 layout(std430, binding = 13) buffer Views { View views[]; };
 layout(std430, binding = 14) buffer Grid { uint grid[]; };
 
@@ -1482,24 +1482,23 @@ float ball_inside(float h, float r) {
     return 0.25 * (2.0 + x * (3.0 - x * x));
 }
 void scatter_gather(uint i, vec3 T, uint m, vec3 pos, vec3 dir, uint d1) {
-    const float rmax = uintBitsToFloat(grid[0]), cell = 2.0 * rmax, g = matf((m - 1u) * 24u + 12u);
+    const float cell = grid_cell(), g = matf((m - 1u) * 24u + 12u);
     const float scale = float(pc.spp) / (pc.perpix * float(pc.w * pc.h));
-    if (!(rmax > 0.0)) return;
-    const ivec3 b = ivec3(floor(pos / cell - 0.5));
-    for (int n = 0; n < 8; n++) {
-        const ivec3 c = b + ivec3(n & 1, n >> 1 & 1, n >> 2);
-        for (uint q = grid[grid_slot(c)]; q != NO_HIT; q = views[q].next) {
-            const uint info = views[q].info;
+    if (!(cell > 0.0)) return;
+    ivec3 c;
+    for (int n = 0; n < GRID_SIDE * GRID_SIDE * GRID_SIDE; n++) {
+        for (uint q = grid_first(pos, cell, n, c); q != NO_HIT; q = views[q].next) {
             const vec3 vp = views[q].p, d = pos - vp;
             const float r = views[q].r;
-            if ((info & VIEW_INSIDE) == 0u || views[q].ng.x != float(m) || !(dot(d, d) < r * r)) continue;
+            if (!(dot(d, d) < r * r)) continue;
+            const uint info = views[q].info;
+            if ((info & VIEW_INSIDE) == 0u || views[q].ng.x != float(m)) continue;
             if (ivec3(floor(vp / cell)) != c || view_depth(info) + d1 >= pc.max_depth) continue;
             const float e = 1.0 + g * g + 2.0 * g * dot(dir, views[q].dir);
             const float phase = (1.0 - g * g) / (4.0 * PI * e * sqrt(e));
             const float w = scale * phase / (4.0 / 3.0 * PI * r * r * r) / ((info & 1u) != 0u && P[i].mono != 0u ? 3.0 : 1.0);
             const vec3 L = T * views[q].T * w;
-            splat(q, P[i].lam, vec4(L, 0.0));
-            aim_learn(uint(P[i].sigma.w), L);
+            view_add(q, uint(P[i].sigma.w), L);
         }
     }
 }
@@ -1594,6 +1593,7 @@ void main() {
     }
     else if (pc.mode == 4u) view_start(i);
     else if (pc.mode == 5u) view_insert(i);
+    else if (pc.mode == 8u) view_flush(i);
     else if (pc.mode == 6u) { if (i == 0u) aim_build(); }
     else if (pc.mode == 1u) light_shade(i);
     else light_resolve(i);
