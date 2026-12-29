@@ -9,6 +9,8 @@
 #extension GL_GOOGLE_include_directive : require
 #ifdef SPT_LB
 #extension GL_EXT_control_flow_attributes : require
+#define LB_OPAQUE_FILM
+layout(constant_id = 3) const uint FILMS = 0u;
 #include "../../../vk/shaders/lightbsdf.glsl"
 #include "../../../vk/shaders/lightbsdf_spectral.glsl"
 #include "../../../vk/shaders/lightbsdf_wave.glsl"
@@ -538,10 +540,11 @@ Lb lb_init(uint mb, bool one_wl, vec3 kd3, vec3 lam3, vec3 ns, vec3 dir, uint tr
     b.p.thin_walled = false; b.p.compensate = false;
     b.p.fluor_yield = 0.0; b.p.ex_lo = z; b.p.ex_hi = z; b.p.em_lo = z; b.p.em_hi = z;
     b.p.skin = LbsSkin(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); b.p.fluor_norm = 0.0;
-    b.p.film_weight = film_glass(mb) ? lbf(31u) : 0.0; b.p.film_ior = lbf(32u); b.p.film_thickness = lbf(33u);
+    b.p.film_weight = FILMS != 0u || film_glass(mb) ? lbf(31u) : 0.0; b.p.film_ior = lbf(32u); b.p.film_thickness = lbf(33u);
     b.w = LbsWave(lbf(19u), lbf(20u), lbf(21u), lbf(22u), lbf(23u), lbf(24u), lbf(25u), lbf(26u), lbf(27u), lbf(29u), lbf(30u));
     b.nm = lam3; b.ns = ns;
     b.q = lbs_lane_params(b.p, lam3);
+    if (lbf(19u) > 0.0 || lbf(22u) > 0.0) b.q.film_nm = vec3(0.0);
     b.q.base_color = kd3;
     if (HAS_REC) {
         vec3 cc = rec3(SPT_GR_COATC), sc = rec3(SPT_GR_SSC);

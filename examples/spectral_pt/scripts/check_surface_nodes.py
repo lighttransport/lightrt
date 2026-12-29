@@ -183,7 +183,7 @@ def main():
     bare = render("film_disabled", pbr(*metal), spp=64)
     delta, _ = compare(blocks(bare, 1), blocks(film_image, 1))
     print(f"    film against bare metal: rel RMSE {delta:.3%}")
-    ok &= (delta == 0 if a.backend == "vk" else delta > .01)
+    ok &= delta > .01
 
     ramp = ('<texcoord name="st" type="vector2"/><dotproduct name="tk" type="float">' + N("in1", "vector2", "st") + V("in2", "vector2", "26000, 1500") +
             '</dotproduct><blackbody name="bb" type="color3">' + N("temperature", "float", "tk") + '</blackbody>')

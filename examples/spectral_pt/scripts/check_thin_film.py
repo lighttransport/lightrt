@@ -18,7 +18,7 @@ import pathlib
 import subprocess
 import sys
 
-from spectral_exr import read
+from spectral_exr import blocks, compare, read
 
 WALL, FILM, NM = 1.5, 1.4, 450.0
 
@@ -50,12 +50,9 @@ def render(a, name, mesh, mtl, fov, spp):
     (d / f"{name}.obj").write_text(f"mtllib {name}.mtl\n" + mesh)
     (d / "s.cam").write_text(f"eye 0 0 4\ntarget 0 0 0\nup 0 1 0\nfov {fov}\n")
     (d / "s.env").write_text("env_constant 380 400 1 1\n")
-    result = subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / "s.cam"), "--env", str(d / "s.env"),
+    subprocess.run([str(a.bin), str(d / f"{name}.obj"), "--cam", str(d / "s.cam"), "--env", str(d / "s.env"),
                     "--w", "64", "--h", "64", "--spp", str(spp), "--depth", "32", "--backend", a.backend,
                     "--out", str(d / name)], check=True, capture_output=True)
-    if a.backend == "vk" and name == "vk_opaque":
-        if b"Vulkan ignores the opaque thin film" not in result.stderr:
-            raise RuntimeError("missing warning for unsupported opaque film")
     w, h, rows = read(d / f"{name}.exr")
     return [sum(sum(r[j]) for r in rows) / (w * h) for j in range(len(rows[0]))]
 
@@ -146,15 +143,6 @@ def main():
         worst = max(worst, abs(sum(got[g:g + 10]) / sum(sky[g:g + 10]) / want - 1))
     print(f"    flat     reflectance: worst of 8 bands {100 * worst:.3f} % (limit 1 %)")
     good &= worst < 0.01
-    if a.backend == "vk":
-        metal = "newmtl m\nKd 0.55 0.55 0.55\nlb_metalness 1\nlb_roughness 0.2\n"
-        plate = quad("m", 0, 1)
-        reference = render(a, "vk_bare", plate, metal, 5, 16)
-        ignored = render(a, "vk_opaque", plate, metal + "lb_thin_film_thickness 250\n", 5, 16)
-        good &= reference == ignored
-        print("Vulkan opaque film warning and fallback:", "passed" if reference == ignored else "FAILED")
-        return 0 if good else 1
-
     # opaque: the material's film against the exact stack, and no light gained
     plate = quad("m", 0, 1)
     for name, base, nf, d, mtl in (
@@ -174,6 +162,18 @@ def main():
         ratio = sum(got) / sum(sky)
         print(f"    {name:12s} furnace: {100 * ratio:.2f} % of the sky (limit 100.1 %)")
         good &= 0.5 < ratio < 1.001
+
+    # A single image exercises oblique incidence, the partial dielectric
+    # budget, the tinted metal and the coat. Compare individual spectral pixels.
+    if a.backend != "cpu":
+        mtl = ("newmtl m\nKd 0.7 0.3 0.1\nlb_roughness 0.35\nlb_metalness 0.45\n"
+               "lb_coat 0.3\nlb_thin_film_weight 0.6\nlb_thin_film_ior 2.3\nlb_thin_film_thickness 530\n")
+        backend = a.backend
+        for a.backend in ("cpu", backend):
+            render(a, "mixed_" + a.backend, sphere(), mtl, 35, 64)
+        error, mean = compare(blocks(a.out / f"mixed_{backend}.exr", 1), blocks(a.out / "mixed_cpu.exr", 1))
+        print(f"    mixed {backend} versus cpu: relative RMS {error:.3%}, mean {mean:+.3%}")
+        good &= error < .01 and abs(mean) < .001
 
     print("check_thin_film:", "passed" if good else "FAILED")
     return 0 if good else 1

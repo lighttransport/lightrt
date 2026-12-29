@@ -17,6 +17,9 @@ struct LbParams {
   bool thin_walled;
   bool compensate; // multiple scattering in thick glass
   LbFilm film;
+#ifdef LB_OPAQUE_FILM
+  vec3 film_nm;
+#endif
   float outer_ior; // 0 = air     // on the glass interface only
 };
 
@@ -44,13 +47,32 @@ float lb_albedo_upper(float a, float f0, float mu) {
 
 struct LbWeights { vec3 coat_through; float spec_through, white_through; vec3 diffuse, metal_comp; };
 
+#ifdef LB_OPAQUE_FILM
+float lb_film_f0(float f0, float nf) {
+  float t = sqrt(f0), n = (1.0+t)/(1.0-t);
+  nf = max(1.0,nf);
+  float a = (1.0-nf)/(1.0+nf), b = (nf-n)/(nf+n);
+  float x = (a+b)/(1.0+a*b), y = (a-b)/(1.0-a*b);
+  float e = max(x*x,y*y);
+  return e + 0.02*(1.0-e);
+}
+#endif
+float lb_spec_f0(LbParams p) {
+  float f0 = lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior);
+#ifdef LB_OPAQUE_FILM
+  if (FILMS != 0u && p.film.weight > 0.0 && p.film.thickness > 0.0 && p.film_nm.x > 0.0)
+    return f0 + lb_clamp01(p.film.weight) * (lb_film_f0(f0,p.film.ior) - f0);
+#endif
+  return f0;
+}
+
 LbWeights lb_weights(LbParams p, float mu) {
   LbWeights w;
   float a = lb_alpha(p.specular_roughness), cw = lb_clamp01(p.coat_weight);
   float m = lb_clamp01(p.metalness), tw = lb_clamp01(p.transmission_weight);
   float ss = lb_clamp01(p.subsurface_weight);
   float coat_pass = max(0.0, 1.0 - cw * lb_albedo_upper(lb_alpha(p.coat_roughness), lb_f0(p.coat_ior), mu));
-  w.spec_through = max(0.0, 1.0 - lb_albedo_upper(a, lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior), mu));
+  w.spec_through = max(0.0, 1.0 - lb_albedo_upper(a, lb_spec_f0(p), mu));
   w.white_through = max(0.0, 1.0 - lb_white_upper(a, mu));
   vec3 bc = lb_clamp013(p.base_color);
   w.coat_through = (vec3(1.0) - cw * (vec3(1.0) - lb_clamp013(p.coat_color))) * coat_pass;
@@ -241,6 +263,41 @@ float lb_film_reflectance(float eta, float c, float nf, float d, float nm) {
   float rp12 = (nf * c - n1 * c2) / (nf * c + n1 * c2), rp23 = (n3 * c2 - nf * c3) / (n3 * c2 + nf * c3);
   return lb_clamp01(0.5 * (lb_airy(rs12, rs23, sp * sp) + lb_airy(rp12, rp23, sp * sp)));
 }
+#ifdef LB_OPAQUE_FILM
+// Complex Airy power, with the same denominator guard and passive root as lightbsdf.h.
+float lb_airy_c(float r, float x, float y, float cs, float sn) {
+  float a = x*cs-y*sn, b = x*sn+y*cs;
+  float num = (r+a)*(r+a)+b*b, den = (1.0+r*a)*(1.0+r*a)+r*b*(r*b);
+  return den > 1e-12 ? num/den : 1.0;
+}
+float lb_film_metal(float r, float c, float nf, float d, float nm) {
+  r = clamp(r,0.0,0.999);
+  float t = sqrt(r);
+  float n = 0.65*(1.0-r)/(1.0+r)+(1.0-0.65)*(1.0+t)/(1.0-t);
+  float k = sqrt(max(0.0,(r*(n+1.0)*(n+1.0)-(n-1.0)*(n-1.0))/(1.0-r)));
+  nf = max(1.0,nf);
+  c = lb_clamp01(c);
+  float k2 = ((nf-1.0)*(nf+1.0)+c*c)/(nf*nf);
+  if (!(k2 > 0.0)) return 1.0;
+  float c2 = sqrt(k2), turn = nf*d*c2/nm, sp, cp;
+  lb_sincos_turn(turn-floor(turn),sp,cp);
+  float cs = 1.0-2.0*sp*sp, sn = 2.0*sp*cp;
+  float er = n*n-k*k, ei = 2.0*n*k;
+  float re = (n-1.0)*(n+1.0)-k*k+c*c;
+  float hi = sqrt(0.5*(sqrt(re*re+ei*ei)+abs(re)));
+  float lo = hi > 0.0 ? 0.5*ei/hi : 0.0;
+  float qr = re >= 0.0 ? hi : lo, qi = re >= 0.0 ? lo : hi;
+  float a = nf*c2, den = (a+qr)*(a+qr)+qi*qi;
+  if (!(den > 0.0)) return 1.0;
+  float sum = lb_airy_c((c-a)/(c+a),(a*a-qr*qr-qi*qi)/den,-2.0*a*qi/den,cs,sn);
+  vec2 u = vec2(er,ei)*c2, v = nf*vec2(qr,qi), x = u-v, y = u+v;
+  den = dot(y,y);
+  if (!(den > 0.0)) return 1.0;
+  sum += lb_airy_c((nf*c-c2)/(nf*c+c2),dot(x,y)/den,(x.y*y.x-x.x*y.y)/den,cs,sn);
+  return lb_clamp01(0.5*sum);
+}
+#endif
+
 float lb_iface(LbFilm film, float eta, float c) {
   float f = lb_fresnel(eta, c);
   if (!lb_film_on(film)) return f;
@@ -308,7 +365,7 @@ bool lb_prepare(LbParams p, vec3 wo, out LbState s) {
   if (s.v.z < LB_MU_MIN) s.v.z = LB_MU_MIN;
   s.a = lb_alpha(p.specular_roughness);
   s.ac = lb_alpha(p.coat_roughness);
-  s.f0s = lb_clamp01(p.specular_weight) * lb_f0(p.specular_ior);
+  s.f0s = lb_spec_f0(p);
   s.f0c = lb_f0(p.coat_ior);
   float n = lb_ior(p.specular_ior);
   if (p.thin_walled && lb_film_on(p.film)) n = max(1.0, min(3.0, p.specular_ior)); // a soap bubble
@@ -358,6 +415,22 @@ float lb_eval_terms_mode(LbState s, vec3 wi, out vec3 value, bool glass_on, bool
     vec3 cos_part = (s.w.diffuse + s.w.metal_comp) * lam;
     vec3 metal = vec3(lb_schlick(bc.x, voh), lb_schlick(bc.y, voh), lb_schlick(bc.z, voh));
     vec3 spec = vec3((1.0 - m) * (1.0 - tw) * lb_schlick(s.f0s, voh) * g) + m * metal * g;
+#ifdef LB_OPAQUE_FILM
+    if (FILMS != 0u && lb_film_on(p.film) && p.film_nm.x > 0.0) {
+      vec3 dielectric = vec3(lb_schlick(s.f0s, voh));
+      float w = lb_clamp01(p.film.weight), nf = p.film.ior, d = p.film.thickness;
+      float f0 = lb_clamp01(p.specular_weight)*lb_f0(p.specular_ior), t = sqrt(f0);
+      float cap = lb_schlick(lb_film_f0(f0,nf),voh);
+      for (int j = 0; j < 3; ++j) {
+        if (m < 1.0 && tw < 1.0) {
+          float r = lb_film_reflectance((1.0-t)/(1.0+t),voh,nf,d,p.film_nm[j]);
+          dielectric[j] = (1.0-w)*lb_schlick(f0,voh)+w*min(r,cap);
+        }
+        if (m > 0.0) metal[j] = (1.0-w)*metal[j]+w*lb_film_metal(bc[j],voh,nf,d,p.film_nm[j]);
+      }
+      spec = (1.0 - m) * (1.0 - tw) * dielectric * g + m * metal * g;
+    }
+#endif
     if (reciprocal) {
       LbWeights iw = lb_weights(p, wi.z);
       vec3 co = s.w.coat_through, ci = iw.coat_through;

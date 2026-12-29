@@ -339,7 +339,7 @@ Camera and caustic paths both select one wavelength at the first such event.
 The surviving lane carries three times its previous power. A thin wall carries
 one film interface, so `lb_ior` 1 gives a soap bubble.
 
-CPU and CUDA also evaluate the film separately at each wavelength on metal
+All three backends also evaluate the film separately at each wavelength on metal
 and opaque dielectric highlights. The metal's colour determines normal
 reflectance (limited to 0.999). A fixed edge parameter of 0.65 selects one
 possible complex index. This is an approximation for an unknown metal.
@@ -395,10 +395,8 @@ Limits:
   particles that scatter within a radius add their light there. The radius is at most a fifth
   of the mean distance between scatterings, which blurs the glow; next to a surface that the view ray
   does not cross it is up to 1.5 % too dark. LightBSDF takes no index below 1.05, so no such medium is free of a surface.
-- Vulkan evaluates the film on glass and warns when it omits an opaque
-  film. Use CPU or CUDA for filmed metals, plastics and the opaque part of
-  mixed surfaces. A separate film on the coat, films with diffraction and
-  films on the skin model are unsupported.
+- A separate film on the coat, films with diffraction and films on the
+  skin model are unsupported.
 - `gltf_pbr`: glass absorbs by `attenuation_distance` and `attenuation_color`, and its Abbe number is
   20 / `dispersion`, as in glTF; a dispersion that varies is ignored with a warning. `base_color` does not
   tint the glass and `thickness` is not read: the mesh is thick glass.
@@ -888,7 +886,7 @@ CPU 16 s (16 threads), CUDA 8.0 s, Vulkan 2.0 s.
     still inside when the path ends. At `--depth 1024` a sphere with flat faces
     returns the sky (0.000 %), one with smooth normals 0.07 % less. Clear glass is
     not rouletted, which would make finite renders dark at its rim.
-    On CPU and CUDA the worst absolute band errors for a flat metal and
+    The worst absolute band errors for a flat metal and
     plastic were 0.0010 and 0.0003. Their white spheres returned 98.58 % and
     90.98 % of the sky. Pass `--baseline PATH` to compare the decoded spectral
     pixels of six film-disabled materials against an earlier executable.

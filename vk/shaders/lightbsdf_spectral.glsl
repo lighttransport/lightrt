@@ -43,7 +43,7 @@ float sp_sellmeier(vec3 b, vec3 c, float nm) {
 }
 float lbs_index(float scalar, vec3 b, vec3 c, float nm) { return sp_sellmeier_on(b) ? sp_sellmeier(b, c, nm) : scalar; }
 bool lbs_dispersive(LbsParams p) {
-  return sp_sellmeier_on(p.specular_b) || sp_sellmeier_on(p.coat_b) || (p.film_weight > 0.0 && p.film_thickness > 0.0);
+  return sp_sellmeier_on(p.specular_b) || sp_sellmeier_on(p.coat_b) || (p.transmission_weight > 0.0 && p.film_weight > 0.0 && p.film_thickness > 0.0);
 }
 
 // The RGB parameter block for wavelengths nm (channel i holds nm[i], or nm.x when dispersive).
@@ -68,7 +68,11 @@ LbParams lbs_lane_params(LbsParams p, vec3 nm) {
       lbs_index(p.specular_ior, p.specular_b, p.specular_c, nm.x), p.transmission_weight, tc,
       p.transmission_depth, p.subsurface_weight, sc, p.coat_weight, cc, p.coat_roughness,
       lbs_index(p.coat_ior, p.coat_b, p.coat_c, nm.x), p.thin_walled, p.compensate,
-      LbFilm(p.film_weight, p.film_ior, p.film_thickness, nm.x), 0.0);
+      LbFilm(p.film_weight, p.film_ior, p.film_thickness, nm.x),
+#ifdef LB_OPAQUE_FILM
+      p.skin.weight > 0.0 ? vec3(0.0) : (disp ? nm.xxx : nm),
+#endif
+      0.0);
 }
 
 float lbs_absorb(LbsParams p, float nm) {

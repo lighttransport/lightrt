@@ -549,13 +549,6 @@ static void vk_rdestroy(SptRenderer *rr) {
 }
 
 SptRenderer *spt_renderer_vk(const SptScene *s) {
-    for (size_t i = 0; i < s->nmats; ++i) {
-        const SptMaterial *m = &s->mats[i];
-        const float *t = m->code ? m->rec0 : m->lb;
-        if (m->has_lb && t[SPT_LB_FILM] > 0 && t[SPT_LB_FILM + 2] > 0 &&
-            (!(m->g_flags & SPT_GF_GLASS) || m->rec0[SPT_GR_TRANS] < 1))
-            fprintf(stderr, "warning: material %s: Vulkan ignores the opaque thin film; use cpu or cuda\n", m->name);
-    }
     lrt_vk_engine_options opt;
     memset(&opt, 0, sizeof opt);
     opt.device_index = -1;
@@ -568,16 +561,19 @@ SptRenderer *spt_renderer_vk(const SptScene *s) {
      * for glass and the lobes of SPT_GR_LOBE (lb & 2). GRAPH and LB are constants, so that a
      * scene without programs or LightBSDF runs a shader without that code. */
     int lb = 0;
-    uint32_t spec_data[3] = {0, 0, 0}; /* GRAPH, LB, CAUSTIC */
+    uint32_t spec_data[4] = {0, 0, 0, 0}; /* GRAPH, LB, CAUSTIC, FILMS */
     for (size_t i = 0; v && i < s->nmats; i++) {
+        const SptMaterial *m = &s->mats[i];
+        const float *t = m->code ? m->rec0 : m->lb;
+        if (m->has_lb && t[SPT_LB_FILM] > 0 && t[SPT_LB_FILM + 2] > 0) spec_data[3] = 1;
         const int special = s->mats[i].code && (s->mats[i].g_flags & (SPT_GF_GLASS | SPT_GF_LOBE));
         if (s->mats[i].has_lb) lb |= special ? 2 : 1;
         if (s->mats[i].code && spec_data[0] < 2) spec_data[0] = special ? 2 : 1;
     }
     spec_data[1] = lb != 0 || s->volumes; /* a volume needs three wavelengths a path too */
     spec_data[2] = s->caustics > 0 && lb;
-    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    const VkSpecializationInfo spec = {3, entries, sizeof spec_data, spec_data};
+    const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    const VkSpecializationInfo spec = {4, entries, sizeof spec_data, spec_data};
     int ok = v != NULL;
     if (ok) {
         v->e = e;
