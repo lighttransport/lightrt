@@ -443,9 +443,46 @@ static int media(const char *backend) {
     return bad == 0 && off == 0;
 }
 
+/* Both path directions use the same transition, including at a second
+ * coated boundary after an earlier film or Sellmeier event. */
+static int film_lanes(void) {
+    const float nm[3] = {410, 540, 670};
+    for (unsigned flags = 0; flags < 32; ++flags) {
+        float t[SPT_GR_N] = {0};
+        t[SPT_GR_TRANS] = flags & 1 ? 0.5f : 0;
+        t[SPT_LB_FILM] = flags & 2 ? 1 : 0;
+        t[SPT_LB_FILM + 2] = flags & 4 ? 250 : 0;
+        t[SPT_LB_B] = flags & 8 ? 1.25f : 0;
+        t[SPT_LB_COAT_B] = flags & 16 ? 1.25f : 0;
+        int one = (flags & 7) == 7 || (flags & 24) != 0;
+        SptPath p = {0};
+        p.T[0] = 2; p.T[1] = 3; p.T[2] = 4;
+        if (spt_collapse_lb(&p, t, t) != one || spt_collapse_lb(&p, t, t) ||
+            p.mono != (unsigned)one || p.T[0] != (one ? 6 : 2) ||
+            p.T[1] != (one ? 0 : 3) || p.T[2] != (one ? 0 : 4)) return 0;
+        LbsParams b = {0};
+        b.transmission_weight = t[SPT_GR_TRANS];
+        b.film_weight = t[SPT_LB_FILM];
+        b.film_thickness = t[SPT_LB_FILM + 2];
+        b.specular_b[0] = t[SPT_LB_B];
+        b.coat_b[0] = t[SPT_LB_COAT_B];
+        LbParams q;
+        lbs_lane_params(&b, nm, &q);
+        if (!!lbs_dispersive(&b) != one) return 0;
+        for (int j = 0; j < 3; ++j)
+            if (q.film_nm[j] != nm[one ? 0 : j]) return 0;
+        b.skin.weight = 1;
+        lbs_lane_params(&b, nm, &q);
+        if (lb_film_opaque(&q)) return 0;
+    }
+    puts("film lanes: 32 glass, film and dispersion combinations passed");
+    return 1;
+}
+
 int spt_check_glass(const char *backend, const char *part) {
     const int cpu = !strcmp(backend, "cpu"), all = !part;
     int ok = 1;
+    if (cpu && (all || !strcmp(part, "film"))) ok &= film_lanes();
     if (all || !strcmp(part, "furnace")) ok &= furnace(backend);
     if (all || !strcmp(part, "plate")) ok &= plate(backend);
     if (all || !strcmp(part, "media")) ok &= media(backend);

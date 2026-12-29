@@ -593,7 +593,7 @@ enum {
     SPT_LB_WAVE = SPT_LB_COAT_C + 3, /* the first 9 fields of LbsWave */
     SPT_LB_BRUSH = SPT_LB_WAVE + 9,  /* turns from the texture's u direction to the first length */
     SPT_LB_FINE = SPT_LB_BRUSH + 1,  /* the last two fields of LbsWave */
-    SPT_LB_FILM = SPT_LB_FINE + 2,  /* thin film on glass: weight, index, thickness in nm */
+    SPT_LB_FILM = SPT_LB_FINE + 2,  /* thin film on the base: weight, index, thickness in nm */
     SPT_LB_N = SPT_LB_FILM + 3
 };
 typedef char spt_record_layout[(int)SPT_LB_N == (int)SPT_GR_BASEW ? 1 : -1]; /* the graph record continues it */
@@ -606,6 +606,17 @@ typedef struct SptLb {
     LbsWaveCache cache;
     int one;      /* one wavelength in every lane */
 } SptLb;
+
+/* A film on glass decides where a path goes, so it needs one wavelength per path; elsewhere it is a colour. */
+SPT_FN int spt_collapse_lb(SptPath *p, const float *t, const float *g) {
+    if (p->mono) return 0;
+    int film = g && g[SPT_GR_TRANS] > 0.0f && t[SPT_LB_FILM] > 0.0f && t[SPT_LB_FILM + 2] > 0.0f;
+    if (!film && !sp_sellmeier_on(t + SPT_LB_B) && !sp_sellmeier_on(t + SPT_LB_COAT_B)) return 0;
+    p->mono = 1u;
+    p->T[0] *= 3.0f;
+    p->T[1] = p->T[2] = 0.0f;
+    return 1;
+}
 
 /* Turn the frame (tx, ty) about ns so that tx is the brush direction: du projected, then turned. */
 SPT_FN void spt_lb_brush(const float *ns, const float *du, float turns, float *tx, float *ty) {
@@ -659,6 +670,7 @@ SPT_FN void spt_lb_init(const float *t, const float *g, int one, const float *kd
     LbsWave w = {u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], t[SPT_LB_FINE], t[SPT_LB_FINE + 1]};
     b->w = w;
     lbs_lane_params(&b->p, b->nm, &b->q);
+    if (w.wave_weight > 0.0f || w.coat_wave_weight > 0.0f) for (int c = 0; c < 3; c++) b->q.film_nm[c] = 0.0f; /* not with diffraction */
     for (int c = 0; c < 3; c++) {
         b->q.base_color[c] = kd[c];
         if (g) {
@@ -1557,14 +1569,7 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         if (g && (m->g_flags & SPT_GF_NORMAL)) for (int c = 0; c < 3; c++) ns[c] = g[SPT_GR_NORMAL + c];
         if (g && !(m->g_flags & SPT_GF_KD)) for (int c = 0; c < 3; c++) kd[c] = g[SPT_GR_BASE + c];
         if (!(spt_dot(ns, r->dir) < 0.0f)) for (int c = 0; c < 3; c++) ns[c] = n[c];
-        if (!p->mono && (t[SPT_LB_B] != 0.0f || t[SPT_LB_B + 1] != 0.0f || t[SPT_LB_B + 2] != 0.0f ||
-                         t[SPT_LB_COAT_B] != 0.0f || t[SPT_LB_COAT_B + 1] != 0.0f ||
-                         t[SPT_LB_COAT_B + 2] != 0.0f ||
-                         (t[SPT_LB_FILM] > 0.0f && t[SPT_LB_FILM + 2] > 0.0f))) {
-            p->mono = 1u;
-            p->T[0] *= 3.0f;
-            p->T[1] = p->T[2] = 0.0f;
-        }
+        spt_collapse_lb(p, t, g);
         /* a dispersive evaluation uses wavelength 0 in every lane */
         float k3[3] = {kd[0], p->mono ? kd[0] : kd[1], p->mono ? kd[0] : kd[2]};
         float l3[3] = {p->lam[0], p->mono ? p->lam[0] : p->lam[1], p->mono ? p->lam[0] : p->lam[2]};

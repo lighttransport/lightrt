@@ -1143,7 +1143,7 @@ int main(int argc, char **argv) {
                 "       [--env file.env] [--auto-exposure] [--check-rgb ref.exr]\n"
                 "       spectral_pt --diff a.exr b.exr [tol]\n"
                 "       spectral_pt --check-btdf|--check-exit|--check-swap|--check-lb|--check-lobes\n"
-                "       spectral_pt --check-glass [backend [furnace|plate|media|prism|vertex]]\n"
+                "       spectral_pt --check-glass [backend [furnace|plate|media|prism|vertex|film]]\n"
                 "       spectral_pt --check-nodes [backend [dump]]\n"
                 "       spectral_pt --check-graph geometry materials.mtlx [backend [dump]]\n");
         fputs(vdb_usage, stderr);

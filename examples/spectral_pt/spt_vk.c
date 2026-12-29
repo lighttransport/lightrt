@@ -549,6 +549,13 @@ static void vk_rdestroy(SptRenderer *rr) {
 }
 
 SptRenderer *spt_renderer_vk(const SptScene *s) {
+    for (size_t i = 0; i < s->nmats; ++i) {
+        const SptMaterial *m = &s->mats[i];
+        const float *t = m->code ? m->rec0 : m->lb;
+        if (m->has_lb && t[SPT_LB_FILM] > 0 && t[SPT_LB_FILM + 2] > 0 &&
+            (!(m->g_flags & SPT_GF_GLASS) || m->rec0[SPT_GR_TRANS] < 1))
+            fprintf(stderr, "warning: material %s: Vulkan ignores the opaque thin film; use cpu or cuda\n", m->name);
+    }
     lrt_vk_engine_options opt;
     memset(&opt, 0, sizeof opt);
     opt.device_index = -1;

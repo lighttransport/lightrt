@@ -393,7 +393,7 @@ void light_shade(uint i) {
         const uint g = i * SPT_GR_N;
         T.xyz *= vec3(REC[g + SPT_GR_SCALE], REC[g + SPT_GR_SCALE + 1u], REC[g + SPT_GR_SCALE + 2u]) * REC[g + SPT_GR_SCALES];
     }
-    if (!h_mono && (lbf3(4u) != vec3(0.0) || lbf3(13u) != vec3(0.0))) {
+    if (!h_mono && needs_hero(mb)) {
         h_mono = true;
         P[i].mono = 1u;
         T = vec4(3.0 * T.x, 0.0, 0.0, T.w);

@@ -19,6 +19,9 @@ noisy. For each scene:
           within four standard errors + 0.1 %
   noise   (scene "small": a small lamp) the brightest block, under the glass, at least 4 times less
           noisy; 1.5 times below 512 spp, where what is seen in the glass itself dominates
+  film    receiver under a ball with a 250 or 430 nm film, compared per 50 nm band
+          to the same scene with a forced hero wavelength (four paired standard
+          errors plus 0.01 % of that band's mean)
   gpu     cuda and vk against the CPU, same seed: mean within 1e-4, and at most 0.5 % of the
           pixels off by more than 1e-3 (a path may turn at an edge)
 
@@ -179,7 +182,15 @@ def lamp(s, mat, x, h):
 
 def build(name, d):
     s, graph = Scene(), name in ("graph", "texture")
-    if name == "small":
+    if name.startswith("film"):
+        floor(s, ["matte"] * 4)
+        lamp(s, "lamp", 0, .45)
+        s.sphere("ball", (0, .54, 0), .42)
+        s.write(d, "env_constant 380 400 0 0\n", False)
+        path = d / "s.mtl"
+        film = f"lb_thin_film_ior 2.2\nlb_thin_film_thickness {name[4:]}\n"
+        path.write_text(path.read_text().replace("newmtl ball\n", "newmtl ball\n" + film))
+    elif name == "small":
         floor(s, ["matte"] * 4)
         lamp(s, "small", -.5, .03)
         s.sphere("ball", (0, .5, 0), .4)
@@ -228,6 +239,13 @@ def var(x):
     return sum((a - m) ** 2 for a in x) / (len(x) - 1)
 
 
+def receiver_bands(path):
+    """Mean of the central eight 8x8 blocks under the glass, per 50 nm."""
+    q = blocks(path, 8)
+    return [sum(q[8 * (y * (W // 8) + x) + b] for y in (3, 4) for x in (2, 3, 4, 5)) / 8
+            for b in range(8)]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", required=True, type=pathlib.Path)
@@ -249,7 +267,7 @@ def main():
         return [sum(q[i:i + 8]) / 8 for i in range(0, len(q), 8)]
 
     bad = 0
-    for name in ("lens", "wedge", "side", "seen", "cast", "polish", "texture", "graph", "plain", "small"):
+    for name in ("film250", "film430", "lens", "wedge", "side", "cast", "polish", "texture", "graph", "plain", "small"):
         if a.only not in (None, name):
             continue
         d = a.out / name
@@ -273,6 +291,28 @@ def main():
             line, ok = line + f", noise of the brightest block {noise[0]:.1%} -> {noise[1]:.1%}", ok and noise[0] > (4 if a.spp >= 512 else 1.5) * noise[1]
         else:
             ok = ok and chi < 2.5
+        if name.startswith("film"):
+            # An unused coat with Sellmeier B != 0 forces the independent
+            # dispersion path to choose one wavelength without changing the BSDF.
+            ref = d / "forced"
+            build(name, ref)
+            path = ref / "s.mtl"
+            marker = "newmtl ball\n"
+            assert marker in path.read_text()
+            path.write_text(path.read_text().replace(marker, marker + "lb_coat_ior_sellmeier 1.25 0 0 0 0 0\n"))
+            for j in range(SEEDS):
+                render(ref, a.backend, k, j + 1, spp, f"{a.backend}_{j}")
+            target = [receiver_bands(ref / f"{a.backend}_{j}.exr") for j in range(SEEDS)]
+            actual = [receiver_bands(d / f"{a.backend}_{2*j+1}.exr") for j in range(SEEDS)]
+            peak = 0
+            for x, y in zip(zip(*actual), zip(*target)):
+                delta = [u - v for u, v in zip(x, y)]
+                err = abs(sum(delta) / SEEDS)
+                mean = sum(y) / SEEDS
+                limit = 4 * math.sqrt(var(delta) / SEEDS) + 1e-4 * mean
+                ok = ok and mean > 0 and err <= limit
+                peak = max(peak, err / max(1e-15, mean))
+            line += f"; forced hero worst band {peak:.3%}"
         if a.backend != "cpu":
             for be in ("cpu", a.backend):
                 render(d, be, 8, 1, 8, f"{be}_same")

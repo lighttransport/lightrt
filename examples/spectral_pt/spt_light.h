@@ -461,13 +461,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     if (!view && depth == 0u && !spec && !polish) return;
     if ((m->g_flags & SPT_GF_SCALE) && (!view || spec || sharp)) /* at a view point the particle brings it */
         for (int j = 0; j < 3; j++) p->T[j] *= h.g[SPT_GR_SCALE + j] * h.g[SPT_GR_SCALES];
-    if (m->lb && !p->mono && (h.t[SPT_LB_B] != 0.0f || h.t[SPT_LB_B + 1] != 0.0f || h.t[SPT_LB_B + 2] != 0.0f ||
-                              h.t[SPT_LB_COAT_B] != 0.0f || h.t[SPT_LB_COAT_B + 1] != 0.0f || h.t[SPT_LB_COAT_B + 2] != 0.0f)) {
-        p->mono = 1u;
-        p->T[0] *= 3.0f;
-        p->T[1] = p->T[2] = 0.0f;
-        before *= 3.0f;
-    }
+    if (m->lb && spt_collapse_lb(p, h.t, h.g)) before *= 3.0f;
     const float cg = fabsf(spt_dot(sp.ng, wi)); /* T is power; f |cos| holds the shading normal's cosine */
     if (!(cg > 1e-7f)) return;
     float f[SPT_NLAMBDA], o[3];
