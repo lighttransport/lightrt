@@ -530,7 +530,6 @@ void spt_med_notes(const float *med, size_t n, uint32_t notes[3]) {
     for (size_t i = 0; med && i < n; i++) {
         const uint32_t bits = (uint32_t)med[i * SPT_MED_N + SPT_MED_NOTE];
         notes[0] += (bits & SPT_NOTE_DEEP) != 0u;
-        notes[1] += (bits & SPT_NOTE_FILM) != 0u;
         notes[2] += (bits & SPT_NOTE_CROSS) != 0u;
     }
 }

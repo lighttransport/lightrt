@@ -389,8 +389,11 @@ two meshes overlap, give the one that should win a higher priority:
 `--priority material=1`. The other's surfaces inside it are passed through.
 Meshes of one priority that cross render wrongly, and the render says so.
 Model a filled bottle this way, with the liquid reaching slightly into the
-glass, not with two surfaces at the same place. A thin film is left out where
-glass meets glass, and the render says so.
+glass, not with two surfaces at the same place. Films at glass–glass and glass–liquid
+interfaces use both bulk indices. A film can reflect even between matched
+indices. A higher-priority surrounding medium still hides the surface.
+A low-index layer can transmit an evanescent wave through a finite
+thickness. Total internal reflection at the exit remains exact.
 
 Limits:
 

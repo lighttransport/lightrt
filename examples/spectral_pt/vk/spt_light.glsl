@@ -247,7 +247,6 @@ Lb light_view(vec3 dir, vec3 ns) {
     lb_glass(b, h_mono, h_thin);
     if (h_outer > 0.0) {
         b.q.outer_ior = h_outer;
-        b.q.film.weight = 0.0;
     }
     if (h_lobe && REC[g_rec + SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
         lb_brush(ns, tri_du(h_tri), 0.0, b.tx, b.ty);
@@ -475,7 +474,7 @@ void light_shade(uint i) {
         if (med) {
             if (med_learns(mb_med, left, leaving)) med_learn(mb_med, left, leaving, sig, P[i].sigma, T, ht);
             ior = max(1.0, min(3.0, g.q.specular_ior));
-            const MedSurf f = med_surface(mb_med, mat(tri), back, ior);
+            const MedSurf f = med_surface(mb_med, mat(tri), back, lb_film_on(g.q.film) ? 0.0 : ior);
             if (f.crossed) med_note(mb_med, uint(SPT_NOTE_CROSS));
             if (f.through) { // no step in the index, or inside a medium of higher priority: straight on
                 med_pass(mb_med, back, left, mat(tri), ior, back ? vec3(0.0) : sig);

@@ -15,6 +15,8 @@ seen through one face at (1 - R) / n^2; and what a render leaves out it says.
 usage: check_nested.py --bin build/spectral_pt --out DIR [--backend cpu]
 """
 import argparse
+import cmath
+import math
 import pathlib
 import subprocess
 import sys
@@ -277,13 +279,23 @@ def main():
     said = "more than" in a.log
     print(f"    deep     five nested media {'reported' if said else 'NOT reported'}")
     good &= said
-    film = "lb_thin_film_weight 1\nlb_thin_film_thickness 400\nlb_thin_film_ior 1.3\n"
-    for name, inner, want in (("apart", "", False), ("touching", ball("h", 0.5), True)):
-        lit(a, name, ball("g", 1) + "\n" + inner + "\n" + box("k", 0.2, 0.2, 2.0),
-            rough("g", 1.5) + rough("h", 1.33) + film + rough("k", 1.5), *look, 0, 4)
-        said = "thin film" in a.log
-        print(f"    {name:8} film note {'printed' if said else 'not printed'}")
-        good &= said == want
+    # Check a matched film and a glass-liquid film between two air boundaries.
+    # The individual coatings are coherent, the thick slabs are incoherent.
+    film = "lb_thin_film_thickness 65\nlb_thin_film_ior 2.2\n"
+    slabs = box("g", 1, 0.5) + box("h", 0.9, 0.25) + quad("black", -0.6, 3)
+    for name, inner in (("film_eq", 1.5), ("film_liq", 1.33)):
+        layers = glass("g", 1.5) + glass("h", inner, film) + BLACK
+        top = ((1 - 1.5) / (1 + 1.5))**2
+        u, v = (1.5-2.2)/(1.5+2.2), (2.2-inner)/(2.2+inner)
+        def reflected(nm):
+            phase = cmath.exp(4j*math.pi*2.2*65/nm)
+            r = abs((u+v*phase)/(1+u*v*phase))**2
+            return 1 - 1/(1 + 2*top/(1-top) + 2*r/(1-r))
+        want = sum(reflected(i+0.5) for i in range(380, 780))/400
+        check(name, render(a, name, slabs, layers, fov=2, spp=256), sky*want, 0.025)
+    coated = (ball("g", 1) + "\n" + ball("h", 0.5), rough("g", 1.5) + rough("h", 1.33) + film)
+    check("film_lt", lit(a, "film_lt", *coated, *look, 8, 128),
+          lit(a, "film_pt", *coated, *look, 0, 1024), 4e-2)
 
     # crossing meshes of one priority are reported; with priorities, or nested, nothing is
     both = shifted(ball("g", 0.6), -0.25) + "\n" + shifted(ball("h", 0.6), 0.25)

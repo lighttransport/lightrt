@@ -330,7 +330,6 @@ SPT_FN void spt_light_view(const SptKScene *s, const SptPath *p, const SptLHit *
     if (h->m->g_flags & (SPT_GF_GLASS | SPT_GF_LOBE)) spt_lb_glass(b, h->g, one, h->thin);
     if (h->outer > 0.0f) {
         b->q.outer_ior = h->outer;
-        b->q.film.weight = 0.0f;
     }
     if (h->lobe && h->lobe[SPT_GR_LOBE] >= SPT_LOBE_ANISO) {
         spt_tri_du(s, h->tri, du);
@@ -534,7 +533,7 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
             ior = fmaxf(1.0f, fminf(3.0f, h.t[SPT_LB_IOR]));
             /* no step in the index, or inside a medium of higher priority: straight on */
             SptMedSurf mf = {-1, -1, 0, 0.0f, 0};
-            if (md) mf = spt_med_surface(s, md, s->mat[tri], back, ior);
+            if (md) mf = spt_med_surface(s, md, s->mat[tri], back, lb_film_on(b.q.film) ? 0.0f : ior);
             if (mf.crossed) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_CROSS);
             if (mf.through) {
                 const float none[3] = {0.0f, 0.0f, 0.0f};

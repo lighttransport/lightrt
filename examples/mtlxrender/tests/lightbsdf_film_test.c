@@ -113,10 +113,34 @@ static int measured(void) {
     return 0;
 }
 
+static int nested(void) {
+    const float media[] = {1.33f, 1.5f, 1.72f}, layers[] = {1.0f, 1.25f, 1.6f, 2.2f};
+    double worst = 0;
+    for (int a = 0; a < 3; ++a)
+    for (int b = 0; b < 3; ++b)
+    for (int j = 0; j < 4; ++j)
+    for (int i = 1; i <= 128; ++i)
+    for (int l = 380; l <= 780; l += 25) {
+        LbParams p = {0};
+        p.outer_ior = media[a];
+        p.specular_ior = media[b];
+        p.film = (LbFilm){1, layers[j], 430, (float)l};
+        float c = i/128.0f, eta = media[a]/media[b];
+        double r = lb_iface(lb_glass_film(&p), eta, c);
+        double want = matrix(media[a], layers[j], media[b], c, 430, l);
+        if (!(r >= 0 && r <= 1 && isfinite(want))) return 1;
+        worst = fmax(worst, fabs(r-want));
+        p.film.thickness = 0;
+        if (lb_iface(lb_glass_film(&p), eta, c) != lb_fresnel(eta, c)) return 1;
+    }
+    printf("nested film: matrix %.4g\n", worst);
+    return worst > 0.001;
+}
+
 int main(void) {
     const float eta[] = {1.0f, 1.0f / 1.5f, 1.5f, 1.0f / 2.4f, 2.4f}, nf[] = {1.0f, 1.2f, 1.4f, 2.0f};
     const float thickness[] = {10.0f, 100.0f, 320.0f, 500.0f, 1500.0f};
-    int fail = opaque() + measured(), n = 0;
+    int fail = opaque() + measured() + nested(), n = 0;
     double worst = 0.0;
     for (int e = 0; e < 5; ++e)
     for (int f = 0; f < 4; ++f)

@@ -1284,8 +1284,6 @@ int main(int argc, char **argv) {
     }
     if (rr->notes[0])
         fprintf(stderr, "note: %u pixels had paths inside more than %d media at once; the rest were left out\n", rr->notes[0], SPT_MED_MAX);
-    if (rr->notes[1])
-        fprintf(stderr, "note: a thin film was left out where its glass meets other glass (%u pixels)\n", rr->notes[1]);
     if (rr->notes[2])
         fprintf(stderr, "note: glass meshes of the same priority cross (%u pixels); give one a higher --priority\n",
                 rr->notes[2]);

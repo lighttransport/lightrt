@@ -1583,7 +1583,9 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
         md = glass && !lobe && (m->g_flags & SPT_GF_GLASS) ? spt_med(s, i) : (float *)0;
         ior = md ? fmaxf(1.0f, fminf(3.0f, lb.q.specular_ior)) : 1.0f;
         if (md) {
-            const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], inside, ior);
+            /* A film can reflect even between index-matched media. A sentinel
+             * disables the bare match while preserving the priority check. */
+            const SptMedSurf f = spt_med_surface(s, md, s->mat[tri], inside, lb_film_on(lb.q.film) ? 0.0f : ior);
             left = f.left;
             if (left >= 0 && (leaving || md[3 + SPT_MED_W * left] < 0.0f)) {
                 float sig[3];
@@ -1593,8 +1595,6 @@ SPT_FORCE_FN void spt_k_shade_mode(const SptKScene *s, uint32_t i, SptPath *P, S
             }
             if (f.outer > 0.0f) {
                 lb.q.outer_ior = f.outer;
-                if (lb.q.film.weight > 0.0f && lb.q.film.thickness > 0.0f) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_FILM);
-                lb.q.film.weight = 0.0f; /* a film is modelled against air */
             }
             matched = f.through;
             if (f.crossed) md[SPT_MED_NOTE] = (float)((uint32_t)md[SPT_MED_NOTE] | SPT_NOTE_CROSS);

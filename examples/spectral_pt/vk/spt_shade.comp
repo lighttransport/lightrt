@@ -1168,13 +1168,11 @@ void shade(uint i) {
         if (med) {
             mb_med = med_base(i);
             ior = max(1.0, min(3.0, lbs.q.specular_ior));
-            const MedSurf f = med_surface(mb_med, mat(tri), inside, ior);
+            const MedSurf f = med_surface(mb_med, mat(tri), inside, lb_film_on(lbs.q.film) ? 0.0 : ior);
             left = f.left;
             if (med_learns(mb_med, left, leaving)) med_learn(mb_med, left, leaving, glass_sigma(lbs.q.transmission_color), P[i].sigma, T, ht);
             if (f.outer > 0.0) {
                 lbs.q.outer_ior = f.outer;
-                if (lbs.q.film.weight > 0.0 && lbs.q.film.thickness > 0.0) med_note(mb_med, uint(SPT_NOTE_FILM));
-                lbs.q.film.weight = 0.0; // a film is modelled against air
             }
             matched = f.through; // nothing to see, the path goes straight on
             if (f.crossed) med_note(mb_med, uint(SPT_NOTE_CROSS));
