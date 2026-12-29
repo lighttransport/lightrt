@@ -124,11 +124,14 @@ jobs:
         run: |
           build/spectral_pt --check-glass cpu
           build/spectral_pt --check-nodes cpu
-      - name: Nested glass and a textured caustic
+      - name: Nested and cloudy glass and a textured caustic
         working-directory: examples/spectral_pt
+        env:
+          MALLOC_PERTURB_: 170 # memory that is read before it is written holds junk, not zeros
         run: |
           python3 scripts/check_nested.py --bin "$PWD/build/spectral_pt" --out "$RUNNER_TEMP/nested" --quick
           python3 scripts/check_caustics.py --bin "$PWD/build/spectral_pt" --out "$RUNNER_TEMP/caustics" --only texture
+          python3 scripts/check_scatter.py --bin "$PWD/build/spectral_pt" --out "$RUNNER_TEMP/scatter" --only glow
 
   lean:
     name: Lean proofs
