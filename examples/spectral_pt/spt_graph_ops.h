@@ -139,6 +139,7 @@
 #define SPT_GF_POLISH 512u /* set by the host for spt_light.h: opaque, smooth in places (spt_polished) */
 #define SPT_GF_MIRROR 256u /* set by the host for spt_light.h: smooth metal or a clear, smooth thin wall */
 #define SPT_GF_VARY 1024u /* the absorption of this glass depends on where it is met */
+#define SPT_GF_FILM 2048u /* film parameters can change at each hit */
 #define SPT_GF_THIN 8u   /* thin walls: transmitted light goes straight on */
 
 #endif

@@ -163,6 +163,32 @@ def main():
     exact["film_gltf"] = ('<gltf_pbr name="s" type="surfaceshader">' + C("base_color", GOLD) +
                           F("metallic", 1) + F("roughness", .3) + F("iridescence", 1) +
                           F("iridescence_thickness", 250) + F("iridescence_ior", 2) + '</gltf_pbr>', coated)
+    # Drive all three film parameters per hit from a linear data image.
+    tex = ('<image name="data" type="color3"><input name="file" type="filename" value="t.png"/></image>'
+           '<separate3 name="ch" type="multioutput">' + N("in", "color3", "data") + '</separate3>'
+           '<add name="idx" type="float">' + N("in1", "float", "ch", "outy") + F("in2", 1.2) + '</add>')
+    def thickness(scale):
+        return ('<multiply name="thickness" type="float">' + N("in1", "float", "ch", "outx") +
+                F("in2", scale) + '</multiply>')
+
+    def mapped(category, scale, weight, index, depth):
+        inputs = N(index, "float", "idx") + N(depth, "float", "thickness")
+        if weight:
+            inputs += N(weight, "float", "ch", "outz")
+        if category == "open_pbr_surface":
+            node = pbr(*metal, inputs)
+        else:
+            gltf = category == "gltf_pbr"
+            node = (f'<{category} name="s" type="surfaceshader">' + C("base_color", GOLD) +
+                    F("metallic" if gltf else "metalness", 1) + (F("roughness", .3) if gltf else rough) +
+                    inputs + f'</{category}>')
+        return tex + thickness(scale) + node
+
+    exact["film_map"] = (mapped("gltf_pbr", 500, "iridescence", "iridescence_ior", "iridescence_thickness"),
+                         mapped("open_pbr_surface", .5, "thin_film_weight", "thin_film_ior", "thin_film_thickness"))
+    exact["film_map_std"] = (mapped("standard_surface", 500, None, "thin_film_IOR", "thin_film_thickness"),
+                             mapped("open_pbr_surface", .5, None, "thin_film_ior", "thin_film_thickness")
+                             .replace('</open_pbr_surface>', F("thin_film_weight", 1) + '</open_pbr_surface>'))
     for k in (600, 1500, 3000, 6500):
         exact[f"blackbody{k}"] = (f'<blackbody name="bb" type="color3">{F("temperature", k)}</blackbody><multiply name="hb" type="color3">' +
                                   N("in1", "color3", "bb") + F("in2", .25) + '</multiply>' + pbr(N("base_color", "color3", "hb"), rough),
@@ -171,10 +197,12 @@ def main():
         p, q = (render(name+t, body, spp=64) for t, body in (("", x), ("_twin", y)))
         if name == "film_std":
             film_image = q
+        if name == "film_map":
+            map_image = q
         if name.startswith("film_"):
             for scene in (p.parent, q.parent):
                 subprocess.run([str(a.bin), "--check-graph", str(scene/"s.obj"), str(scene/"s.mtlx"),
-                                a.backend], check=True, capture_output=True)
+                                a.backend], check=True)
         same = p.read_bytes() == q.read_bytes()
         e, _ = compare(blocks(p, 1), blocks(q, 1))
         ok &= same or e < 1e-5
@@ -184,6 +212,9 @@ def main():
     delta, _ = compare(blocks(bare, 1), blocks(film_image, 1))
     print(f"    film against bare metal: rel RMSE {delta:.3%}")
     ok &= delta > .01
+    mapped_delta, _ = compare(blocks(bare, 1), blocks(map_image, 1))
+    print(f"    mapped film against bare metal: rel RMSE {mapped_delta:.3%}")
+    ok &= mapped_delta > .01
 
     ramp = ('<texcoord name="st" type="vector2"/><dotproduct name="tk" type="float">' + N("in1", "vector2", "st") + V("in2", "vector2", "26000, 1500") +
             '</dotproduct><blackbody name="bb" type="color3">' + N("temperature", "float", "tk") + '</blackbody>')

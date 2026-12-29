@@ -259,9 +259,9 @@ int spt_check_graph(const char *geom, const char *mtlx, const char *backend, con
             /* a film that is off in both has no other parameters */
             const float *f = rec + i * SPT_GR_N + SPT_LB_FILM;
             const int here = p->thin_film_weight > 0.0f && p->thin_film_thickness > 0.0f;
-            want[SPT_LB_FILM] = here ? p->thin_film_weight : (f[2] > 0.0f ? 0.0f : f[0]);
-            want[SPT_LB_FILM + 1] = here ? p->thin_film_ior : f[1];
-            want[SPT_LB_FILM + 2] = here ? p->thin_film_thickness : f[2];
+            want[SPT_LB_FILM] = here ? lb_clamp01(p->thin_film_weight) : (f[2] > 0.0f ? 0.0f : f[0]);
+            want[SPT_LB_FILM + 1] = here ? fminf(3, fmaxf(1, p->thin_film_ior)) : f[1];
+            want[SPT_LB_FILM + 2] = here ? fminf(1e5f, p->thin_film_thickness) : f[2];
             const uint32_t cat[4] = {SPT_GR_BASE, SPT_GR_COATC, SPT_GR_SSC, SPT_GR_TRANSC};
             for (int q = 0; q < 4; q++) {
                 float c[3] = {col[q].x, col[q].y, col[q].z}, s8[8];

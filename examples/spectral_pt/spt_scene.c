@@ -229,7 +229,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
     v[SPT_LB_FILM] = 1.0f; v[SPT_LB_FILM + 1] = 1.4f;
     for (size_t i = 0; i < m->num_unknown_params; i++) {
         const char *key = m->unknown_params[i].key, *p = m->unknown_params[i].value;
-        if (key && !strncmp(key, "map_lb_", 7)) { maps = 1; continue; }
+        if (key && !strncmp(key, "map_lb_", 7)) { maps = d->has_lb = 1; continue; }
         if (!key || strncmp(key, "lb_", 3) != 0) continue;
         if (!strcmp(key, "lb_transmission_color") && p) { tcol = p; d->has_lb = 1; continue; }
         if (!strcmp(key, "lb_thin_walled") && p) { thin = atoi(p) != 0; d->has_lb = 1; continue; }
@@ -277,8 +277,7 @@ static int lb_parse(const tobj_material *m, SptMaterial *d, SptGraph *g, char *e
         snprintf(file, sizeof file, "%s", m->unknown_params[i].value ? m->unknown_params[i].value : "");
         for (size_t n = strlen(file); n && strchr(" \t\r", file[n - 1]); n--) file[n - 1] = '\0';
         int k = 0, ok = 0;
-        while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1 ||
-                          (K[k].at >= SPT_LB_FILM && K[k].at < SPT_LB_N))) k++; /* a film is constant */
+        while (k < NK && (strcmp(key + 4, K[k].key) || K[k].n != 1)) k++;
         if (!strcmp(key, "map_lb_normal")) ok = spt_graph_map_normal(g, file, why, sizeof why);
         else if (k < NK)
             ok = spt_graph_map(g, file, K[k].at, given >> k & 1u ? v[K[k].at] : 1.0f, K[k].lo, K[k].hi, why, sizeof why);

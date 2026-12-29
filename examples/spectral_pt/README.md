@@ -325,11 +325,18 @@ lb_transmission_depth 0.5
 
 **Thin film** sits on the base under the coat. Use positive `lb_thin_film_thickness`
 in nm. Weight and thickness default to 1 and 0 respectively. Either at zero
-keeps the original response. Inputs are constant per material. Weight is
+keeps the original response. MaterialX graphs can drive all three inputs at each hit. Weight is
 clamped to [0, 1], index to [1, 3] and thickness to [0, 100000] nm.
+
+For MTL use `map_lb_thin_film_weight`, `map_lb_thin_film_ior` and
+`map_lb_thin_film_thickness`. The first image channel multiplies the
+corresponding scalar before clamping. Set a thickness scale in nm, for
+example `lb_thin_film_thickness 500` for a black-to-white range of 0–500 nm.
+The same filtered values control film reflection and wavelength selection.
 
 | Surface | Weight | Film index | Thickness |
 |---|---|---|---|
+| `lightbsdf_spectral_surface` | `thin_film_weight` | `thin_film_ior` | `thin_film_thickness_nm` in nm |
 | `open_pbr_surface` | `thin_film_weight` | `thin_film_ior` | `thin_film_thickness` in µm |
 | `standard_surface` | 1 | `thin_film_IOR` | `thin_film_thickness` in nm |
 | `gltf_pbr` | `iridescence` | `iridescence_ior` | `iridescence_thickness` in nm |

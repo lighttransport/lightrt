@@ -1398,6 +1398,7 @@ int spt_graph_map(SptGraph *g, const char *file, int slot, float scale, float lo
     const Img *m = image(g, file, 0, 0);
     if (!m) { snprintf(err, errlen, "%s", g->err[0] ? g->err : "cannot read the image"); return 0; }
     V t = tex(g, m, 0u, uv(g), zero(g, MV_COLOR3));
+    if (slot >= SPT_LB_FILM && slot < SPT_LB_N) g->flags |= SPT_GF_FILM;
     t = clamp(g, mul(g, lane(g, t, 0), flt(g, scale)), lo, hi);
     op4(g, SPT_G_OUT, 1u, (uint32_t)slot, 0, (S){t.id, 0}, NOSRC, NOSRC, NOSRC);
     return 1;
@@ -1682,8 +1683,7 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     int thin = 0, scatters = 0;
     /* OpenPBR: weight and micrometres; standard_surface: nanometres, no weight; glTF: weight and nanometres */
     const int pbr = !strcmp(cat, "open_pbr_surface");
-    float filmw = pbr || gltf ? 0.0f : 1.0f, filmt = pbr ? 0.5f : 0.0f, filmi = pbr ? 1.4f : 1.5f;
-    int filmvaries = 0;
+    V filmw = flt(g, pbr || gltf ? 0.0f : 1.0f), filmt = flt(g, 0), filmi = flt(g, 1.5f);
     char dropped[256] = "";
     V emit = flt(g, gltf || usd ? 1.0f : 0.0f);
     rec[SPT_GR_BASEW] = 1.0f;
@@ -1711,6 +1711,12 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
             continue;
         }
         V v = in ? to_float(g, input(g, in)) : flt(g, e->def);
+        if (e->slot == FILMW) { filmw = clamp(g, v, 0, 1); continue; }
+        if (e->slot == FILMI) { filmi = clamp(g, v, 1, 3); continue; }
+        if (e->slot == FILMT) {
+            filmt = clamp(g, pbr ? mul(g, v, flt(g, 1000)) : v, 0, 1e5f);
+            continue;
+        }
         if (e->slot == SPT_GR_TDEPTH) { tdepth = v; continue; }
         if (e->slot == SPT_LB_IOR) ior = v;
         if (e->slot >= 0 || e->slot == GLOSS) {
@@ -1728,20 +1734,16 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
         float x = fixed ? cval(g, v)[0] : e->def;
         if (e->slot == EMIT) {
             emit = v;
-        } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot <= FILMW) {
-            if (!fixed && (e->slot <= FILMW || gltf)) { /* a film and PHASE are constant: one that varies is left out */
+        } else if (e->slot == THIN || e->slot == ABBE || e->slot == DISP || e->slot == PHASE) {
+            if (!fixed && (e->slot == PHASE || gltf)) {
                 size_t k = strlen(dropped);
                 snprintf(dropped + k, sizeof dropped - k, " %s", e->name);
-                filmvaries |= e->slot <= FILMW && e->slot != PHASE;
                 continue;
             }
             if (!fixed) fail(g, "input '%s' must be constant", e->name);
             if (e->slot == THIN) thin = x != 0.0f;
             else if (e->slot == ABBE) abbe = x;
             else if (e->slot == PHASE) phase = x;
-            else if (e->slot == FILMW) filmw = x;
-            else if (e->slot == FILMT) filmt = x;
-            else if (e->slot == FILMI) filmi = x;
             else disp = x;
         } else if ((e->slot == DROP || e->slot == OPAQUE) && (!fixed || x != e->def)) {
             size_t k = strlen(dropped);
@@ -1754,11 +1756,12 @@ static void rgb_surface(SptGraph *g, const MtlxNode *n, SptMaterial *m) {
     }
     for (int k = 0; k < 3; k++) /* a layer that is absent everywhere needs no colour */
         if (present(g, weight[k])) put_rgb(g, cslot[k], colour[k]);
-    if (pbr) filmt *= 1000.0f;
-    if (filmvaries) filmw = 0.0f;
-    rec[SPT_LB_FILM] = fminf(fmaxf(filmw, 0.0f), 1.0f);
-    rec[SPT_LB_FILM + 1] = fminf(fmaxf(filmi, 1.0f), 3.0f);
-    rec[SPT_LB_FILM + 2] = fminf(fmaxf(filmt, 0.0f), 1e5f);
+    if (present(g, filmw) && present(g, filmt) &&
+        (g->part || !is_const(g, filmw.id) || !is_const(g, filmt.id) || !is_const(g, filmi.id)))
+        g->flags |= SPT_GF_FILM;
+    put(g, rec, SPT_LB_FILM, filmw, 1);
+    put(g, rec, SPT_LB_FILM + 1, filmi, 1);
+    put(g, rec, SPT_LB_FILM + 2, filmt, 1);
     if (present(g, weight[2])) {
         g->flags |= SPT_GF_GLASS | (thin ? SPT_GF_THIN : 0u);
         put(g, rec, SPT_GR_TDEPTH, tdepth, 1);
@@ -1855,6 +1858,15 @@ static void spectral_surface(SptGraph *g, const MtlxNode *n, const char *dir, Sp
         if (P[i].slot >= 0) put(g, m->rec0, P[i].slot, v, P[i].n);
         else if (P[i].slot == THIN && is_const(g, v.id)) thin = cval(g, v)[0] != 0.0f;
         else if (!is_const(g, v.id) || cval(g, v)[0] != 0.0f) fail(g, "input '%s' is not supported", P[i].name);
+    }
+    if (!wave && find(n, "thin_film_thickness_nm")) {
+        V w = clamp(g, to_float(g, in_f(g, n, "thin_film_weight", 1)), 0, 1);
+        V d = clamp(g, to_float(g, in_f(g, n, "thin_film_thickness_nm", 0)), 0, 1e5f);
+        V index = clamp(g, to_float(g, in_f(g, n, "thin_film_ior", 1.4f)), 1, 3);
+        if (present(g, w) && present(g, d)) g->flags |= SPT_GF_FILM;
+        put(g, m->rec0, SPT_LB_FILM, w, 1);
+        put(g, m->rec0, SPT_LB_FILM + 1, index, 1);
+        put(g, m->rec0, SPT_LB_FILM + 2, d, 1);
     }
     V prio = in_or(g, n, "priority", flt(g, 0.0f)); /* nested glass */
     if (!is_const(g, prio.id)) fail(g, "input '%s' must be constant", "priority");

@@ -84,6 +84,34 @@ def stack(base, nf, d, nm):
     return abs((a + b * e) / (1 + a * b * e)) ** 2
 
 
+def check_maps(a):
+    """Plate halves sample the interiors of black and white map regions."""
+    from check_surface_nodes import png
+    mesh = quad("m", 0, 1).split("f -4")[0] + (
+        "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3\nf 1/1 3/3 4/4\n")
+    png(a.out / "step.png", 16, 8, lambda x, y: (255 if x >= 8 else 0,) * 3)
+    params = "newmtl m\nKd 0.55 0.55 0.55\nlb_metalness 1\nlb_roughness 0.1\n"
+    film = "lb_thin_film_weight 1\nlb_thin_film_thickness 250\nlb_thin_film_ior 2.3\n"
+
+    def image(name, extra):
+        render(a, name, mesh, params + extra, 22, 16)
+        return read(a.out / (name + ".exr"))[2]
+
+    bare = image("map_bare", "")
+    full = image("map_full", film)
+    unit_ior = image("map_unit", film.replace("ior 2.3", "ior 1"))
+    good = True
+    for key in ("weight", "thickness", "ior"):
+        got = image("map_" + key, film + f"map_lb_thin_film_{key} step.png\n")
+        left = unit_ior if key == "ior" else bare
+        for lo, hi, ref in ((8, 24, left), (40, 56, full)):
+            error = max(abs(u-v) for y in range(8, 56) for j in range(80)
+                        for u, v in zip(got[y][j][lo:hi], ref[y][j][lo:hi]))
+            print(f"    mapped {key}, columns {lo}-{hi-1}: max absolute error {error:.3g}")
+            good &= error < 1e-4
+    return good
+
+
 def check_disabled(a):
     """Compare every decoded float, including the sign of zero."""
     current = a.bin
@@ -162,6 +190,8 @@ def main():
         ratio = sum(got) / sum(sky)
         print(f"    {name:12s} furnace: {100 * ratio:.2f} % of the sky (limit 100.1 %)")
         good &= 0.5 < ratio < 1.001
+
+    good &= check_maps(a)
 
     # A single image exercises oblique incidence, the partial dielectric
     # budget, the tinted metal and the coat. Compare individual spectral pixels.
