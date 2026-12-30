@@ -63,13 +63,18 @@ float lb_albedo_upper(float a, float f0, float mu) {
 struct LbWeights { vec3 coat_through; float spec_through, white_through; vec3 diffuse, metal_comp; };
 
 #ifdef LB_OPAQUE_FILM
+float lb_film_margin(float f0, float e) {
+    float low = 0.125*max(0.0,1.0-25.0*f0);
+    float window = lb_clamp01(min(12.0*e,2.0-8.0*e));
+    return (0.02+low) + (0.125*max(0.0,1.0-250.0*f0))*window;
+}
 float lb_film_f0(float f0, float nf) {
   float t = sqrt(f0), n = (1.0+t)/(1.0-t);
   nf = max(1.0,nf);
   float a = (1.0-nf)/(1.0+nf), b = (nf-n)/(nf+n);
   float x = (a+b)/(1.0+a*b), y = (a-b)/(1.0-a*b);
   float e = max(x*x,y*y);
-  float margin = 0.02 + 0.125 * max(0.0, 1.0 - 25.0 * f0);
+  float margin = lb_film_margin(f0,e);
   return e + margin * (1.0-e);
 }
 #endif
@@ -85,7 +90,7 @@ float lb_stack_cap(LbStack s, float f0) {
     }
     float b = (n-1.0)/(n+1.0);
     a = (a+b)/(1.0+a*b);
-    float margin = 0.02 + 0.125*max(0.0,1.0-25.0*f0);
+    float margin = lb_film_margin(f0,a*a);
     return lb_clamp01(a*a+margin*(1.0-a*a));
 }
 #endif
@@ -310,10 +315,19 @@ float lb_film_reflectance(float eta, float c, float nf, float d, float nm) {
 }
 #ifdef LB_OPAQUE_FILM
 // Complex Airy power, with the same denominator guard and passive root as lightbsdf.h.
+/* Avoid underflow of both squares in the complex normal wave. */
+float lb_wave_mod(float x, float y) {
+    float m = max(abs(x),abs(y));
+    if (m > 0.0 && (m < 1.0e-18 || m > 1.0e18)) {
+        x /= m; y /= m;
+        return m*sqrt(x*x+y*y);
+    }
+    return sqrt(x*x+y*y);
+}
 float lb_airy_c(float r, float x, float y, float cs, float sn) {
   float a = x*cs-y*sn, b = x*sn+y*cs;
   float num = (r+a)*(r+a)+b*b, den = (1.0+r*a)*(1.0+r*a)+r*b*(r*b);
-  return den > 1e-12 ? num/den : 1.0;
+  return den > 0.0 ? lb_clamp01(num/den) : 1.0;
 }
 vec2 lb_metal_index(float r) {
   r = clamp(r,0.0,0.999);
@@ -333,7 +347,7 @@ float lb_film_metal(vec2 index, float c, float nf, float d, float nm) {
   float cs = 1.0-2.0*sp*sp, sn = 2.0*sp*cp;
   float er = n*n-k*k, ei = 2.0*n*k;
   float re = (n-1.0)*(n+1.0)-k*k+c*c;
-  float hi = sqrt(0.5*(sqrt(re*re+ei*ei)+abs(re)));
+  float hi = sqrt(0.5*(lb_wave_mod(re,ei)+abs(re)));
   float lo = hi > 0.0 ? 0.5*ei/hi : 0.0;
   float qr = re >= 0.0 ? hi : lo, qi = re >= 0.0 ? lo : hi;
   float a = nf*c2, den = (a+qr)*(a+qr)+qi*qi;
@@ -458,9 +472,17 @@ float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float 
     bool matched = k == 0.0 && n == n0;
     if (c <= 0.0 || (!matched && k == 0.0 && exit2 <= 0.0)) return 1.0;
     float er = n*n-k*k, ei = 2.0*n*k, re = k == 0.0 ? exit2 : c <= 0.5 ? exit2-k*k : er-t;
-    float h = sqrt(0.5*(sqrt(re*re+ei*ei)+abs(re)));
-    float l = h > 0.0 ? 0.5*ei/h : 0.0;
-    float qr = matched ? n0*c : (re >= 0.0 ? h : l), qi = matched ? 0.0 : (re >= 0.0 ? l : h);
+    float qr, qi;
+    if (k == 0.0) {
+        /* Squaring a small positive exit2 can discard the entire modulus. */
+        qr = matched ? n0*c : sqrt(exit2);
+        qi = 0.0;
+    } else {
+        float h = sqrt(0.5*(lb_wave_mod(re,ei)+abs(re)));
+        float l = h > 0.0 ? 0.5*ei/h : 0.0;
+        qr = re >= 0.0 ? h : l;
+        qi = re >= 0.0 ? l : h;
+    }
     float sum = 0.0;
     for (int pol = 0; pol < 2; ++pol) {
         float A = 1.0, B = 0.0, C = 0.0, D = 1.0;
@@ -492,12 +514,21 @@ float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float 
         }
         float a = n0*c, yr = qr, yi = qi;
         if (pol != 0) {
-            float den = er*er+ei*ei;
             a = c/n0;
-            yr = (qr*er+qi*ei)/den;
-            yi = (qi*er-qr*ei)/den;
+            if (k == 0.0) {
+                yr = matched ? a : qr/er;
+            } else {
+                float den = er*er+ei*ei;
+                yr = (qr*er+qi*ei)/den;
+                yi = (qi*er-qr*ei)/den;
+            }
         }
         float x = a*(A+B*yi), y = -a*B*yr, z = D*yr, w = D*yi-C;
+        /* Normalize tiny terminal amplitudes before squaring them. */
+        float peak = max(max(abs(x),abs(y)),max(abs(z),abs(w)));
+        if (peak > 0.0 && peak < 1.0e-18) {
+            x /= peak; y /= peak; z /= peak; w /= peak;
+        }
         float den = (x+z)*(x+z)+(y+w)*(y+w);
         sum += den > 0.0 ? lb_clamp01(((x-z)*(x-z)+(y-w)*(y-w))/den) : 1.0;
     }

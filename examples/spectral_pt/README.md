@@ -375,7 +375,11 @@ and opaque dielectric highlights. The metal's colour determines normal
 reflectance (limited to 0.999). A fixed edge parameter of 0.65 selects one
 possible complex index. This is an approximation for an unknown metal.
 For plastic the largest normal reflectance over phase, plus 2 % of the
-remaining energy and up to another 12.5 % of it below F0 0.04, sets a Schlick ceiling. Clipping to it can darken grazing
+remaining energy and up to another 12.5 % of it below F0 0.04, sets a Schlick
+ceiling. For F0 below 0.004 and normal maximum E between 0 and 0.25,
+the renderer adds a further fraction of the remaining energy equal to
+`0.125 * (1 - 250*F0) * clamp(min(12*E, 2 - 8*E), 0, 1)`. This reduces
+clipping bias at the cost of less light for lower layers. Clipping can darken grazing
 reflections. It keeps the diffuse and subsurface budgets conservative.
 A film on an opaque base alone keeps all three wavelengths.
 
@@ -399,6 +403,12 @@ This avoids false total reflection when the squared cosine is too small
 to survive subtraction from one. For nearby indices at cosines up to 0.5,
 the stack factors the difference of squared indices before adding the
 incident normal term. Other layers still contribute normally.
+Lossless exits take the square root of the positive radicand directly.
+Very small terminal amplitudes share a common scale before squaring.
+For an absorbing substrate the complex modulus uses scaled components
+at extreme magnitudes. Single-film metal reflectance uses the clipped
+power ratio for every positive denominator, preserving transmission
+at narrow resonances. A zero denominator still returns full reflection.
 
 Near the critical angle, a rounded subtraction can put a layer on the
 wrong side of total reflection. When the incident index exceeds the

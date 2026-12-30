@@ -167,7 +167,7 @@ static int grazing(void) {
     }
     printf("grazing %d: peak %.5g -> %.5g, RMS %.5g -> %.5g\n",
            count,old,now,sqrt(old2/count),sqrt(now2/count));
-    return !(old > 0.13 && now < 0.07 && now2 < old2/9);
+    return !(old > 0.13 && now < 0.025 && now2 < old2/100);
 }
 
 static int film_furnace(void) {
@@ -204,7 +204,7 @@ static int film_furnace(void) {
         loss = fmax(loss,1-old-lb_weights(&p,mu[i]).spec_through);
     }
     printf("film furnace: peak %.5g, largest throughput reduction %.5g\n",peak,loss);
-    return peak > 1.01 || peak < 0.5;
+    return peak > 1.01 || peak < 0.5 || loss > 0.17;
 }
 
 static int stacks(void) {

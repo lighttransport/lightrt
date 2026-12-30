@@ -122,13 +122,18 @@ LB_FN int lb_film_opaque(const LbParams *p) {
 /* The film's reflectance on the opaque highlight is cut to Schlick's with this F0: the largest it has at normal
  * incidence for any thickness plus a reserve for grazing. Low-F0 bases
  * need more headroom. At and above F0=0.04 the reserve stays at 2%. */
+LB_FN float lb_film_margin(float f0, float e) {
+    float low = 0.125f*fmaxf(0.0f,1.0f-25.0f*f0);
+    float window = lb_clamp01(fminf(12.0f*e,2.0f-8.0f*e));
+    return (0.02f+low) + (0.125f*fmaxf(0.0f,1.0f-250.0f*f0))*window;
+}
 LB_FN float lb_film_f0(float f0, float nf) {
     float t = sqrtf(f0), n = (1.0f + t) / (1.0f - t);
     nf = fmaxf(1.0f, nf);
     float a = (1.0f - nf) / (1.0f + nf), b = (nf - n) / (nf + n);
     float x = (a + b) / (1.0f + a * b), y = (a - b) / (1.0f - a * b);
     float e = fmaxf(x * x, y * y);
-    float margin = 0.02f + 0.125f * fmaxf(0.0f, 1.0f - 25.0f * f0);
+    float margin = lb_film_margin(f0,e);
     return e + margin * (1.0f - e);
 }
 /* F0 of the opaque highlight, and with a film that of a Schlick reflectance never below the mix of both.
@@ -144,7 +149,7 @@ LB_FN float lb_stack_cap(LbStack s, float f0) {
     }
     float b = (n-1.0f)/(n+1.0f);
     a = (a+b)/(1.0f+a*b);
-    float margin = 0.02f + 0.125f*fmaxf(0.0f,1.0f-25.0f*f0);
+    float margin = lb_film_margin(f0,a*a);
     return lb_clamp01(a*a+margin*(1.0f-a*a));
 }
 LB_FN float lb_spec_f0(const LbParams *p) {
@@ -410,6 +415,15 @@ LB_FN float lb_critical_q2(float i, float n, float c, float approx) {
     return (float)(signum)*value*256.0f;
 }
 
+/* Avoid underflow of both squares in the complex normal wave. */
+LB_FN float lb_wave_mod(float x, float y) {
+    float m = fmaxf(fabsf(x),fabsf(y));
+    if (m > 0.0f && (m < 1.0e-18f || m > 1.0e18f)) {
+        x /= m; y /= m;
+        return m*sqrtf(x*x+y*y);
+    }
+    return sqrtf(x*x+y*y);
+}
 /* Product of characteristic matrices [A,-iB;-iC,D]. For p use
  * the dual admittance q/n^2. Normalize after each layer, since a
  * common real factor cancels from the reflection amplitude. */
@@ -424,9 +438,17 @@ LB_FN float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, 
     int matched = k == 0.0f && n == n0;
     if (c <= 0.0f || (!matched && k == 0.0f && exit2 <= 0.0f)) return 1.0f;
     float er = n*n-k*k, ei = 2.0f*n*k, re = k == 0.0f ? exit2 : c <= 0.5f ? exit2-k*k : er-t;
-    float h = sqrtf(0.5f*(sqrtf(re*re+ei*ei)+fabsf(re)));
-    float l = h > 0.0f ? 0.5f*ei/h : 0.0f;
-    float qr = matched ? n0*c : (re >= 0.0f ? h : l), qi = matched ? 0.0f : (re >= 0.0f ? l : h);
+    float qr, qi;
+    if (k == 0.0f) {
+        /* Squaring a small positive exit2 can discard the entire modulus. */
+        qr = matched ? n0*c : sqrtf(exit2);
+        qi = 0.0f;
+    } else {
+        float h = sqrtf(0.5f*(lb_wave_mod(re,ei)+fabsf(re)));
+        float l = h > 0.0f ? 0.5f*ei/h : 0.0f;
+        qr = re >= 0.0f ? h : l;
+        qi = re >= 0.0f ? l : h;
+    }
     float sum = 0.0f;
     for (int pol = 0; pol < 2; ++pol) {
         float A = 1.0f, B = 0.0f, C = 0.0f, D = 1.0f;
@@ -458,12 +480,21 @@ LB_FN float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, 
         }
         float a = n0*c, yr = qr, yi = qi;
         if (pol != 0) {
-            float den = er*er+ei*ei;
             a = c/n0;
-            yr = (qr*er+qi*ei)/den;
-            yi = (qi*er-qr*ei)/den;
+            if (k == 0.0f) {
+                yr = matched ? a : qr/er;
+            } else {
+                float den = er*er+ei*ei;
+                yr = (qr*er+qi*ei)/den;
+                yi = (qi*er-qr*ei)/den;
+            }
         }
         float x = a*(A+B*yi), y = -a*B*yr, z = D*yr, w = D*yi-C;
+        /* Normalize tiny terminal amplitudes before squaring them. */
+        float peak = fmaxf(fmaxf(fabsf(x),fabsf(y)),fmaxf(fabsf(z),fabsf(w)));
+        if (peak > 0.0f && peak < 1.0e-18f) {
+            x /= peak; y /= peak; z /= peak; w /= peak;
+        }
         float den = (x+z)*(x+z)+(y+w)*(y+w);
         sum += den > 0.0f ? lb_clamp01(((x-z)*(x-z)+(y-w)*(y-w))/den) : 1.0f;
     }
@@ -655,7 +686,8 @@ LB_FN void lb_metal_index(float r, float *n, float *k) {
 LB_FN float lb_airy_c(float r, float x, float y, float cs, float sn) {
     float a = x * cs - y * sn, b = x * sn + y * cs;
     float n = (r + a) * (r + a) + b * b, d = (1.0f + r * a) * (1.0f + r * a) + r * b * (r * b);
-    return d > 1e-12f ? n / d : 1.0f;
+    /* A positive tiny denominator can still describe a transparent resonance. */
+    return d > 0.0f ? lb_clamp01(n / d) : 1.0f;
 }
 /* Unpolarised reflectance at cosine c in air of a film (index nf, d nm) on a metal n + ik. */
 LB_FN float lb_film_metal(float n, float k, float c, float nf, float d, float nm) {
@@ -670,7 +702,7 @@ LB_FN float lb_film_metal(float n, float k, float c, float nf, float d, float nm
     /* Avoid subtracting nearly equal numbers for a black metal at grazing,
      * and reconstruct the smaller root component from 2 qr qi = ei. */
     float re = (n - 1.0f) * (n + 1.0f) - k * k + c * c;
-    float mod = sqrtf(re * re + ei * ei);
+    float mod = lb_wave_mod(re,ei);
     float hi = sqrtf(0.5f * (mod + fabsf(re)));
     float lo = hi > 0.0f ? 0.5f * ei / hi : 0.0f;
     float qr = re >= 0.0f ? hi : lo, qi = re >= 0.0f ? lo : hi;
