@@ -400,6 +400,14 @@ to survive subtraction from one. For nearby indices at cosines up to 0.5,
 the stack factors the difference of squared indices before adding the
 incident normal term. Other layers still contribute normally.
 
+Near the critical angle, a rounded subtraction can put a layer on the
+wrong side of total reflection. When the incident index exceeds the
+layer or lossless exit index, both are in [1,3], the cosine is in
+[2^-13,1) and the estimated squared normal wave number has magnitude
+below 0.00001, the stack computes its sign using base-512 integer
+arithmetic. This resolves cancellation for the supplied float inputs.
+It cannot recover distinctions lost when preparing those inputs.
+
 Zero thickness removes a layer. A single base layer uses the original
 film evaluation. Use `lb_thin_film_weight` for the base stack and
 `lb_coat` for the independently coated lobe. Stacks use constant indices

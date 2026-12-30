@@ -399,6 +399,51 @@ float lb_low_film(float eta, float c, float nf, float d, float nm) {
 }
 
 #ifdef LB_OPAQUE_FILM
+/* At critical incidence recover (i*c)^2 - (i-n)*(i+n) exactly
+ * before conversion to float. Indices use 23 fractional bits and c
+ * uses 36. Base 512 keeps every convolution and carry in int32.
+ * Distinct indices in [1,3] have critical cosine above 2^-13. */
+float lb_critical_q2(float i, float n, float c, float approx) {
+    if (!(i > n && n >= 1.0 && i <= 3.0 && c >= 0.0001220703125 && c < 1.0 &&
+          abs(approx) < 0.00001)) return approx;
+    int a = int(i * 8388608.0), b = int(n * 8388608.0);
+    int x[3], y[4], p[7], z[14];
+    for (int j = 0; j < 3; ++j) x[j] = (a >> (9*j)) & 511;
+    for (int j = 3; j >= 0; --j) {
+        c *= 512.0;
+        y[j] = int(c);
+        c -= float(y[j]);
+    }
+    for (int j = 0; j < 7; ++j) p[j] = 0;
+    for (int j = 0; j < 3; ++j)
+        for (int l = 0; l < 4; ++l) p[j+l] += x[j]*y[l];
+    for (int j = 0; j < 6; ++j) {
+        p[j+1] += p[j] >> 9;
+        p[j] &= 511;
+    }
+    for (int j = 0; j < 14; ++j) z[j] = 0;
+    for (int j = 0; j < 7; ++j)
+        for (int l = 0; l < 7; ++l) z[j+l] += p[j]*p[l];
+    for (int j = 0; j < 3; ++j)
+        for (int l = 0; l < 3; ++l)
+            z[8+j+l] -= (((a-b) >> (9*j)) & 511) * (((a+b) >> (9*l)) & 511);
+    /* Bias before shifting so even negative carries use a positive shift. */
+    for (int j = 0; j < 13; ++j) {
+        int biased = z[j] + 4194304;
+        z[j+1] += (biased >> 9) - 8192;
+        z[j] = biased & 511;
+    }
+    int signum = z[13] < 0 ? -1 : 1;
+    int carry = 0;
+    float value = 0.0;
+    for (int j = 0; j < 14; ++j) {
+        int digit = 512 + signum*z[j] + carry;
+        carry = (digit >> 9) - 1;
+        value = (value + float(digit & 511)) / 512.0;
+    }
+    return float(signum)*value*256.0;
+}
+
 /* Product of characteristic matrices [A,-iB;-iC,D]. For p use
  * the dual admittance q/n^2. Normalize after each layer, since a
  * common real factor cancels from the reflection amplitude. */
@@ -409,9 +454,10 @@ float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float 
      * normal term. Near normal incidence use the tangential form. */
     float normal2 = (n0*c)*(n0*c);
     float exit2 = c <= 0.5 ? (n-n0)*(n+n0)+normal2 : n*n-t;
+    if (k == 0.0) exit2 = lb_critical_q2(n0,n,c,exit2);
     bool matched = k == 0.0 && n == n0;
     if (c <= 0.0 || (!matched && k == 0.0 && exit2 <= 0.0)) return 1.0;
-    float er = n*n-k*k, ei = 2.0*n*k, re = c <= 0.5 ? exit2-k*k : er-t;
+    float er = n*n-k*k, ei = 2.0*n*k, re = k == 0.0 ? exit2 : c <= 0.5 ? exit2-k*k : er-t;
     float h = sqrt(0.5*(sqrt(re*re+ei*ei)+abs(re)));
     float l = h > 0.0 ? 0.5*ei/h : 0.0;
     float qr = matched ? n0*c : (re >= 0.0 ? h : l), qi = matched ? 0.0 : (re >= 0.0 ? l : h);
@@ -424,6 +470,7 @@ float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float 
             if (d <= 0.0) continue;
             float ni = layers.n[i], f2 = ni*ni;
             float q2 = c <= 0.5 || ni == n0 ? (ni-n0)*(ni+n0)+normal2 : f2-t;
+            q2 = lb_critical_q2(n0,ni,c,q2);
             float q = sqrt(abs(q2));
             float turn = q*d/nm, u = 1.0, v = 2.0*LB_PI*d/nm;
             if (turn > 0.00001) {
