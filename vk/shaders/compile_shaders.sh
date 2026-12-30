@@ -70,7 +70,8 @@ if [[ "${ONLY:-}" != "trace_materialx_path" ]]; then
     gen_small "${SH}/subd_trace_rtx.spv.h" subd_trace_rtx_spv "${SH}/subd_trace.comp" -DLRT_SUBD_RTX # ... AABB ray query
 fi
 # Built from many small functions: keep the calls, which glslang alone does not simplify.
-TARGET_ENV=vulkan1.2 bash "${SH}/../../scripts/compact_shader.sh" "${SH}/trace_materialx_path.comp" \
+# The module is over the 256 KB header limit, so it continues in an .inc file.
+TARGET_ENV=vulkan1.2 SPV_SPLIT=1 bash "${SH}/../../scripts/compact_shader.sh" "${SH}/trace_materialx_path.comp" \
     trace_materialx_path_spv "${SH}/trace_materialx_path.spv.h"
 
 T="${SH}/../../tests"
