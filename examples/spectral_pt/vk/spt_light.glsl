@@ -56,10 +56,13 @@ void view_add(uint i, uint cell, vec3 L) { // spt_view_add
 }
 
 #ifndef SPT_LB
+vec4 third_packet(float hero) {
+    return vec3(spt_third_nm(hero, 0), spt_third_nm(hero, 1), spt_third_nm(hero, 2)).xyzx;
+}
+
 void view_flush(uint i) {
     if (views[i].info == 0u) return;
-    const vec3 x = pc.hero + vec3(0.0, 1.0, 2.0) / 3.0;
-    splat(i, LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)).xyzx,
+    splat(i, third_packet(pc.hero),
           vec4(uintBitsToFloat(views[i].sum[0]), uintBitsToFloat(views[i].sum[1]), uintBitsToFloat(views[i].sum[2]), 0.0));
 }
 
@@ -104,9 +107,8 @@ void view_start(uint i) {
     S[i].valid = 0u;
     P[i].sample_ = 0x40000000u | pc.iter; // SPT_VIEW_PASS
     start_path(i);
-    const vec3 x = pc.hero + vec3(0.0, 1.0, 2.0) / 3.0;
     P[i].T = vec4(1.0, 1.0, 1.0, 0.0);
-    P[i].lam = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)).xyzx;
+    P[i].lam = third_packet(pc.hero);
     if (GLASS) { // start_path filled the media for other wavelengths
         for (int a = 0; a < SPT_MED_NOTE; a++) REC[med_base(i) + uint(a)] = cam_med(a);
         med_resolve(med_base(i), P[i].lam.xyz);
@@ -139,9 +141,7 @@ void light_start(uint i) {
     P[i].cone = 0.0;
     P[i].sigma = vec4(0.0);
     S[i].valid = 0u;
-    vec3 x = (pc.gather > 0.0 ? pc.hero : rnd(i, pass_, 0u, 0u)) + vec3(0.0, 1.0, 2.0) / 3.0;
-    vec4 lam = vec4(LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x)), 0.0);
-    lam.w = lam.x;
+    vec4 lam = third_packet(pc.gather > 0.0 ? pc.hero : rnd(i, pass_, 0u, 0u));
     vec4 T = vec4(vec3(float(NL) / 3.0), 0.0);
     const uint cells = AIM_CELLS;
     const float all = aim_cdf(3u * cells - 1u), ps = sun_share();

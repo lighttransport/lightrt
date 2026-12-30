@@ -319,6 +319,17 @@ void med_resolve(uint b, vec3 lam) {
     }
 }
 
+/* A rounded third can carry the phase to one too early. Both
+ * complementary thresholds round upward, so the strict comparison
+ * separates the two sides for binary32 hero values. */
+float spt_third_nm(float hero, int j) {
+    float offset = j == 1 ? 0.3333333432674408f : j == 2 ? 0.6666666865348816f : 0.0f;
+    float x = hero + offset;
+    float cut = j == 1 ? 0.6666666865348816f : 0.3333333432674408f;
+    if (x == 1.0f && hero < cut) return LAMBDA1;
+    return LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+}
+
 void start_path(uint i) {
     uint px = i % pc.w, py = i / pc.w, pass_ = P[i].sample_;
     P[i].alive = 1u;
@@ -333,9 +344,8 @@ void start_path(uint i) {
     }
     if (LB != 0u) { // lanes 0-2 a third of the range apart, scaled by 4/3 for the sums over 4
         for (uint j = 0u; j < 3u; j++) {
-            float x = hero + float(j) / 3.0;
             P[i].T[j] = float(NL) / 3.0;
-            P[i].lam[j] = LAMBDA0 + (LAMBDA1 - LAMBDA0) * (x - floor(x));
+            P[i].lam[j] = spt_third_nm(hero, int(j));
         }
         P[i].T.w = 0.0;
         P[i].lam.w = P[i].lam.x;

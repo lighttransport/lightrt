@@ -142,9 +142,8 @@ SPT_FN void spt_light_start(const SptKScene *s, uint32_t i, SptPath *p, SptRay *
     sh->valid = 0u;
     float hero = s->gather > 0.0f ? s->hero : spt_rnd(i, pass, 0u, 0u, s->seed);
     for (int j = 0; j < SPT_NLAMBDA; j++) {
-        float x = hero + (float)(j % 3) / 3.0f;
         p->T[j] = j < 3 ? (float)SPT_NLAMBDA / 3.0f : 0.0f;
-        p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+        p->lam[j] = spt_third_nm(hero, j % 3);
     }
     const float ps = s->has_sun ? s->p_sun / (s->p_sun + s->p_light) : 0.0f;
     const uint32_t cells = s->aimdir * s->aimdir;
@@ -252,9 +251,8 @@ SPT_FN void spt_k_view_start(const SptKScene *s, uint32_t i, SptPath *P, SptRay 
     spt_start_path(s, i, p, &rays[i]);
     p->dist = 0.0f;
     for (int j = 0; j < SPT_NLAMBDA; j++) {
-        float x = s->hero + (float)(j % 3) / 3.0f;
         p->T[j] = j < 3 ? 1.0f : 0.0f; /* the particle has the weight of its wavelengths */
-        p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+        p->lam[j] = spt_third_nm(s->hero, j % 3);
     }
     float *md = spt_med(s, i);
     if (md) spt_med_begin(s, md, s->cam_med, p->lam, p->sigma); /* for these wavelengths */
@@ -370,8 +368,7 @@ SPT_FN void spt_k_view_flush(const SptKScene *s, uint32_t i, float *xyz, float *
     float lam[SPT_NLAMBDA], L[SPT_NLAMBDA];
     if (!v->info) return;
     for (int j = 0; j < SPT_NLAMBDA; j++) {
-        const float x = s->hero + (float)(j % 3) / 3.0f; /* as spt_k_view_start */
-        lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+        lam[j] = spt_third_nm(s->hero, j % 3);
         L[j] = j < 3 ? v->sum[j] : 0.0f;
     }
     spt_splat(s->cmf, xyz + v->pixel * 3u, bands + v->pixel * (uint32_t)SPT_NBANDS, lam, L);

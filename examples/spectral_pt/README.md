@@ -62,6 +62,10 @@ later path weights and decisions even with thin films disabled.
 
 Camera samples and light splats use half-open 5 nm bands. The last band
 includes 780 nm because rounding can put the highest draw on that endpoint.
+In three-lane packets, adding a rounded third can reach one just before
+the ideal wrap. The camera, view and particle samplers keep those draws
+at 780 nm. This affects grid index 11,184,810 in lane 1 and 5,592,405
+in lane 2 (zero-based). The next draw in each lane wraps to 380 nm.
 
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`

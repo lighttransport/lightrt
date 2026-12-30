@@ -1206,6 +1206,17 @@ SPT_FN SptMedSurf spt_med_surface(const SptKScene *s, const float *md, uint32_t 
     f.crossed = !f.through && f.left >= 0 && spt_med_top(s, md, -1) != f.left;
     return f;
 }
+/* A rounded third can carry the phase to one too early. Both
+ * complementary thresholds round upward, so the strict comparison
+ * separates the two sides for binary32 hero values. */
+SPT_FN float spt_third_nm(float hero, int j) {
+    float offset = j == 1 ? 0.3333333432674408f : j == 2 ? 0.6666666865348816f : 0.0f;
+    float x = hero + offset;
+    float cut = j == 1 ? 0.6666666865348816f : 0.3333333432674408f;
+    if (x == 1.0f && hero < cut) return SPT_LAMBDA1;
+    return SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+}
+
 /* Starts the path of sample p->sample of pixel i. */
 SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r) {
     uint32_t px = i % s->w, py = i / s->w, pass = p->sample;
@@ -1224,9 +1235,8 @@ SPT_FN void spt_start_path(const SptKScene *s, uint32_t i, SptPath *p, SptRay *r
     }
     if (s->lb) { /* lanes 0-2 a third of the range apart, scaled by 4/3 for the sums over 4 */
         for (int j = 0; j < 3; j++) {
-            float x = hero + (float)j / 3.0f;
             p->T[j] = (float)SPT_NLAMBDA / 3.0f;
-            p->lam[j] = SPT_LAMBDA0 + (SPT_LAMBDA1 - SPT_LAMBDA0) * (x - floorf(x));
+            p->lam[j] = spt_third_nm(hero, j);
         }
         p->T[3] = 0.0f;
         p->lam[3] = p->lam[0];
