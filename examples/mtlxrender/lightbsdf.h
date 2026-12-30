@@ -371,10 +371,13 @@ LB_FN float lb_low_film(float eta, float c, float nf, float d, float nm) {
 LB_FN float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, float c, float nm) {
     c = lb_clamp01(c);
     float t = n0*n0*(1.0f-c*c);
-    /* For matched media the normal component survives even when 1-c*c rounds to one. */
+    /* At grazing, factor the index difference before adding the small
+     * normal term. Near normal incidence use the tangential form. */
+    float normal2 = (n0*c)*(n0*c);
+    float exit2 = c <= 0.5f ? (n-n0)*(n+n0)+normal2 : n*n-t;
     int matched = k == 0.0f && n == n0;
-    if (c <= 0.0f || (!matched && k == 0.0f && n*n <= t)) return 1.0f;
-    float er = n*n-k*k, ei = 2.0f*n*k, re = er-t;
+    if (c <= 0.0f || (!matched && k == 0.0f && exit2 <= 0.0f)) return 1.0f;
+    float er = n*n-k*k, ei = 2.0f*n*k, re = c <= 0.5f ? exit2-k*k : er-t;
     float h = sqrtf(0.5f*(sqrtf(re*re+ei*ei)+fabsf(re)));
     float l = h > 0.0f ? 0.5f*ei/h : 0.0f;
     float qr = matched ? n0*c : (re >= 0.0f ? h : l), qi = matched ? 0.0f : (re >= 0.0f ? l : h);
@@ -385,7 +388,9 @@ LB_FN float lb_stack_power(LbStack layers, int rev, float n0, float n, float k, 
             int i = rev != 0 ? 3-j : j;
             float d = layers.d[i];
             if (d <= 0.0f) continue;
-            float f2 = layers.n[i]*layers.n[i], q2 = layers.n[i] == n0 ? (n0*c)*(n0*c) : f2-t, q = sqrtf(fabsf(q2));
+            float ni = layers.n[i], f2 = ni*ni;
+            float q2 = c <= 0.5f || ni == n0 ? (ni-n0)*(ni+n0)+normal2 : f2-t;
+            float q = sqrtf(fabsf(q2));
             float turn = q*d/nm, u = 1.0f, v = 2.0f*LB_PI*d/nm;
             if (turn > 0.00001f) {
                 if (q2 < 0.0f) {

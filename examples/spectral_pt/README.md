@@ -396,7 +396,9 @@ lb_coat_film_stack 1.4 75
 At grazing incidence a layer or lossless substrate with the same index
 as the incident medium uses the incident normal wave number directly.
 This avoids false total reflection when the squared cosine is too small
-to survive subtraction from one. Other layers still contribute normally.
+to survive subtraction from one. For nearby indices at cosines up to 0.5,
+the stack factors the difference of squared indices before adding the
+incident normal term. Other layers still contribute normally.
 
 Zero thickness removes a layer. A single base layer uses the original
 film evaluation. Use `lb_thin_film_weight` for the base stack and
