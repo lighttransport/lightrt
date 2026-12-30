@@ -33,7 +33,7 @@ TP  = $(LIGHTRT)/lightrt_c_tri.c $(LIGHTRT)/lightrt_c.c \
       $(wildcard $(TINYEXR)/src/*.c) \
       $(if $(VK),$(LIGHTRT)/lightrt_vkew.c $(LIGHTRT)/lightrt_c_subd.c,)
 # the BSDF that spt_kernel.h includes
-LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) $(addprefix ../mtlxrender/,spectral.h light_volume.h vdb_volume.h) spt_volume.h spt_scatter.h
+LB_H = $(wildcard ../mtlxrender/lightbsdf*.h ../mtlxrender/wave_lobes.*) $(addprefix ../mtlxrender/,spectral.h roulette_grid.h light_volume.h vdb_volume.h) spt_volume.h spt_scatter.h
 # MaterialX documents, geometry and images are read by mtlxrender's sources
 MTLX = $(addprefix ../mtlxrender/,mtlx_doc.c mtlx_xml.c mtlx_eval.c texture.c color.c gltf_load.c mesh_build.c \
          obj_load.c material_bind.c spectrum_parse.c spectrum_fit.c spectral_texture.c vdb_volume.c vdb_material.c third_party_impl.c \

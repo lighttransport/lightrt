@@ -1,3 +1,4 @@
+#include "roulette_grid.h"
 #include "pathtrace.h"
 #include "pathtrace_internal.h"
 #include "bsdf.h"
@@ -287,7 +288,7 @@ static v3 trace_path(const Scene *s, const MtlxDoc *doc, const MaterialBinding *
         if (depth >= 3) {
             float q = clampf(v3_maxc(throughput), 0.02f, 0.95f);
             if (pcg32_f(rng) >= q) break;
-            throughput = v3_scale(throughput, 1.0f / q);
+            throughput = v3_scale(throughput, 1.0f / rr_grid_probability(q));
         }
 
         /* A refraction crosses the interface: toggle in/out of the medium and,

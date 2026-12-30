@@ -129,7 +129,8 @@ static inline int volume_step(VolumePath *p, lrt_ray *ray, float tmax, float fla
     const float m = lv_max3(T);
     if (m < 0.5f) { /* roulette; white media keep their paths */
         if (!(lv_rnd(&p->rng) < 2.0f * m)) return LV_END;
-        for (int j = 0; j < 3; j++) T[j] /= 2.0f * m;
+        const float q = rr_grid_probability(2.0f * m);
+        for (int j = 0; j < 3; j++) T[j] /= q;
     }
     const float l = 1.0f / sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
     ray->org[0] = P.x; ray->org[1] = P.y; ray->org[2] = P.z;

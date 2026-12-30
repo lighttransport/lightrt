@@ -279,7 +279,8 @@ SPT_FN void spt_accum(const float *cmf, float *xyz, float *bands, const float *l
         float c[3];
         spt_cmf(cmf, lam[j], c);
         for (int k = 0; k < 3; k++) xyz[k] += L[j] * c[k] * w;
-        int b = (int)((lam[j] - SPT_LAMBDA0) / 5.0f);
+        /* The last draw below one can round to exactly 780 nm. */
+        int b = lam[j] == SPT_LAMBDA1 ? SPT_NBANDS - 1 : (int)((lam[j] - SPT_LAMBDA0) / 5.0f);
         if (b >= 0 && b < SPT_NBANDS) bands[b] += L[j] * w / 5.0f;
     }
 }
@@ -580,6 +581,7 @@ SPT_FN int spt_roulette(SptPath *p, float u, float qmax) {
     q = fminf(q, qmax);
     if (q >= 1.0f) return 1;
     if (u >= q) return 0;
+    q = rr_grid_probability(q);
     for (int j = 0; j < SPT_NLAMBDA; j++) p->T[j] /= q;
     return 1;
 }

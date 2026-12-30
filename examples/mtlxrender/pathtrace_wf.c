@@ -1,3 +1,4 @@
+#include "roulette_grid.h"
 #include "pathtrace_wf.h"
 #include "bsdf.h"
 #include "mtlx_eval.h"
@@ -233,7 +234,7 @@ static void apply_rr(Path *path, const int *active, int M, int depth) {
         if (!p->alive) continue;
         float q = clampf(v3_maxc(p->thr), 0.02f, 0.95f);
         if (pcg32_f(&p->rng) >= q) { p->alive = 0; }
-        else p->thr = v3_scale(p->thr, 1.0f / q);
+        else p->thr = v3_scale(p->thr, 1.0f / rr_grid_probability(q));
     }
 }
 

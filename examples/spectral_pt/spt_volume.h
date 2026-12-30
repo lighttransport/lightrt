@@ -122,7 +122,8 @@ SPT_FN void spt_k_volume(const SptKScene *s, uint32_t i, SptPath *P, SptRay *ray
     const float m = lv_max3(p->T);
     if (m < 0.5f) { /* roulette; white media keep their paths */
         if (!(lv_rnd(&g) < 2.0f * m)) { p->alive = 0u; spt_inert(r); return; }
-        for (int j = 0; j < 3; j++) p->T[j] /= 2.0f * m;
+        const float q = rr_grid_probability(2.0f * m);
+        for (int j = 0; j < 3; j++) p->T[j] /= q;
     }
 }
 

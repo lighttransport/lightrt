@@ -72,7 +72,8 @@ SPT_FN void spt_splat(const float *cmf, float *xyz, float *bands, const float *l
         float c[3];
         spt_cmf(cmf, lam[j], c);
         for (int k = 0; k < 3; k++) spt_splat_add(&xyz[k], L[j] * c[k] * w);
-        int b = (int)((lam[j] - SPT_LAMBDA0) / 5.0f);
+        /* The last draw below one can round to exactly 780 nm. */
+        int b = lam[j] == SPT_LAMBDA1 ? SPT_NBANDS - 1 : (int)((lam[j] - SPT_LAMBDA0) / 5.0f);
         if (b >= 0 && b < SPT_NBANDS) spt_splat_add(&bands[b], L[j] * w / 5.0f);
     }
 }
@@ -629,7 +630,8 @@ SPT_FN void spt_k_light_shade(const SptKScene *s, uint32_t i, SptPath *P, SptRay
     if (depth >= 2u) {
         const float a = fminf(after / before, 0.95f);
         if (spt_rnd(i, pass, d1, 5u, s->seed) >= a) return;
-        for (int j = 0; j < 3; j++) p->T[j] /= a;
+        const float q = rr_grid_probability(a);
+        for (int j = 0; j < 3; j++) p->T[j] /= q;
     }
     float org[3];
     for (int c = 0; c < 3; c++) org[c] = sp.p[c] + (side > 0.0f ? s->eps : -s->eps) * n[c];

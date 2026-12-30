@@ -14,6 +14,7 @@
  * to the exit point for both direct NEE and BSDF-sampled elastic paths. The subsurface random walk
  * uses the lane-0 albedo, interior medium absorption is per lane, and scattering is treated as grey.
  */
+#include "roulette_grid.h"
 #include "pathtrace.h"
 #include "pathtrace_internal.h"
 
@@ -719,6 +720,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             if (depth >= 3) {
                 float q = clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.02f, 0.95f);
                 if (pcg32_f(rng) >= q) break;
+                q = rr_grid_probability(q);
                 for (int i = 0; i < 3; ++i) thr[i] /= q;
             }
             v3 wi = v3_make((float)wi3[0], (float)wi3[1], (float)wi3[2]);
@@ -936,6 +938,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
             if (depth >= 3) {
                 float q = clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.02f, 0.95f);
                 if (pcg32_f(rng) >= q) break;
+                q = rr_grid_probability(q);
                 for (int i = 0; i < 3; ++i) thr[i] /= q;
             }
             ray = pt_make_ray(hi.P, wi_f, hi.Ng, 1e30f);
@@ -995,6 +998,7 @@ static v3 trace_spec(const Job *j, lrt_ray ray, const float nm[3], const float p
         if (depth >= 3) { /* Russian roulette on the brightest lane */
             float q = clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.02f, 0.95f);
             if (pcg32_f(rng) >= q) break;
+            q = rr_grid_probability(q);
             for (int i = 0; i < 3; ++i) thr[i] /= q;
         }
 

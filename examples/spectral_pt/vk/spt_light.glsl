@@ -14,7 +14,8 @@ void splat(uint i, vec4 lam, vec4 L) {
             uint a = i * 3u + k, old = xyz_bits[a], seen;
             while ((seen = atomicCompSwap(xyz_bits[a], old, floatBitsToUint(uintBitsToFloat(old) + L[j] * c[k] * w))) != old) old = seen;
         }
-        int b = int((lam[j] - LAMBDA0) / 5.0);
+        // The last draw below one can round to exactly 780 nm.
+        int b = lam[j] == LAMBDA1 ? int(NBANDS) - 1 : int((lam[j] - LAMBDA0) / 5.0);
         if (b >= 0 && b < int(NBANDS)) {
             uint a = i * NBANDS + uint(b), old = band_bits[a], seen;
             while ((seen = atomicCompSwap(band_bits[a], old, floatBitsToUint(uintBitsToFloat(old) + L[j] * w / 5.0))) != old) old = seen;
@@ -559,7 +560,7 @@ void light_shade(uint i) {
     if (depth >= 2u) {
         const float a = min(after / before, 0.95);
         if (rnd(i, pass_, d1, 5u) >= a) return;
-        T.xyz /= a;
+        T.xyz /= rr_grid_probability(a);
     }
     float lr[8];
     set_ray(lr, sp.p + (side > 0.0 ? pc.eps : -pc.eps) * n, o, 0.0, 1e30);

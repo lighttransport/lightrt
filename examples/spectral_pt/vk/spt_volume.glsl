@@ -250,7 +250,7 @@ bool lv_roulette(inout vec3 T) {
     const float m = max3(T);
     if (m >= 0.05) return true;
     if (!(lv_rnd() < m * 10.0)) return false;
-    T /= m * 10.0;
+    T /= rr_grid_probability(m * 10.0);
     return true;
 }
 
@@ -502,7 +502,7 @@ void volume(uint i) {
     const float m = max3(T);
     if (m < 0.5) {
         if (!(lv_rnd() < 2.0 * m)) { P[i].alive = 0u; inert_ray(i); return; }
-        P[i].T.xyz = T / (2.0 * m);
+        P[i].T.xyz = T / rr_grid_probability(2.0 * m);
     }
 }
 

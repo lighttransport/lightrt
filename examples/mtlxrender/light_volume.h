@@ -27,6 +27,7 @@
 #define LIGHT_VOLUME_H_
 
 #include <math.h>
+#include "roulette_grid.h"
 #include <stdint.h>
 
 #include "tinyvdb_bricks_device.h"
@@ -236,8 +237,9 @@ LV_FN float lv_majorant(const LvScene *s, const LvLanes *L, LvState *w, float t,
 LV_FN int lv_roulette(float T[3], LvRng *r) {
     const float m = lv_max3(T);
     if (m >= 0.05f) return 1;
-    const float q = m * 10.0f;
-    if (!(lv_rnd(r) < q)) return 0;
+    const float threshold = m * 10.0f;
+    if (!(lv_rnd(r) < threshold)) return 0;
+    const float q = rr_grid_probability(threshold);
     for (int j = 0; j < 3; j++) T[j] /= q;
     return 1;
 }

@@ -174,7 +174,8 @@ void accum(uint i, vec4 lam, vec4 L) {
         xyz[i * 3u] += L[j] * c.x * w;
         xyz[i * 3u + 1u] += L[j] * c.y * w;
         xyz[i * 3u + 2u] += L[j] * c.z * w;
-        int b = int((lam[j] - LAMBDA0) / 5.0);
+        // The last draw below one can round to exactly 780 nm.
+        int b = lam[j] == LAMBDA1 ? int(NBANDS) - 1 : int((lam[j] - LAMBDA0) / 5.0);
         if (b >= 0 && b < int(NBANDS)) bands[i * NBANDS + uint(b)] += L[j] * w / 5.0;
     }
 }
@@ -484,11 +485,16 @@ vec3 hg(float g, vec3 d, float u1, float u2) {
 }
 
 // Russian roulette on the largest lane (q <= qmax); false if killed
+// Same 24-bit draw grid as rnd() and lv_rnd().
+float rr_grid_probability(float q) {
+    return ceil(q * 16777216.0) * (1.0 / 16777216.0);
+}
+
 bool roulette(inout vec4 T, float u, float qmax) {
     float q = min(max(max(T.x, T.y), max(T.z, T.w)), qmax);
     if (q >= 1.0) return true;
     if (u >= q) return false;
-    T /= q;
+    T /= rr_grid_probability(q);
     return true;
 }
 

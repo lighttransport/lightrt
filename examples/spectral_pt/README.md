@@ -55,6 +55,14 @@ Lambertian surfaces), `spt_shade_lb` (opaque LightBSDF surfaces) and
 `spt_shade_glass` (glass, hair and the other lobes). A scene runs only those it
 needs. `vk/spt_light.glsl` is the port of `spt_light.h`.
 
+Roulette draws are multiples of 2⁻²⁴. A path survives when the draw is
+strictly below q. CPU, CUDA and Vulkan divide surviving throughput by
+ceil(q × 2²⁴) / 2²⁴, the fraction of draws that survive. This can change
+later path weights and decisions even with thin films disabled.
+
+Camera samples and light splats use half-open 5 nm bands. The last band
+includes 780 nm because rounding can put the highest draw on that endpoint.
+
 Outputs: `<prefix>.exr`, an emissive spectral EXR (80 bands of 5 nm centred at
 382.5…777.5 nm, mean spectral radiance per band), and `<prefix>.ppm`
 (CIE 1931 2° → linear sRGB, `--exposure`, sRGB OETF; a flat spectral radiance
