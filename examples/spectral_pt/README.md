@@ -393,6 +393,11 @@ lb_coat_ior 1.5
 lb_coat_film_stack 1.4 75
 ```
 
+At grazing incidence a layer or lossless substrate with the same index
+as the incident medium uses the incident normal wave number directly.
+This avoids false total reflection when the squared cosine is too small
+to survive subtraction from one. Other layers still contribute normally.
+
 Zero thickness removes a layer. A single base layer uses the original
 film evaluation. Use `lb_thin_film_weight` for the base stack and
 `lb_coat` for the independently coated lobe. Stacks use constant indices

@@ -133,8 +133,24 @@ def stacks(a, table, sky):
             raise ValueError("invalid stack accepted")
 
 
+def grazing(a):
+    # All four media have the same index. No reflected light should reach
+    # the camera, even when 1-c*c rounds to one in some microfacet samples.
+    (a.out / "matched.nk").write_text("380 1 0\n780 1 0\n")
+    base = BASE.replace("gold.nk", "matched.nk").replace("lb_roughness 0.02", "lb_roughness 0")
+    mesh = plate(math.degrees(math.acos(0.00013)))
+    for tag, index in (("matched", 1), ("contrast", 1.5)):
+        mtl = base + f"lb_film_stack {index} 50 {index} 50\n"
+        bands = render(a, "grazing_" + tag, mesh, mtl, 0.0005, 8)
+        mean = sum(bands) / len(bands)
+        print(f"{a.backend} grazing {tag} mean {mean:.8g}")
+        if not (0 <= mean < 1e-8 if index == 1 else 0.8 < mean < 1.1):
+            raise ValueError("incorrect grazing stack response")
+
+
 def check(a):
     a.out.mkdir(exist_ok=True, parents=True)
+    grazing(a)
     data = GOLD.read_text()
     (a.out / "gold.nk").write_text(data)
     table = [tuple(map(float, line.split())) for line in data.splitlines() if line and not line.startswith("#")]
