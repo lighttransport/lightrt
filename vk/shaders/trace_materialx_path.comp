@@ -4,6 +4,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "lightbsdf.glsl"
 #include "lightbsdf_spectral.glsl"
+// Scene spectral tables (binding 12; declared before spectral.glsl, which reads them): 401 CDF
+// values of the wavelength density over the 400 1-nm cells of 380-780 nm, 400 illuminant values
+// (white Y = 1), and a flag (1: the illuminant table is present). Always 802 floats; a uniform
+// CDF and no illuminant reproduce the uniform hero set under D65.
+layout(binding=12, scalar) readonly buffer SpectralScene { float specScene[]; };
 #include "spectral.glsl"
 
 // Headless triangle MaterialX/OpenPBR path tracer. All variable-sized inputs
@@ -23,6 +28,9 @@ layout(binding=9, scalar) writeonly buffer Output { float outputPixels[]; };
 // Per-material fluorescence for the spectral mode: FLUOR_STRIDE floats, yield, excitation
 // spectrum8 (lo, hi), emission spectrum8 (lo, hi), reserved. Empty = no material fluoresces.
 layout(binding=10, scalar) readonly buffer Fluor { float fluor[]; };
+// Per-material explicit spectral inputs for the spectral mode: SPECTRA_STRIDE floats (flags,
+// spectrum8 pairs, Sellmeier b/c). Empty = every colour lifts from RGB.
+layout(binding=11, scalar) readonly buffer Spectra { float spectra[]; };
 
 layout(push_constant, scalar) uniform Push {
   mat4 invViewProj;
@@ -36,6 +44,7 @@ layout(push_constant, scalar) uniform Push {
 const float PI = 3.14159265358979323846;
 const uint MAT_STRIDE = 80u;
 const uint FLUOR_STRIDE = 18u;
+const uint SPECTRA_STRIDE = 45u;
 const uint GRAPH_OUTPUTS = 48u;
 const uint GRAPH_HEADER = 50u;
 const uint GRAPH_NODE = 21u;
@@ -336,7 +345,7 @@ void main(){
     // Hero set: three wavelengths on the 1 nm cells, uniform density 1/400, stratified over the samples.
     vec3 nm=vec3(0.0),lanePdf=vec3(1.0/400.0);
     if(spectralMode){float u=(float(s)+rnd(seed))/float(max(pc.frame.z,1u));
-      nm=vec3(380.0+400.0*fract(u),380.0+400.0*fract(u+1.0/3.0),380.0+400.0*fract(u+2.0/3.0));}
+      vksp_hero(u,nm,lanePdf);}
     // nmPath carries the path's wavelengths: the hero set until a fluorescence event changes
     // the incident wavelength; nm (the hero set) stays for the output observer.
     vec3 nmPath=nm;
@@ -449,6 +458,24 @@ void main(){
         vksp_s8_from_rgb(clamp(coatColor,vec3(0.0),vec3(1.0)),s8lo,s8hi);
         lsp.coat_lo=s8lo;lsp.coat_hi=s8hi;lsp.coat_roughness=coatRough;lsp.coat_ior=coatIor;
         lsp.coat_b=vec3(0.0);lsp.coat_c=vec3(0.0);
+        // Explicit spectral inputs (binding 11): spectrum8 colours and Sellmeier indices replace
+        // the RGB lift and the Abbe conversion.
+        if(uint(spectra.length())>=(uint(h.mat)+1u)*SPECTRA_STRIDE){
+          uint sb=uint(h.mat)*SPECTRA_STRIDE;
+          int sf=int(round(spectra[sb]));
+          if((sf&1)!=0){lsp.base_lo=vec4(spectra[sb+1u],spectra[sb+2u],spectra[sb+3u],spectra[sb+4u]);
+            lsp.base_hi=vec4(spectra[sb+5u],spectra[sb+6u],spectra[sb+7u],spectra[sb+8u]);}
+          if((sf&2)!=0){lsp.trans_lo=vec4(spectra[sb+9u],spectra[sb+10u],spectra[sb+11u],spectra[sb+12u]);
+            lsp.trans_hi=vec4(spectra[sb+13u],spectra[sb+14u],spectra[sb+15u],spectra[sb+16u]);}
+          if((sf&4)!=0){lsp.sss_lo=vec4(spectra[sb+17u],spectra[sb+18u],spectra[sb+19u],spectra[sb+20u]);
+            lsp.sss_hi=vec4(spectra[sb+21u],spectra[sb+22u],spectra[sb+23u],spectra[sb+24u]);}
+          if((sf&8)!=0){lsp.coat_lo=vec4(spectra[sb+25u],spectra[sb+26u],spectra[sb+27u],spectra[sb+28u]);
+            lsp.coat_hi=vec4(spectra[sb+29u],spectra[sb+30u],spectra[sb+31u],spectra[sb+32u]);}
+          if((sf&16)!=0){lsp.specular_b=vec3(spectra[sb+33u],spectra[sb+34u],spectra[sb+35u]);
+            lsp.specular_c=vec3(spectra[sb+36u],spectra[sb+37u],spectra[sb+38u]);}
+          if((sf&32)!=0){lsp.coat_b=vec3(spectra[sb+39u],spectra[sb+40u],spectra[sb+41u]);
+            lsp.coat_c=vec3(spectra[sb+42u],spectra[sb+43u],spectra[sb+44u]);}
+        }
         lsp.thin_walled=materials[mb+51u]!=0.0;lsp.compensate=lbModel==2;
         // Fluorescence comes from the per-material buffer (binding 10); the skin model stays in
         // the CPU spectral tracer.

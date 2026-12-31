@@ -402,7 +402,8 @@ if(BUILD_TESTING)
         # LightBSDF GLSL port against the C header and the Lean rows, and a
         # furnace through trace_materialx_path.comp. Skips without a device.
         add_executable(lightbsdf_vk_test
-            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c tests/test_lightbsdf_vk.c)
+            lightrt_vkew.c lightrt_c_tri.c lightrt_c_subd.c
+            examples/mtlxrender/wavelength_sampler.c tests/test_lightbsdf_vk.c)
         target_include_directories(lightbsdf_vk_test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/mtlxrender

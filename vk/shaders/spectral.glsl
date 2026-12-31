@@ -2,7 +2,9 @@
 // colour / uplift functions) and examples/mtlxrender/dispersion.h (Abbe number as Sellmeier).
 // The tables are the ones of examples/mtlxrender/spectral_tables.inc (generated there by
 // scripts/spectral-uplift-tables.py from the CIE 1931 2-degree observer and CIE D65).
-// Include lightbsdf.glsl and lightbsdf_spectral.glsl first (sp_s8_eval).
+// Include lightbsdf.glsl and lightbsdf_spectral.glsl first (sp_s8_eval), and declare the
+// SpectralScene SSBO before this file: 401 wavelength CDF values on the 400 1-nm cells, 400
+// illuminant values (white Y = 1), and a flag (1 when the illuminant table is present).
 
 const float VKSP_LAMBDA_MIN = 380.0;
 const float VKSP_LAMBDA_MAX = 780.0;
@@ -138,6 +140,47 @@ float vksp_d65(float nm) {
   return (VKSP_D65[j] + f * (VKSP_D65[j + 1] - VKSP_D65[j])) * VKSP_D65_SCALE;
 }
 
+// Layout of the SpectralScene binding (binding 12, declared before this include): the wavelength
+// density CDF over the 400 1-nm cells (401 values), the scene illuminant on the 400 cells
+// (white Y = 1), and a flag: 1 when an illuminant table was supplied.
+const uint VKSP_SCENE_CDF = 0u;
+const uint VKSP_SCENE_ILLUM = 401u;
+const uint VKSP_SCENE_FLAG = 801u;
+
+// tab_at of the scene illuminant: the supplied 400-cell table when present, else D65.
+float vksp_illum(float nm) {
+  if (specScene[VKSP_SCENE_FLAG] > 0.5) {
+    int c = int(clamp(floor(nm - VKSP_LAMBDA_MIN), 0.0, 399.0));
+    return specScene[VKSP_SCENE_ILLUM + uint(c)];
+  }
+  return vksp_d65(nm);
+}
+
+// wl_invert (wavelength_sampler.h): inverse CDF on the 400 1-nm cells; f in [0,1). The cell
+// mass serves as the density per nm (cells are 1 nm wide).
+float vksp_wl_invert(float f, out float pdf) {
+  int lo = 0, hi = 399;
+  while (lo < hi) {
+    int mid = (lo + hi + 1) >> 1;
+    if (specScene[VKSP_SCENE_CDF + uint(mid)] <= f) lo = mid; else hi = mid - 1;
+  }
+  float c0 = specScene[VKSP_SCENE_CDF + uint(lo)];
+  float c1 = specScene[VKSP_SCENE_CDF + uint(lo) + 1u];
+  float m = c1 - c0;
+  float t = clamp(m > 0.0 ? (f - c0) / m : 0.5, 0.0, 0.999999);
+  pdf = m;
+  return VKSP_LAMBDA_MIN + float(lo) + t;
+}
+
+// wl_hero: the hero set for u in [0,1): nm lanes and their densities (per nm). The CDF read is
+// the defensive mixture p = 0.8 q + 0.2/400 built by the host, or uniform when none was given.
+void vksp_hero(float u, out vec3 nm, out vec3 pdf) {
+  float p0, p1, p2;
+  nm = vec3(vksp_wl_invert(fract(u), p0), vksp_wl_invert(fract(u + 1.0 / 3.0), p1),
+            vksp_wl_invert(fract(u + 2.0 / 3.0), p2));
+  pdf = vec3(p0, p1, p2);
+}
+
 // sp_cmf: CIE 1931 2-degree observer at nm (5 nm table, linear).
 vec3 vksp_cmf(float nm) {
   float u = (nm - VKSP_LAMBDA_MIN) * 0.2;
@@ -154,17 +197,18 @@ vec3 vksp_xyz_to_rgb(vec3 xyz) {
               0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z);
 }
 
-// pt_spectral lift: radiance of the RGB colour under D65 at the three wavelengths.
-// A flat colour (rgb, rgb, rgb) lifts to a flat spectrum, so white stays white.
+// pt_spectral lift: radiance of the RGB colour under the scene illuminant at the three
+// wavelengths (D65 when no illuminant table was supplied). A flat colour (rgb, rgb, rgb) lifts
+// to a flat spectrum, so white stays white.
 vec3 vksp_lift(vec3 rgb, vec3 nm) {
   float m = max(rgb.x, max(rgb.y, rgb.z));
   if (!(m > 0.0)) return vec3(0.0);
   vec3 in3 = max(rgb, vec3(0.0)) / m;
   vec4 lo, hi;
   vksp_s8_from_rgb(in3, lo, hi);
-  return m * vec3(sp_s8_eval(lo, hi, nm.x, 0.0, 1.0) * vksp_d65(nm.x),
-                  sp_s8_eval(lo, hi, nm.y, 0.0, 1.0) * vksp_d65(nm.y),
-                  sp_s8_eval(lo, hi, nm.z, 0.0, 1.0) * vksp_d65(nm.z));
+  return m * vec3(sp_s8_eval(lo, hi, nm.x, 0.0, 1.0) * vksp_illum(nm.x),
+                  sp_s8_eval(lo, hi, nm.y, 0.0, 1.0) * vksp_illum(nm.y),
+                  sp_s8_eval(lo, hi, nm.z, 0.0, 1.0) * vksp_illum(nm.z));
 }
 
 // lb_sellmeier_from_abbe (dispersion.h): nd at 587.56 nm, Abbe number V. All zero: no dispersion.

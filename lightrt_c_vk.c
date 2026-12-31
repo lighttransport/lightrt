@@ -3200,13 +3200,13 @@ typedef struct material_path_push {
 } material_path_push;
 
 static vk_pipeline *material_path_get_pipeline(lrt_vk_engine *e) {
-    VkDescriptorType types[11];
+    VkDescriptorType types[13];
     uint32_t i;
     if (e->material_path_pipe.valid) return &e->material_path_pipe;
     types[0] = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    for (i = 1; i < 11; ++i) types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    for (i = 1; i < 13; ++i) types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (!vk_pipeline_build(e, trace_materialx_path_spv,
-                           sizeof(trace_materialx_path_spv), 11, types,
+                           sizeof(trace_materialx_path_spv), 13, types,
                            (uint32_t)sizeof(material_path_push), NULL,
                            &e->material_path_pipe)) return NULL;
     return &e->material_path_pipe;
@@ -3220,15 +3220,15 @@ static int material_path_bind(lrt_vk_engine *e, VkDescriptorSetLayout dsl,
     VkDescriptorPoolSize ps[2];
     VkDescriptorPoolCreateInfo pci;
     VkDescriptorSetAllocateInfo ai;
-    VkDescriptorBufferInfo bi[10];
-    VkWriteDescriptorSet w[11];
+    VkDescriptorBufferInfo bi[12];
+    VkWriteDescriptorSet w[13];
     VkWriteDescriptorSetAccelerationStructureKHR asw;
     uint32_t i;
     memset(ps, 0, sizeof(ps));
     ps[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     ps[0].descriptorCount = 1;
     ps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    ps[1].descriptorCount = 10;
+    ps[1].descriptorCount = 12;
     memset(&pci, 0, sizeof(pci));
     pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pci.maxSets = 1; pci.poolSizeCount = 2; pci.pPoolSizes = ps;
@@ -3247,14 +3247,14 @@ static int material_path_bind(lrt_vk_engine *e, VkDescriptorSetLayout dsl,
     w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[0].pNext = &asw;
     w[0].dstSet = *out_set; w[0].dstBinding = 0; w[0].descriptorCount = 1;
     w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    for (i = 0; i < 10; ++i) {
+    for (i = 0; i < 12; ++i) {
         bi[i].buffer = buffers[i].buf; bi[i].offset = 0; bi[i].range = VK_WHOLE_SIZE;
         w[i+1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i+1].dstSet = *out_set; w[i+1].dstBinding = i+1;
         w[i+1].descriptorCount = 1; w[i+1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[i+1].pBufferInfo = &bi[i];
     }
-    vkUpdateDescriptorSets(e->device, 11, w, 0, NULL);
+    vkUpdateDescriptorSets(e->device, 13, w, 0, NULL);
     return 1;
 }
 
@@ -3262,7 +3262,9 @@ int lrt_vk_rtx_scene_render_materialx_path(
     lrt_vk_engine *e, lrt_vk_rtx_scene *s,
     const lrt_vk_material_path_desc *d, float *out_rgba, lrt_result *err) {
     static const float no_fluor[LRT_VK_MATERIAL_PATH_FLUOR_FLOATS];
-    vk_buffer b[10]; size_t sizes[10]; const void *data[10];
+    static const float no_spectra[LRT_VK_MATERIAL_PATH_SPECTRA_FLOATS];
+    float scene_table[LRT_VK_MATERIAL_PATH_SPECTRAL_SCENE_FLOATS];
+    vk_buffer b[12]; size_t sizes[12]; const void *data[12];
     VkDescriptorPool pool = VK_NULL_HANDLE; VkDescriptorSet set;
     material_path_push pc; vk_pipeline *pipe; uint32_t i, pixels; int ok = 0;
     const char *stage = "validate";
@@ -3286,6 +3288,30 @@ int lrt_vk_rtx_scene_render_materialx_path(
         sizes[9] = sizeof(no_fluor);
         data[9] = no_fluor;
     }
+    /* Binding 11: per-material explicit spectral inputs; an empty block lifts from RGB. */
+    if (d->spectra && d->nspectra) {
+        sizes[10] = (size_t)d->nspectra * LRT_VK_MATERIAL_PATH_SPECTRA_FLOATS * sizeof(float);
+        data[10] = d->spectra;
+    } else {
+        sizes[10] = sizeof(no_spectra);
+        data[10] = no_spectra;
+    }
+    /* Binding 12: wavelength CDF (uniform when none was supplied), illuminant (zeros + flag 0
+     * keeps the built-in D65), and the presence flag. */
+    memset(scene_table, 0, sizeof(scene_table));
+    if (d->wl_cdf && d->nwl_cdf >= LRT_VK_MATERIAL_PATH_WL_CDF_FLOATS) {
+        memcpy(scene_table, d->wl_cdf, LRT_VK_MATERIAL_PATH_WL_CDF_FLOATS * sizeof(float));
+    } else {
+        uint32_t c;
+        for (c = 0; c <= 400u; ++c) scene_table[c] = (float)c / 400.0f;
+    }
+    if (d->illuminant && d->nilluminant >= LRT_VK_MATERIAL_PATH_ILLUMINANT_FLOATS) {
+        memcpy(scene_table + LRT_VK_MATERIAL_PATH_WL_CDF_FLOATS, d->illuminant,
+               LRT_VK_MATERIAL_PATH_ILLUMINANT_FLOATS * sizeof(float));
+        scene_table[LRT_VK_MATERIAL_PATH_SPECTRAL_SCENE_FLOATS - 1u] = 1.0f;
+    }
+    sizes[11] = sizeof(scene_table);
+    data[11] = scene_table;
     sizes[0]=(size_t)d->nverts*8u*sizeof(float); data[0]=d->vertices;
     sizes[1]=(size_t)d->ntris*3u*sizeof(uint32_t); data[1]=d->indices;
     sizes[2]=(size_t)d->ntris*sizeof(uint32_t); data[2]=d->triangle_materials;
@@ -3301,7 +3327,7 @@ int lrt_vk_rtx_scene_render_materialx_path(
     sizes[7]=(size_t)d->nlights*LRT_VK_MATERIAL_PATH_LIGHT_FLOATS*sizeof(float);
     data[7]=d->lights;
     sizes[8]=(size_t)pixels*4u*sizeof(float); data[8]=NULL;
-    stage = "buffers"; for (i=0;i<10;++i) {
+    stage = "buffers"; for (i=0;i<12;++i) {
         size_t n=sizes[i]?sizes[i]:4u;
         if(!vk_buffer_create(e,n,&b[i])) goto done;
         if(sizes[i]&&data[i]&&!vk_buffer_write(e,&b[i],data[i],sizes[i])) goto done;
@@ -3321,7 +3347,7 @@ int lrt_vk_rtx_scene_render_materialx_path(
 done:
     if (!ok && e->err[0] == '\0') vk_set_err(e, stage);
     if(pool!=VK_NULL_HANDLE&&!e->device_lost)vkDestroyDescriptorPool(e->device,pool,NULL);
-    for(i=0;i<10;++i)vk_buffer_destroy(e,&b[i]);
+    for(i=0;i<12;++i)vk_buffer_destroy(e,&b[i]);
     if(err)*err=ok?LRT_RESULT_OK:LRT_RESULT_OUT_OF_MEMORY;
     return ok?0:-1;
 }

@@ -12,6 +12,8 @@
 
 #include "lightbsdf.h"
 #include "lightbsdf_vk_test.spv.h"
+#include "wavelength_sampler.h"
+#include "spectral_color.h"
 
 static const uint32_t pow_vec[] = {
 #include "lightbsdf_pow_vectors.inc"
@@ -550,6 +552,146 @@ static void check_spectral_fluorescence(lrt_vk_engine *e) {
     lrt_vk_rtx_scene_free(e, s);
 }
 
+/* The 400-cell illuminant table of sc_illum(id), white Y = 1 (pathtrace_spec.c build_table). */
+static void fur_illum(int id, float t[400]) {
+    float s = sc_illum_scale(id, 0.0f);
+    for (int i = 0; i < 400; ++i) t[i] = sc_illum(id, 0.0f, SP_LAMBDA_MIN + (float)i + 0.5f) * s;
+}
+
+/* Wavelength importance sampling: the host CDF from wl_build (p = 0.8 q + 0.2/400, q the light
+ * spectrum times xbar + ybar + zbar) samples the hero set and the estimator divides by the
+ * per-lane density, so the furnace stays unbiased. A light concentrated on 650-780 nm is the
+ * sharp case: without the 1/p weight the samples would be red and the mean would shift red. */
+static void check_spectral_wavelengths(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL wavelength scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    float mat[80], d65[400], red[400], meanU[3], meanD[3], meanR[3], hi;
+    fur_material(0, mat);
+    fur_illum(SC_D65, d65);
+    for (int i = 0; i < 400; ++i) red[i] = i >= 270 ? 1.0f : 0.0f;
+    WlSampler wd, wr;
+    wl_build(&wd, d65, 1);
+    wl_build(&wr, red, 1);
+    lrt_vk_material_path_desc d;
+    fur_desc(&d, mat, dome, 1, 128, 1);
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL wavelength uniform: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanU, &hi);
+    fur_desc(&d, mat, dome, 1, 128, 1); d.wl_cdf = wd.cdf; d.nwl_cdf = 401;
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL wavelength D65: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanD, &hi);
+    fur_desc(&d, mat, dome, 1, 128, 1); d.wl_cdf = wr.cdf; d.nwl_cdf = 401;
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL wavelength red: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanR, &hi);
+    printf("spectral wavelengths: uniform %.3f %.3f %.3f  D65 density %.3f %.3f %.3f  650-780 density %.3f %.3f %.3f\n",
+           meanU[0], meanU[1], meanU[2], meanD[0], meanD[1], meanD[2], meanR[0], meanR[1], meanR[2]);
+    for (int c = 0; c < 3; ++c) {
+        if (!(fabsf(meanD[c] - meanU[c]) <= 0.008f)) { ++g_fail; puts("FAIL wavelength D65 density"); break; }
+        if (!(fabsf(meanR[c] - meanU[c]) <= 0.02f)) { ++g_fail; puts("FAIL wavelength red density"); break; }
+    }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
+/* Inverse of the ACES-like tonemap + 2.2 gamma used by the renderer; for the linear ratios. */
+static float fur_detonemap(float v) {
+    float lo = 0.0f, hi = 16.0f;
+    for (int i = 0; i < 60; ++i) {
+        float m = 0.5f * (lo + hi);
+        if (tonemap(m) < v) lo = m; else hi = m;
+    }
+    return 0.5f * (lo + hi);
+}
+
+/* Illuminant A: with the CIE illuminant A table on the 400 cells (white Y = 1) the white
+ * furnace turns the illuminant's own colour. Linear per channel, the A render equals the D65
+ * render times the linear RGB of the illuminant white (D65 gives (1, 1, 1)). */
+static void check_spectral_illuminant(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL illuminant scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    float mat[80], illA[400], meanD[3], meanA[3], hi;
+    fur_material(0, mat);
+    fur_illum(SC_A, illA);
+    lrt_vk_material_path_desc d;
+    fur_desc(&d, mat, dome, 1, 128, 1);
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL illuminant D65: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanD, &hi);
+    fur_desc(&d, mat, dome, 1, 128, 1); d.illuminant = illA; d.nilluminant = 400;
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL illuminant A: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanA, &hi);
+    float xyz[3], rgbA[3];
+    sc_xyz(SC_A, 0.0f, NULL, xyz);
+    sp_xyz_to_rgb(xyz, rgbA);
+    printf("spectral illuminant A: %.3f %.3f %.3f  D65 %.3f %.3f %.3f  illuminant rgb %.3f %.3f %.3f\n",
+           meanA[0], meanA[1], meanA[2], meanD[0], meanD[1], meanD[2], rgbA[0], rgbA[1], rgbA[2]);
+    for (int c = 0; c < 3; ++c) {
+        float ld = fur_detonemap(meanD[c]), la = fur_detonemap(meanA[c]);
+        float ratio = ld > 1e-6f ? la / ld : 0.0f;
+        if (!(fabsf(ratio - rgbA[c]) <= 0.05f * rgbA[c])) { ++g_fail; puts("FAIL illuminant A colour"); break; }
+    }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
+/* Explicit spectral inputs: a cosine-8 base spectrum from the spectra block replaces the RGB
+ * lift. The same RGB colour encoded as spectrum8 reproduces the lifted render; a blue spectrum
+ * on a red RGB base renders blue. */
+static void check_spectral_inputs(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL inputs scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    float mat[80], meanLift[3], meanSame[3], meanBlue[3], hi;
+    fur_material(0, mat);
+    mat[0] = 0.8f; mat[1] = 0.3f; mat[2] = 0.1f;
+    lrt_vk_material_path_desc d;
+    fur_desc(&d, mat, dome, 1, 128, 1);
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL inputs lift: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanLift, &hi);
+    float sp[LRT_VK_MATERIAL_PATH_SPECTRA_FLOATS] = {0}, org[3] = {0.8f, 0.3f, 0.1f}, blu[3] = {0.2f, 0.2f, 1.0f};
+    sp[0] = 1.0f; /* flags: base_color explicit */
+    sp_s8_from_rgb(org, sp + 1);
+    fur_desc(&d, mat, dome, 1, 128, 1); d.spectra = sp; d.nspectra = 1;
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL inputs same: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanSame, &hi);
+    sp_s8_from_rgb(blu, sp + 1);
+    fur_desc(&d, mat, dome, 1, 128, 1); d.spectra = sp; d.nspectra = 1;
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL inputs blue: %s\n", lrt_vk_engine_last_error(e));
+        lrt_vk_rtx_scene_free(e, s); return;
+    }
+    fur_mean(fur_rgba, meanBlue, &hi);
+    printf("spectral inputs: lift %.3f %.3f %.3f  spectrum8 same %.3f %.3f %.3f  spectrum8 blue %.3f %.3f %.3f\n",
+           meanLift[0], meanLift[1], meanLift[2], meanSame[0], meanSame[1], meanSame[2],
+           meanBlue[0], meanBlue[1], meanBlue[2]);
+    for (int c = 0; c < 3; ++c)
+        if (!(fabsf(meanSame[c] - meanLift[c]) <= 0.008f)) { ++g_fail; puts("FAIL inputs spectrum8 lift"); break; }
+    if (!(meanBlue[2] > meanBlue[0] + 0.1f && meanBlue[2] > meanBlue[1])) { ++g_fail; puts("FAIL inputs spectrum8 override"); }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
 
 /* walkdump in.bin out.bin: lb_walk on the GPU for rows of (a, v.xyz, eta, seed) written by
  * lightbsdf_walk_precision gen; writes (ok, wi.xyz, bounces, crossings) per row. */
@@ -604,6 +746,9 @@ int main(int argc, char **argv) {
     check_furnace(e);
     check_spectral_furnace(e);
     check_spectral_fluorescence(e);
+    check_spectral_wavelengths(e);
+    check_spectral_illuminant(e);
+    check_spectral_inputs(e);
     lrt_vk_engine_destroy(e);
     printf("%d failures\n", g_fail);
     return g_fail != 0;

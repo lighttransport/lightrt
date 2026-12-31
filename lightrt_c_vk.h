@@ -273,11 +273,41 @@ typedef struct lrt_vk_material_path_desc {
      * (or nfluor == 0): no material fluoresces. Ignored in RGB mode. */
     const float *fluor;
     uint32_t nfluor;
+    /* Per-material explicit spectral inputs (spectral mode only): nspectra blocks of
+     * LRT_VK_MATERIAL_PATH_SPECTRA_FLOATS floats (material id = block index). One block is
+     * flags, then four spectrum8 pairs (lo c0..c3, hi c4..c7) for base_color, transmission_color,
+     * subsurface_color and coat_color, then Sellmeier b (3) and c (3) for specular_ior and
+     * coat_ior. Flag bits: 1 base, 2 transmission, 4 subsurface, 8 coat, 16 specular Sellmeier,
+     * 32 coat Sellmeier; a clear bit falls back to the RGB lift (and the Abbe conversion).
+     * NULL or nspectra == 0: every material lifts from RGB. */
+    const float *spectra;
+    uint32_t nspectra;
+    /* Spectral mode only: wavelength density CDF over the 400 1-nm cells of 380-780 nm (401
+     * values, nondecreasing from 0 to 1), built host-side as in examples/mtlxrender/
+     * wavelength_sampler.h (p = 0.8 q + 0.2/400 with q proportional to the light spectrum times
+     * xbar+ybar+zbar). NULL or nwl_cdf < 401: the hero set is uniform (p = 1/400). */
+    const float *wl_cdf;
+    uint32_t nwl_cdf;
+    /* Spectral mode only: scene illuminant on the 400 1-nm cell centres (cell i holds 380+i ..
+     * 381+i), scaled so a perfect reflector has Y = 1 (spectral_color.h build table). RGB
+     * colours of lights and emission are lifted under it; NULL or nilluminant < 400 keeps D65. */
+    const float *illuminant;
+    uint32_t nilluminant;
 } lrt_vk_material_path_desc;
 
 /* Fluorescence block layout consumed by trace_materialx_path.comp: yield, excitation
  * spectrum8 lo/hi, emission spectrum8 lo/hi, reserved (fluor[17]). */
 #define LRT_VK_MATERIAL_PATH_FLUOR_FLOATS 18u
+
+/* Explicit spectral input block layout (see `spectra` above): flags, base/transmission/
+ * subsurface/coat spectrum8 pairs (32), specular b/c (6), coat b/c (6). */
+#define LRT_VK_MATERIAL_PATH_SPECTRA_FLOATS 45u
+
+/* Spectral scene table built on the host from `wl_cdf` and `illuminant`: 401 CDF values, 400
+ * illuminant values, 1 flag. */
+#define LRT_VK_MATERIAL_PATH_WL_CDF_FLOATS 401u
+#define LRT_VK_MATERIAL_PATH_ILLUMINANT_FLOATS 400u
+#define LRT_VK_MATERIAL_PATH_SPECTRAL_SCENE_FLOATS 802u
 
 /* Material slot 71 == 1 shades that material with LightBSDF, 2 adds multiple
  * scattering in thick glass (slot 51 != 0: thin-walled); zero keeps the
