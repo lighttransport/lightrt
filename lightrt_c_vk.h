@@ -262,6 +262,11 @@ typedef struct lrt_vk_material_path_desc {
     float scene_frame;
     uint32_t width, height;
     uint32_t samples, max_depth, rr_depth, seed;
+    /* 0: RGB (trace_materialx_path.comp's OpenPBR/LightBSDF shading). 1: spectral mode, a
+     * hero wavelength set of three wavelengths per sample shading every surface with the
+     * spectral LightBSDF (vk/shaders/lightbsdf_spectral.glsl) under D65; see
+     * examples/mtlxrender/pathtrace_spec.c for the CPU reference. */
+    uint32_t spectral;
 } lrt_vk_material_path_desc;
 
 /* Material slot 71 == 1 shades that material with LightBSDF, 2 adds multiple

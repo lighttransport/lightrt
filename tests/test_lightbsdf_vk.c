@@ -340,83 +340,167 @@ static float tonemap(float x) {
     return powf(y < 0 ? 0 : (y > 1 ? 1 : y), 1.0f / 2.2f);
 }
 
-static void check_furnace(lrt_vk_engine *e) {
-    enum { NT = 48, NP = 96, W = 128, H = 128, NV = (NT + 1) * NP };
-    static float verts[NV * 8], rgba[W * H * 4];
-    static uint32_t idx[NT * NP * 6], trimat[NT * NP * 2];
-    for (int i = 0; i <= NT; ++i)
-        for (int j = 0; j < NP; ++j) {
-            float t = 3.14159265f * i / NT, p = 6.2831853f * j / NP, *v = verts + (i * NP + j) * 8;
+/* The furnace scene: a unit sphere, camera at z = 4 looking down -z. Shared by the RGB and the
+ * spectral furnace checks. */
+enum { FUR_NT = 48, FUR_NP = 96, FUR_W = 128, FUR_H = 128, FUR_NV = (FUR_NT + 1) * FUR_NP };
+static float fur_verts[FUR_NV * 8], fur_pos[FUR_NV * 3], fur_rgba[FUR_W * FUR_H * 4];
+static uint32_t fur_idx[FUR_NT * FUR_NP * 6], fur_trimat[FUR_NT * FUR_NP * 2];
+static float fur_graphs[50 + 64 * 21];
+
+static lrt_vk_rtx_scene *fur_scene(lrt_vk_engine *e) {
+    for (int i = 0; i <= FUR_NT; ++i)
+        for (int j = 0; j < FUR_NP; ++j) {
+            float t = 3.14159265f * i / FUR_NT, p = 6.2831853f * j / FUR_NP, *v = fur_verts + (i * FUR_NP + j) * 8;
             v[0] = v[3] = sinf(t) * cosf(p); v[1] = v[4] = cosf(t); v[2] = v[5] = sinf(t) * sinf(p);
         }
     uint32_t k = 0;
-    for (uint32_t i = 0; i < NT; ++i)
-        for (uint32_t j = 0; j < NP; ++j) {
-            uint32_t a = i * NP + j, b = i * NP + (j + 1) % NP, c = a + NP, d = b + NP;
+    for (uint32_t i = 0; i < FUR_NT; ++i)
+        for (uint32_t j = 0; j < FUR_NP; ++j) {
+            uint32_t a = i * FUR_NP + j, b = i * FUR_NP + (j + 1) % FUR_NP, c = a + FUR_NP, d = b + FUR_NP;
             const uint32_t q[6] = {a, b, d, a, d, c};
-            memcpy(idx + k, q, sizeof q);
+            memcpy(fur_idx + k, q, sizeof q);
             k += 6;
         }
-    static float pos[NV * 3];
-    for (int i = 0; i < NV; ++i) memcpy(pos + 3 * i, verts + 8 * i, 3 * sizeof(float));
+    for (int i = 0; i < FUR_NV; ++i) memcpy(fur_pos + 3 * i, fur_verts + 8 * i, 3 * sizeof(float));
     lrt_result err = LRT_RESULT_OK;
-    lrt_vk_rtx_scene *s = lrt_vk_rtx_scene_build_indexed(e, pos, NV, idx, NT * NP * 2, &err);
-    if (!s) { ++g_fail; printf("FAIL scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    return lrt_vk_rtx_scene_build_indexed(e, fur_pos, FUR_NV, fur_idx, FUR_NT * FUR_NP * 2, &err);
+}
 
-    static const struct { const char *name; float metal, rough, trans, coat, thin, sss; } m[] = {
-        {"diffuse", 0, 0.4f, 0, 0, 0, 0}, {"metal", 1, 0.6f, 0, 0, 0, 0},
-        {"glass", 0, 0.3f, 1, 0, 0, 0},   {"thin", 0, 0.5f, 1, 0, 1, 0},
-        {"coated", 0, 0.5f, 0, 1, 0, 0},  {"subsurface", 0, 0.5f, 0, 0, 0, 1},
-        {"rough", 0, 0.8f, 1, 0, 0, 0},   {"rough walk", 0, 0.8f, 1, 0, 0, 0}};
-    static float graphs[50 + 64 * 21];
-    float plain[8] = {0};
-    /* a white dome light, so next-event estimation and MIS run too */
-    float dome[LRT_VK_MATERIAL_PATH_LIGHT_FLOATS] = {0};
+/* One 80-float material on the furnace sphere. */
+static void fur_desc(lrt_vk_material_path_desc *d, const float *mat, const float *lights,
+                     uint32_t nlights, uint32_t samples, uint32_t spectral) {
+    memset(d, 0, sizeof *d);
+    d->vertices = fur_verts; d->nverts = FUR_NV; d->indices = fur_idx; d->ntris = FUR_NT * FUR_NP * 2;
+    d->triangle_materials = fur_trimat; d->materials = mat; d->nmaterials = 1;
+    d->material_stride_floats = 80; d->graphs = fur_graphs; d->graph_stride_floats = 50 + 64 * 21;
+    d->inv_view_proj[0] = d->inv_view_proj[5] = 0.3f;
+    d->inv_view_proj[14] = 3.0f; d->inv_view_proj[15] = 1.0f;
+    d->camera[2] = 4.0f;
+    d->clear_color[0] = d->clear_color[1] = d->clear_color[2] = 0.5f;
+    d->width = FUR_W; d->height = FUR_H; d->samples = samples; d->max_depth = 16; d->rr_depth = 8;
+    d->seed = 1;
+    d->lights = lights; d->nlights = nlights; d->spectral = spectral;
+}
+
+/* Mean RGB over the pixels inside the sphere's disc, and the green maximum. */
+static void fur_mean(const float *rgba, float mean[3], float *hi) {
+    double sum[3] = {0.0, 0.0, 0.0};
+    float h = 0.0f;
+    int n = 0;
+    for (int y = 0; y < FUR_H; ++y)
+        for (int x = 0; x < FUR_W; ++x) {
+            float u = (2.0f * (x + 0.5f) / FUR_W - 1.0f) * 0.3f, v = (2.0f * (y + 0.5f) / FUR_H - 1.0f) * 0.3f;
+            if (sqrtf(u * u + v * v) > 0.2f) continue; /* inside the sphere's disc */
+            const float *c = rgba + (y * FUR_W + x) * 4;
+            sum[0] += c[0]; sum[1] += c[1]; sum[2] += c[2];
+            if (c[1] > h) h = c[1];
+            ++n;
+        }
+    for (int i = 0; i < 3; ++i) mean[i] = (float)(sum[i] / n);
+    *hi = h;
+}
+
+/* A white dome light, so next-event estimation and MIS run too. */
+static const float *fur_dome(void) {
+    static float dome[LRT_VK_MATERIAL_PATH_LIGHT_FLOATS] = {0};
     dome[3] = 6.0f; dome[8] = dome[9] = dome[10] = 0.5f; dome[15] = -1.0f;
+    return dome;
+}
+
+static const struct { const char *name; float metal, rough, trans, coat, thin, sss; } fur_mats[] = {
+    {"diffuse", 0, 0.4f, 0, 0, 0, 0}, {"metal", 1, 0.6f, 0, 0, 0, 0},
+    {"glass", 0, 0.3f, 1, 0, 0, 0},   {"thin", 0, 0.5f, 1, 0, 1, 0},
+    {"coated", 0, 0.5f, 0, 1, 0, 0},  {"subsurface", 0, 0.5f, 0, 0, 0, 1},
+    {"rough", 0, 0.8f, 1, 0, 0, 0},   {"rough walk", 0, 0.8f, 1, 0, 0, 0}};
+
+/* The 80-float OpenPBR/LightBSDF material of fur_mats[c]. */
+static void fur_material(int c, float mat[80]) {
+    memset(mat, 0, 80 * sizeof(float));
+    mat[0] = mat[1] = mat[2] = mat[3] = 1; mat[7] = 1;
+    mat[8] = mat[9] = mat[10] = 1; mat[11] = fur_mats[c].trans;
+    mat[16] = mat[17] = mat[18] = 1; mat[19] = fur_mats[c].sss;
+    mat[24] = mat[25] = mat[26] = 1; mat[27] = fur_mats[c].coat;
+    mat[39] = 1; mat[40] = fur_mats[c].metal; mat[42] = fur_mats[c].rough; mat[43] = 1.5f;
+    mat[44] = 0.1f; mat[45] = 1.6f; mat[51] = fur_mats[c].thin; mat[71] = c == 7 ? 2 : 1;
+}
+
+static void check_furnace(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    float plain[8] = {0};
     for (int k2 = 0; k2 < 16; ++k2) {
         const int c = k2 % 8, lit = k2 >= 8;
-        float mat[80] = {0};
-        mat[0] = mat[1] = mat[2] = mat[3] = 1; mat[7] = 1;
-        mat[8] = mat[9] = mat[10] = 1; mat[11] = m[c].trans;
-        mat[16] = mat[17] = mat[18] = 1; mat[19] = m[c].sss;
-        mat[24] = mat[25] = mat[26] = 1; mat[27] = m[c].coat;
-        mat[39] = 1; mat[40] = m[c].metal; mat[42] = m[c].rough; mat[43] = 1.5f;
-        mat[44] = 0.1f; mat[45] = 1.6f; mat[51] = m[c].thin; mat[71] = c == 7 ? 2 : 1;
+        float mat[80];
+        fur_material(c, mat);
         lrt_vk_material_path_desc d;
-        memset(&d, 0, sizeof d);
-        d.vertices = verts; d.nverts = NV; d.indices = idx; d.ntris = NT * NP * 2;
-        d.triangle_materials = trimat; d.materials = mat; d.nmaterials = 1;
-        d.material_stride_floats = 80; d.graphs = graphs; d.graph_stride_floats = 50 + 64 * 21;
-        /* camera at z = 4 looking down -z */
-        d.inv_view_proj[0] = d.inv_view_proj[5] = 0.3f;
-        d.inv_view_proj[14] = 3.0f; d.inv_view_proj[15] = 1.0f;
-        d.camera[2] = 4.0f;
-        d.clear_color[0] = d.clear_color[1] = d.clear_color[2] = 0.5f;
-        d.width = W; d.height = H; d.samples = 256; d.max_depth = 16; d.rr_depth = 8; d.seed = 1;
-        d.lights = dome; d.nlights = (uint32_t)lit;
-        if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, rgba, &err) != 0) {
+        fur_desc(&d, mat, dome, (uint32_t)lit, 256, 0);
+        if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
             ++g_fail;
-            printf("FAIL render %s: %s\n", m[c].name, lrt_vk_engine_last_error(e));
+            printf("FAIL render %s: %s\n", fur_mats[c].name, lrt_vk_engine_last_error(e));
             continue;
         }
-        double sum = 0.0;
-        float hi = 0.0f;
-        int n = 0;
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                float u = (2.0f * (x + 0.5f) / W - 1.0f) * 0.3f, v = (2.0f * (y + 0.5f) / H - 1.0f) * 0.3f;
-                if (sqrtf(u * u + v * v) > 0.2f) continue; /* inside the sphere's disc */
-                float g = rgba[(y * W + x) * 4 + 1];
-                sum += g;
-                if (g > hi) hi = g;
-                ++n;
-            }
-        float env = tonemap(0.5f), mean = (float)(sum / n);
-        printf("furnace %-10s %s mean %.3f max %.3f, environment %.3f\n", m[c].name,
+        float mean3[3], hi = 0.0f;
+        fur_mean(fur_rgba, mean3, &hi);
+        float env = tonemap(0.5f), mean = mean3[1];
+        printf("furnace %-10s %s mean %.3f max %.3f, environment %.3f\n", fur_mats[c].name,
                lit ? "dome light" : "background", mean, hi, env);
         if (lit && !(fabsf(mean - plain[c]) <= 0.006f)) { ++g_fail; puts("FAIL light sampling"); }
         plain[c] = mean;
         if (!(mean <= env + 0.005f) || !(mean > 0.5f * env)) { ++g_fail; puts("FAIL furnace"); }
+    }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
+/* The same furnace in spectral mode: a hero set of three wavelengths per sample, every surface
+ * through lightbsdf_spectral.glsl, lights lifted to D65, output through the CIE observer. A white
+ * surface under the grey dome stays neutral; every material stays below the environment and above
+ * half of it; a coloured base keeps its channel ordering. */
+static void check_spectral_furnace(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL spectral scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    float plain[8] = {0};
+    for (int k2 = 0; k2 < 16; ++k2) {
+        const int c = k2 % 8, lit = k2 >= 8;
+        float mat[80];
+        fur_material(c, mat);
+        lrt_vk_material_path_desc d;
+        fur_desc(&d, mat, dome, (uint32_t)lit, 128, 1);
+        if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+            ++g_fail;
+            printf("FAIL spectral render %s: %s\n", fur_mats[c].name, lrt_vk_engine_last_error(e));
+            continue;
+        }
+        float mean3[3], hi = 0.0f;
+        fur_mean(fur_rgba, mean3, &hi);
+        float env = tonemap(0.5f), mean = mean3[1];
+        printf("spectral furnace %-10s %s mean %.3f %.3f %.3f max %.3f, environment %.3f\n",
+               fur_mats[c].name, lit ? "dome light" : "background", mean3[0], mean3[1], mean3[2], hi, env);
+        if (c == 0 && (fabsf(mean3[0] - mean3[1]) > 0.004f || fabsf(mean3[1] - mean3[2]) > 0.004f)) {
+            ++g_fail; puts("FAIL spectral neutrality");
+        }
+        if (lit && !(fabsf(mean - plain[c]) <= 0.006f)) { ++g_fail; puts("FAIL spectral light sampling"); }
+        plain[c] = mean;
+        if (!(mean <= env + 0.005f) || !(mean > 0.5f * env)) { ++g_fail; puts("FAIL spectral furnace"); }
+    }
+    /* Orange diffuse: the three lanes must keep the base's channel ordering. */
+    float mat[80];
+    fur_material(0, mat);
+    mat[0] = 0.8f; mat[1] = 0.3f; mat[2] = 0.1f;
+    lrt_vk_material_path_desc d;
+    fur_desc(&d, mat, dome, 1, 128, 1);
+    if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+        ++g_fail; printf("FAIL spectral orange: %s\n", lrt_vk_engine_last_error(e));
+    } else {
+        float mean3[3], hi = 0.0f;
+        fur_mean(fur_rgba, mean3, &hi);
+        printf("spectral orange mean %.3f %.3f %.3f\n", mean3[0], mean3[1], mean3[2]);
+        if (!(mean3[0] > mean3[1] && mean3[1] > mean3[2] && mean3[0] - mean3[2] > 0.1f)) {
+            ++g_fail; puts("FAIL spectral orange");
+        }
     }
     lrt_vk_rtx_scene_free(e, s);
 }
@@ -473,6 +557,7 @@ int main(int argc, char **argv) {
     check_walk_shipped(e);
     check_walk(e);
     check_furnace(e);
+    check_spectral_furnace(e);
     lrt_vk_engine_destroy(e);
     printf("%d failures\n", g_fail);
     return g_fail != 0;

@@ -3,6 +3,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_GOOGLE_include_directive : require
 #include "lightbsdf.glsl"
+#include "lightbsdf_spectral.glsl"
+#include "spectral.glsl"
 
 // Headless triangle MaterialX/OpenPBR path tracer. All variable-sized inputs
 // are descriptor-backed SSBOs so the pipeline needs no sampled-image objects or
@@ -23,7 +25,7 @@ layout(push_constant, scalar) uniform Push {
   mat4 invViewProj;
   vec4 camera;       // xyz origin
   vec4 clearColor;   // rgb miss, w exposure
-  vec4 context;      // MaterialX time, frame, reserved, reserved
+  vec4 context;      // MaterialX time, frame, spectral mode (0 RGB, 1 spectral), reserved
   uvec4 frame;       // width,height,samples,maxDepth
   uvec4 path;        // rrDepth,seed,materialCount,lightCount
 } pc;
@@ -326,10 +328,15 @@ void main(){
   for(uint s=0u;s<max(pc.frame.z,1u);++s){
     vec2 jitter=vec2(rnd(seed),rnd(seed)); vec2 ndc=(vec2(px)+jitter)/vec2(pc.frame.xy)*2.0-1.0;
     vec4 f=pc.invViewProj*vec4(ndc,1,1); f/=f.w; vec3 o=pc.camera.xyz,d=normalize(f.xyz-o);
-    vec3 beta=vec3(1),radiance=vec3(0),mediumExt=vec3(0),mediumSigmaS=vec3(0),mediumEmission=vec3(0);float mediumIor=1.0,mediumG=0.0,previousPdf=0.0;int heroChannel=-1;bool previousDelta=true;
+    bool spectralMode=pc.context.z>0.5;
+    // Hero set: three wavelengths on the 1 nm cells, uniform density 1/400, stratified over the samples.
+    vec3 nm=vec3(0.0),lanePdf=vec3(1.0/400.0);
+    if(spectralMode){float u=(float(s)+rnd(seed))/float(max(pc.frame.z,1u));
+      nm=vec3(380.0+400.0*fract(u),380.0+400.0*fract(u+1.0/3.0),380.0+400.0*fract(u+2.0/3.0));}
+    vec3 beta=vec3(1),radiance=vec3(0),mediumExt=vec3(0),mediumSigmaS=vec3(0),mediumEmission=vec3(0);float mediumIor=1.0,mediumG=0.0,previousPdf=0.0;int heroChannel=-1;bool previousDelta=true;bool collapsed=false;
     for(uint depth=0u;depth<max(pc.frame.w,1u);++depth){
-      Hit h;if(!traceClosest(o,d,1e-4,1e30,h)){float mis=previousDelta?1.0:powerHeuristic(previousPdf,environmentPdf());radiance+=beta*environmentRadiance(d)*mis;break;}
-      if(mediumIor>1.0001){float sigmaT=max(mediumExt.r,max(mediumExt.g,mediumExt.b)),scatterT=sigmaT>1e-6?-log(max(1.0-rnd(seed),1e-6))/sigmaT:1e30,segment=min(scatterT,h.t);vec3 transmittance=exp(-mediumExt*segment);radiance+=beta*mediumEmission*(vec3(1)-transmittance)/max(mediumExt,vec3(1e-6));beta*=transmittance;if(scatterT<h.t&&max(mediumSigmaS.r,max(mediumSigmaS.g,mediumSigmaS.b))>1e-6){vec3 sp=o+d*scatterT;beta*=mediumSigmaS/max(sigmaT,1e-6);if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,lightConditional;bool lightDelta;int targetTri;if(sampleDirectLight(li,sp,seed,l,lr,lightT,lightConditional,lightDelta,targetTri)){Hit sh;bool blocked=traceClosest(sp+l*1e-4,l,1e-4,lightT,sh),visible=!blocked||(targetTri>=0&&sh.prim==uint(targetTri));if(visible){float phase=hgPhase(dot(d,l),mediumG),lightPdf=lightConditional*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,phase);radiance+=beta*lr*phase*mis/max(lightPdf,1e-8);}}}float phasePdf;d=sampleHg(d,mediumG,seed,phasePdf);o=sp+d*1e-4;previousPdf=phasePdf;previousDelta=false;continue;}}
+      Hit h;if(!traceClosest(o,d,1e-4,1e30,h)){float mis=previousDelta?1.0:powerHeuristic(previousPdf,environmentPdf());radiance+=beta*(spectralMode?vksp_lift(environmentRadiance(d),nm):environmentRadiance(d))*mis;break;}
+      if(mediumIor>1.0001){if(spectralMode){beta*=exp(-mediumExt*h.t);}else{float sigmaT=max(mediumExt.r,max(mediumExt.g,mediumExt.b)),scatterT=sigmaT>1e-6?-log(max(1.0-rnd(seed),1e-6))/sigmaT:1e30,segment=min(scatterT,h.t);vec3 transmittance=exp(-mediumExt*segment);radiance+=beta*mediumEmission*(vec3(1)-transmittance)/max(mediumExt,vec3(1e-6));beta*=transmittance;if(scatterT<h.t&&max(mediumSigmaS.r,max(mediumSigmaS.g,mediumSigmaS.b))>1e-6){vec3 sp=o+d*scatterT;beta*=mediumSigmaS/max(sigmaT,1e-6);if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,lightConditional;bool lightDelta;int targetTri;if(sampleDirectLight(li,sp,seed,l,lr,lightT,lightConditional,lightDelta,targetTri)){Hit sh;bool blocked=traceClosest(sp+l*1e-4,l,1e-4,lightT,sh),visible=!blocked||(targetTri>=0&&sh.prim==uint(targetTri));if(visible){float phase=hgPhase(dot(d,l),mediumG),lightPdf=lightConditional*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,phase);radiance+=beta*lr*phase*mis/max(lightPdf,1e-8);}}}float phasePdf;d=sampleHg(d,mediumG,seed,phasePdf);o=sp+d*1e-4;previousPdf=phasePdf;previousDelta=false;continue;}}}
       bool front=dot(h.n,-d)>=0.0;if(!front)h.n=-h.n; uint mb=h.mat*MAT_STRIDE;
       vec3 base=max(vec3(materials[mb],materials[mb+1u],materials[mb+2u])*materials[mb+3u],vec3(0));
       vec3 specColor=max(vec3(materials[mb+4u],materials[mb+5u],materials[mb+6u]),vec3(0)); float specWeight=clamp(materials[mb+7u],0.0,1.0);
@@ -403,10 +410,63 @@ void main(){
       int alphaMode=int(round(materials[mb+54u]));
       if(alphaMode==0)opacity=1.0;else if(alphaMode==1)opacity=opacity>=materials[mb+55u]?1.0:0.0;
       if(opacity<1.0&&rnd(seed)>opacity){o=h.p+d*1e-4;continue;}
-      radiance+=beta*emission;
+      radiance+=beta*(spectralMode?vksp_lift(emission,nm):emission);
       // Material slot 71 selects LightBSDF (2: with multiple scattering in
       // thick glass); slot 51 != 0 is thin-walled.
       int lbModel=int(round(materials[mb+71u]));
+      if(spectralMode){
+        // Spectral LightBSDF (EXT-004): one wavelength per lane of the hero set nm.
+        // Colours are lifted to cosine-8 spectra as in examples/mtlxrender/bsdf_spec.c
+        // spec_surface_from_rgb; the Abbe number becomes a Sellmeier curve.
+        vec3 N=front?h.n:-h.n;
+        vec3 T=normalize(abs(N.z)<0.9?cross(N,vec3(0,0,1)):cross(N,vec3(0,1,0))),B=cross(N,T);
+        LbsParams lsp;
+        lsp.base_weight=materials[mb+3u];
+        vec3 spec_base=vec3(materials[mb],materials[mb+1u],materials[mb+2u]);
+        // A graph drives the weighted base colour directly.
+        if(graphs[gb]>0.0&&graphs[gb+1u]>=0.0){spec_base=base;lsp.base_weight=1.0;}
+        vec4 s8lo,s8hi;
+        vksp_s8_from_rgb(clamp(spec_base,vec3(0.0),vec3(1.0)),s8lo,s8hi);
+        lsp.base_lo=s8lo;lsp.base_hi=s8hi;lsp.base_metalness=metal;
+        lsp.specular_weight=specWeight;lsp.specular_roughness=rough;lsp.specular_ior=ior;
+        lsp.specular_b=vec3(0.0);lsp.specular_c=vec3(0.0);
+        if(transmission>0.0&&dispersion>0.0&&dispersionAbbe>0.0)
+          vksp_sellmeier_from_abbe(lb_ior(ior),dispersionAbbe,lsp.specular_b,lsp.specular_c);
+        lsp.transmission_weight=transmission;
+        vksp_s8_from_rgb(clamp(transmissionColor,vec3(0.0),vec3(1.0)),s8lo,s8hi);
+        lsp.trans_lo=s8lo;lsp.trans_hi=s8hi;lsp.transmission_depth=transmissionDepth;
+        lsp.subsurface_weight=subsurface;
+        vksp_s8_from_rgb(clamp(subsurfaceColor,vec3(0.0),vec3(1.0)),s8lo,s8hi);
+        lsp.sss_lo=s8lo;lsp.sss_hi=s8hi;
+        lsp.coat_weight=coatWeight;
+        vksp_s8_from_rgb(clamp(coatColor,vec3(0.0),vec3(1.0)),s8lo,s8hi);
+        lsp.coat_lo=s8lo;lsp.coat_hi=s8hi;lsp.coat_roughness=coatRough;lsp.coat_ior=coatIor;
+        lsp.coat_b=vec3(0.0);lsp.coat_c=vec3(0.0);
+        lsp.thin_walled=materials[mb+51u]!=0.0;lsp.compensate=lbModel==2;
+        // Fluorescence and the skin model stay in the CPU spectral tracer.
+        lsp.fluor_yield=0.0;lsp.ex_lo=vec4(0.0);lsp.ex_hi=vec4(0.0);lsp.em_lo=vec4(0.0);lsp.em_hi=vec4(0.0);
+        lsp.skin=LbsSkin(0.0,0.0,0.0,0.0,0.0,0.0);lsp.fluor_norm=0.0;
+        lsp.film_weight=filmWeight;lsp.film_ior=clamp(filmIor,1.0,3.0);lsp.film_thickness=max(materials[mb+49u],0.0);
+        // A dispersive surface collapses the set to its first wavelength: lane 0 x 3.
+        if(!collapsed&&lbs_dispersive(lsp)){collapsed=true;beta.r*=3.0;beta.g=0.0;beta.b=0.0;}
+        vec3 wo=vec3(dot(-d,T),dot(-d,B),dot(-d,N));
+        if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,conditionalPdf;bool lightDelta;int targetTri;if(sampleDirectLight(li,h.p,seed,l,lr,lightT,conditionalPdf,lightDelta,targetTri)){vec3 value;float bsdfPdf=lbs_eval(lsp,wo,vec3(dot(l,T),dot(l,B),dot(l,N)),nm,value);if(dot(value,vec3(1))>0.0){Hit sh;bool blocked=traceClosest(h.p+N*(dot(N,l)<0.0?-1e-4:1e-4),l,1e-4,lightT,sh);if(!blocked||(targetTri>=0&&sh.prim==uint(targetTri))){float lightPdf=conditionalPdf*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,bsdfPdf);radiance+=beta*vksp_lift(lr,nm)*value*mis/max(lightPdf,1e-8);}}}}
+        vec3 wl,weight;float pdf;bool transmitted,deltaSample;
+        float r0=rnd(seed),r1=rnd(seed),r2=rnd(seed),r3=rnd(seed);
+        uint walkSeed=lsp.compensate?uint(rnd(seed)*16777216.0):0u;
+        if(!lbs_sample(lsp,wo,vec4(r0,r1,r2,r3),walkSeed,nm,wl,weight,pdf,transmitted,deltaSample))break;
+        d=normalize(T*wl.x+B*wl.y+N*wl.z);beta*=weight;previousPdf=pdf;previousDelta=deltaSample;
+        if(transmitted&&!lsp.thin_walled){
+          mediumSigmaS=vec3(0);mediumEmission=vec3(0);mediumG=0.0;
+          mediumIor=front?lb_ior(ior):1.0;
+          vec3 transLane=lbs_dispersive(lsp)?vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.x,0.0,1.0))
+              :vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.x,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.y,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.z,0.0,1.0));
+          mediumExt=front&&transmissionDepth>0.0?-log(clamp(transLane,vec3(1e-3),vec3(1)))/transmissionDepth:vec3(0);
+        }
+        o=h.p+N*(dot(N,d)<0.0?-1e-4:1e-4);
+        if(depth>=pc.path.x){float p=clamp(max(beta.r,max(beta.g,beta.b)),0.05,0.95);if(rnd(seed)>p)break;beta/=p;}
+        continue;
+      }
       if(lbModel==1||lbModel==2){
         vec3 N=front?h.n:-h.n;
         vec3 T=normalize(abs(N.z)<0.9?cross(N,vec3(0,0,1)):cross(N,vec3(0,1,0))),B=cross(N,T);
@@ -460,7 +520,7 @@ void main(){
       o=h.p+h.n*(side*1e-4);
       if(depth>=pc.path.x){float p=clamp(max(beta.r,max(beta.g,beta.b)),0.05,0.95);if(rnd(seed)>p)break;beta/=p;}
     }
-    sum+=radiance;
+    if(spectralMode){vec3 xyz=vec3(0.0);for(int i=0;i<3;++i){float k=radiance[i]/(lanePdf[i]*VKSP_YBAR_INTEGRAL*3.0);xyz+=vksp_cmf(nm[i])*k;}sum+=vksp_xyz_to_rgb(xyz);}else sum+=radiance;
   }
   vec3 c=tonemap(sum/float(max(pc.frame.z,1u))*exp2(pc.clearColor.w)); uint dst=(px.y*pc.frame.x+px.x)*4u; outputPixels[dst]=c.r;outputPixels[dst+1u]=c.g;outputPixels[dst+2u]=c.b;outputPixels[dst+3u]=1.0;
 }
