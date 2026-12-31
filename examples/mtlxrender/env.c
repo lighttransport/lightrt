@@ -108,6 +108,12 @@ Env *env_constant(v3 color) {
     return e;
 }
 
+int env_constant_radiance(const Env *e, v3 *out) {
+    if (!e || e->kind != ENV_CONSTANT) return 0;
+    if (out) *out = v3_scale(e->c0, e->intensity);
+    return 1;
+}
+
 Env *env_gradient(v3 ground, v3 sky, float intensity) {
     Env *e = (Env *)calloc(1, sizeof(Env));
     e->kind = ENV_GRADIENT; e->c0 = ground; e->c1 = sky; e->intensity = intensity;

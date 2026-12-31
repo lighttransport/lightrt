@@ -86,6 +86,23 @@ Vulkan build or device, `--backend vk` falls back to the CPU tracer and
 > multi-bounce GPU wavefront pays that each batch; it demonstrates GPU traversal
 > of real meshes. A resident-scene trace path is a natural follow-up.
 
+`--spectral --backend vk` runs the spectral path tracer on the GPU instead
+(`spectral_vk.c` calls LightRT's `lrt_vk_rtx_scene_render_materialx_path` with
+`spectral = 1`: `trace_materialx_path.comp` + `lightbsdf_spectral.glsl`). Each
+material is evaluated once on the CPU and packed for the shader
+(`lightbsdf_spectral_surface` nodes carry their explicit cosine-8 spectra and
+fluorescence; other surfaces use the RGB lift), the constant dome and optional
+`--sun` become packed lights, and `--light-spectrum` and `--wavelength-sampling`
+build the illuminant table and wavelength CDF exactly as in the CPU tracer. The
+GPU output is display-referred; the CLI inverts its tonemap back to linear
+radiance for EXR/PNG, so `--diff` compares it with `--backend cpu`. Not
+supported in this mode: `--env`/`--sky` (HDRI or gradient environment),
+`--hide-env`, `--vdb`, `--sss-walk`, wave/hair surfaces, per-hit MaterialX
+graphs (materials are baked at a representative shade point with a warning) and
+spectral `image` textures. The
+`spectral_cli_vk` ctest renders nine sphere materials through both CLI backends
+and compares disc means; it skips without a Vulkan ray-query device.
+
 ## MaterialX → GPU shading bridge (`mtlxvk`)
 
 `mtlxvk` is the GPU counterpart: it evaluates every `<surfacematerial>` with the

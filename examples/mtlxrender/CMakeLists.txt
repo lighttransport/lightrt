@@ -66,7 +66,7 @@ set_source_files_properties(${APP_SRC} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra
 # -mfma would contract it, so keep it unfused as the -std=c11 Makefile build does.
 set_source_files_properties(pathtrace_spec.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-ffp-contract=off")
 
-set(APP_VK_SRC raytracer.c pathtrace_wf.c raytracer_vk.c)
+set(APP_VK_SRC raytracer.c pathtrace_wf.c raytracer_vk.c spectral_vk.c)
 target_sources(mtlxrender PRIVATE ${APP_VK_SRC})
 set_source_files_properties(${APP_VK_SRC} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 
@@ -252,6 +252,11 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME viewdirection_render
         COMMAND ${CMAKE_COMMAND} -E env MTLXRENDER_BINARY=$<TARGET_FILE:mtlxrender>
                 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/viewdirection_render.py)
+    # CPU vs Vulkan spectral path tracer through the CLI (--spectral --backend vk);
+    # skips when the binary has no Vulkan ray-query device.
+    add_test(NAME spectral_cli_vk
+        COMMAND ${CMAKE_COMMAND} -E env MTLXRENDER_BINARY=$<TARGET_FILE:mtlxrender>
+                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/spectral_cli_vk.py)
 endif()
 
 add_executable(conductor_response tests/conductor_response.c bsdf.c)

@@ -24,6 +24,7 @@
 #include "framebuffer.h"
 #include "pathtrace.h"
 #include "pathtrace_wf.h"
+#include "spectral_vk.h"
 #include "raytracer.h"
 #include "vdb_volume.h"
 #include "vecmath.h"
@@ -134,6 +135,7 @@ static void usage(const char *prog) {
         "  --sun-intensity <f>    sun radiance scale (default 3)\n"
         "  --spectral             spectral path tracer: hero wavelength sets, spectral LightBSDF\n"
         "                         for every material (EXT-004); output stays linear sRGB\n"
+        "                         (--backend cpu tiled tracer, or --backend vk Vulkan path tracer)\n"
         "  --wavelength-sampling M  importance (default, light spectrum x CMF) | uniform\n"
         "  --spectral-budget <dE> CIEDE2000 budget of fitted spectra (default 0.5; abs error 0.02)\n"
         "  --spectral-stats       print the form (cosine-8 / knot curve) of every spectral input\n"
@@ -392,8 +394,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "--light-spectrum: unknown spectrum '%s'\n", light_spectrum);
             return 1;
         }
-        if (strcmp(backend, "cpu") || gpu_validate) {
-            fprintf(stderr, "--spectral runs on the tiled CPU backend only\n");
+        if (gpu_validate || (strcmp(backend, "cpu") && strcmp(backend, "vk"))) {
+            fprintf(stderr, "--spectral runs on the tiled CPU backend (--backend cpu) or the "
+                            "Vulkan path tracer (--backend vk)\n");
             return 1;
         }
     }
@@ -402,6 +405,7 @@ int main(int argc, char **argv) {
 
     Framebuffer fb;
     fb_init(&fb, W, H);
+    int status = 0;
 
     if (gpu_validate) {
         /* Same wavefront integrator, CPU vs GPU ray backend -> compare RMSE. */
@@ -440,20 +444,35 @@ int main(int argc, char **argv) {
         render_wavefront(&scene, doc, &bind, tex, env, &cam, &cfg, &fb, rt);
         rt_destroy(rt);
     } else if (!strcmp(backend, "vk")) {
-#ifdef MTLX_HAVE_VK
-        RayTracer *rt = rt_vk_create(&scene);
-        if (rt) {
-            fprintf(stderr, "backend vk: GPU = %s\n", rt_name(rt));
-            render_wavefront(&scene, doc, &bind, tex, env, &cam, &cfg, &fb, rt);
-            rt_destroy(rt);
+        if (spectral_on) {
+            int rc = render_spectral_vk(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+            if (rc > 0) {
+                fprintf(stderr, "backend vk: spectral falls back to the CPU tracer\n");
+                render_spectral(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+                if (cfg.spectral.collapsed_paths)
+                    fprintf(stderr, "spectral: %ld paths collapsed to one wavelength (dispersion)\n",
+                            cfg.spectral.collapsed_paths);
+            } else if (rc < 0) {
+                fb_free(&fb);
+                status = 1;
+                goto teardown;
+            }
         } else {
-            fprintf(stderr, "backend vk: no Vulkan device; falling back to CPU\n");
-            render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
-        }
+#ifdef MTLX_HAVE_VK
+            RayTracer *rt = rt_vk_create(&scene);
+            if (rt) {
+                fprintf(stderr, "backend vk: GPU = %s\n", rt_name(rt));
+                render_wavefront(&scene, doc, &bind, tex, env, &cam, &cfg, &fb, rt);
+                rt_destroy(rt);
+            } else {
+                fprintf(stderr, "backend vk: no Vulkan device; falling back to CPU\n");
+                render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+            }
 #else
-        fprintf(stderr, "backend vk: built without Vulkan (use VK=1); using CPU\n");
-        render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
+            fprintf(stderr, "backend vk: built without Vulkan (use VK=1); using CPU\n");
+            render(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
 #endif
+        }
     } else if (spectral_on) {
         render_spectral(&scene, doc, &bind, tex, env, &cam, &cfg, &fb);
         if (cfg.spectral.collapsed_paths)
@@ -475,5 +494,5 @@ teardown:
     mtlx_free(doc);
     scene_free(&scene);
     if (nvdb) vdb_volumes_free(&vols);
-    return 0;
+    return status;
 }

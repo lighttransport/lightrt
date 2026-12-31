@@ -19,6 +19,10 @@ Env *env_gradient(v3 ground, v3 sky, float intensity);
 Env *env_hdri(const char *exr_path, float intensity, float rotation_deg);
 void env_free(Env *e);
 
+/* When the environment is a constant radiance dome, write its radiance to
+ * `out` (if non-NULL) and return 1; return 0 for gradient and HDRI domes. */
+int env_constant_radiance(const Env *e, v3 *out);
+
 /* Radiance arriving from direction `dir` (unit, world). */
 v3 env_eval(const Env *e, v3 dir);
 
