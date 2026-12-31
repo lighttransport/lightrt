@@ -505,6 +505,51 @@ static void check_spectral_furnace(lrt_vk_engine *e) {
     lrt_vk_rtx_scene_free(e, s);
 }
 
+/* Fluorescence in the spectral mode: a dye on a white diffuse base whose excitation is flat
+ * (a(l) = ex_c0) and whose emission spectrum peaks at the red end (c0 = 1, c1 = -0.9: positive
+ * on 380-780 nm). With a = 1 everything incident is absorbed and re-emitted, so the furnace
+ * stays in the bounds and turns red; the background-only run (indirect fluorescence branch)
+ * and the dome-light run (5 nm quadrature NEE) are two estimates of the same illumination and
+ * must agree. With a = 0.5 the elastic and fluorescent shares add, so the shift is smaller. */
+static void check_spectral_fluorescence(lrt_vk_engine *e) {
+    lrt_vk_rtx_scene *s = fur_scene(e);
+    if (!s) { ++g_fail; printf("FAIL fluorescence scene: %s\n", lrt_vk_engine_last_error(e)); return; }
+    const float *dome = fur_dome();
+    lrt_result err = LRT_RESULT_OK;
+    static const struct { const char *name; float ex; } dyes[] = {{"dye a=1", 1.0f}, {"dye a=0.5", 0.5f}};
+    for (int k = 0; k < 2; ++k) {
+        float mat[80], fl[LRT_VK_MATERIAL_PATH_FLUOR_FLOATS] = {0};
+        fur_material(0, mat);
+        fl[0] = 1.0f;                /* yield */
+        fl[1] = dyes[k].ex;          /* excitation c0: a(l) = ex */
+        fl[9] = 1.0f; fl[10] = -0.9f; /* emission c0 + c1 T1: red-peaked, >= 0 on 380-780 */
+        float mean3[2][3] = {{0}}, hi = 0.0f;
+        int got[2] = {0};
+        for (int lit = 0; lit < 2; ++lit) {
+            lrt_vk_material_path_desc d;
+            fur_desc(&d, mat, dome, (uint32_t)lit, 128, 1);
+            d.fluor = fl; d.nfluor = 1;
+            if (lrt_vk_rtx_scene_render_materialx_path(e, s, &d, fur_rgba, &err) != 0) {
+                ++g_fail; printf("FAIL fluorescence render %s: %s\n", dyes[k].name, lrt_vk_engine_last_error(e));
+                continue;
+            }
+            fur_mean(fur_rgba, mean3[lit], &hi);
+            got[lit] = 1;
+            printf("spectral %s %s mean %.3f %.3f %.3f\n", dyes[k].name,
+                   lit ? "dome light" : "background", mean3[lit][0], mean3[lit][1], mean3[lit][2]);
+        }
+        if (!got[0] || !got[1]) continue;
+        float env = tonemap(0.5f);
+        for (int lit = 0; lit < 2; ++lit) {
+            if (!(mean3[lit][0] > mean3[lit][2] + (k == 0 ? 0.2f : 0.05f))) { ++g_fail; puts("FAIL fluorescence shift"); }
+            if (!(mean3[lit][1] <= env + 0.005f) || !(mean3[lit][1] > 0.5f * env)) { ++g_fail; puts("FAIL fluorescence furnace"); }
+        }
+        if (!(fabsf(mean3[0][0] - mean3[1][0]) <= 0.006f) || !(fabsf(mean3[0][1] - mean3[1][1]) <= 0.006f) ||
+            !(fabsf(mean3[0][2] - mean3[1][2]) <= 0.006f)) { ++g_fail; puts("FAIL fluorescence light sampling"); }
+    }
+    lrt_vk_rtx_scene_free(e, s);
+}
+
 
 /* walkdump in.bin out.bin: lb_walk on the GPU for rows of (a, v.xyz, eta, seed) written by
  * lightbsdf_walk_precision gen; writes (ok, wi.xyz, bounces, crossings) per row. */
@@ -558,6 +603,7 @@ int main(int argc, char **argv) {
     check_walk(e);
     check_furnace(e);
     check_spectral_furnace(e);
+    check_spectral_fluorescence(e);
     lrt_vk_engine_destroy(e);
     printf("%d failures\n", g_fail);
     return g_fail != 0;

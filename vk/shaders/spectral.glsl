@@ -187,3 +187,95 @@ void vksp_sellmeier_from_abbe(float nd, float V, out vec3 b, out vec3 c) {
   b.x = (nd * nd - 1.0) * (VKSP_LD2 - hi) / VKSP_LD2;
   c.x = hi;
 }
+
+// ---- fluorescence transport (port of examples/mtlxrender/lightbsdf_spectral.h and
+// pathtrace_spec.c: lbs_prepare, lbs_absorb, lbs_lobe_cos, fluor_phi, fluor_branch_prob,
+// fluor_exc_cos, fluor_sample). Include lightbsdf.glsl and lightbsdf_spectral.glsl first. ----
+
+// lbs_prepare: fluor_norm = 1 / sum of the emission over the 400 one-nm cells, so that
+// lbs_fluor_emission(nm) is a density that integrates to 1 over 380-780 nm.
+void vksp_fluor_prepare(inout LbsParams p) {
+  p.fluor_norm = 0.0;
+  if (!(p.fluor_yield > 0.0)) return;
+  float sum = 0.0;
+  for (int i = 0; i < 400; ++i)
+    sum += sp_s8_eval(p.em_lo, p.em_hi, SP_LAMBDA_MIN + float(i) + 0.5, 0.0, 1e30);
+  p.fluor_norm = sum > 0.0 ? 1.0 / sum : 0.0;
+}
+
+// Probability of the wavelength-changing branch at a vertex (fluor_branch_prob): depends on the
+// average excitation so weakly absorbing dyes stay near the elastic path.
+float vksp_fluor_branch_prob(LbsParams p) {
+  if (!(p.fluor_yield > 0.0)) return 0.0;
+  float sum = 0.0;
+  for (int j = 0; j < 80; ++j)
+    sum += sp_s8_eval(p.ex_lo, p.ex_hi, SP_LAMBDA_MIN + 5.0 * float(j) + 2.5, 0.0, 1.0);
+  float a = sum / 80.0;
+  if (!(a > 0.0)) return 0.0;
+  float y = p.fluor_yield;
+  float q = y * a / (y * a + (1.0 - a) + 1e-6);
+  return clamp(q, 0.02, 0.5);
+}
+
+// a(l) times the diffuse lobe value * cos at incident wavelength l (fluor_exc_cos: lbs_lobe_cos
+// is lbs_diffuse_cos minus the skin angular loss, and the skin is off here).
+float vksp_fluor_exc_cos(LbsParams p, vec3 wo, vec3 wi, float nm) {
+  float a = lbs_absorb(p, nm);
+  if (!(a > 0.0)) return 0.0;
+  LbParams q = lbs_lane_params(p, vec3(nm));
+  LbState s;
+  if (!lb_prepare(q, wo, s)) return 0.0;
+  if (s.inside) wi.z = -wi.z;
+  return a * lbs_diffuse_cos(s, wi).x;
+}
+
+// The wavelength-changing term for one light direction of RGB radiance lightRgb, lifted to
+// D65: Phi = sum over 80 five-nm cells of yield a(l) lobe_cos(l) L(l) (fluor_phi). Lane i
+// then emits lbs_fluor_emission(lane_i) * Phi.
+float vksp_fluor_phi(LbsParams p, vec3 wo, vec3 wi, vec3 lightRgb) {
+  if (!(p.fluor_yield > 0.0)) return 0.0;
+  float phi = 0.0;
+  for (int j = 0; j < 80; ++j) {
+    float lam = SP_LAMBDA_MIN + 5.0 * float(j) + 2.5;
+    float exc = vksp_fluor_exc_cos(p, wo, wi, lam);
+    if (!(exc > 0.0)) continue;
+    phi += 5.0 * p.fluor_yield * exc * vksp_lift(lightRgb, vec3(lam)).x;
+  }
+  return phi;
+}
+
+// Sample the indirect wavelength-changing kernel K = yield E(l_out) a(l_in) lobe_cos(l_in, wi)
+// (fluor_sample): wi is cosine distributed in the outward-normal frame (density wi.z / pi),
+// l_in is drawn from the 80 five-nm cells weighted by a(l) lobe_cos(l). weight is the shared
+// scalar part before E(l_out); pdfDir returns the density of wi.
+bool vksp_fluor_sample(LbsParams p, vec3 wo, float u1, float u2, float u3, float u4,
+                       out vec3 wi, out float nmIn, out float weight, out float pdfDir) {
+  wi = vec3(0.0);
+  nmIn = 0.0;
+  weight = 0.0;
+  float r = sqrt(clamp(u1, 0.0, 1.0)), phi = 6.283185307179586 * u2;
+  wi = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u1)));
+  pdfDir = wi.z / 3.14159265358979323846;
+  if (!(pdfDir > 0.0)) return false;
+  float w[80];
+  float total = 0.0;
+  for (int j = 0; j < 80; ++j) {
+    w[j] = 5.0 * vksp_fluor_exc_cos(p, wo, wi, SP_LAMBDA_MIN + 5.0 * float(j) + 2.5);
+    total += w[j];
+  }
+  if (!(total > 0.0)) return false;
+  float rsel = clamp(u3, 0.0, 1.0) * total, acc = 0.0;
+  int j = 79;
+  for (int k = 0; k < 80; ++k) {
+    acc += w[k];
+    if (rsel < acc) { j = k; break; }
+  }
+  if (!(w[j] > 0.0)) return false;
+  float lIn = SP_LAMBDA_MIN + 5.0 * float(j) + 5.0 * clamp(u4, 0.0, 1.0);
+  float exc = vksp_fluor_exc_cos(p, wo, wi, lIn);
+  float pdfL = w[j] / (5.0 * total); // per nm
+  if (!(exc > 0.0) || !(pdfL > 0.0)) return false;
+  nmIn = lIn;
+  weight = p.fluor_yield * exc / (pdfDir * pdfL);
+  return true;
+}

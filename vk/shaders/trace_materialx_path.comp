@@ -20,6 +20,9 @@ layout(binding=6, scalar) readonly buffer Texels { uint texels[]; };
 layout(binding=7, scalar) readonly buffer TextureDescs { int textureDescs[]; };
 layout(binding=8, scalar) readonly buffer Lights { float lights[]; };
 layout(binding=9, scalar) writeonly buffer Output { float outputPixels[]; };
+// Per-material fluorescence for the spectral mode: FLUOR_STRIDE floats, yield, excitation
+// spectrum8 (lo, hi), emission spectrum8 (lo, hi), reserved. Empty = no material fluoresces.
+layout(binding=10, scalar) readonly buffer Fluor { float fluor[]; };
 
 layout(push_constant, scalar) uniform Push {
   mat4 invViewProj;
@@ -32,6 +35,7 @@ layout(push_constant, scalar) uniform Push {
 
 const float PI = 3.14159265358979323846;
 const uint MAT_STRIDE = 80u;
+const uint FLUOR_STRIDE = 18u;
 const uint GRAPH_OUTPUTS = 48u;
 const uint GRAPH_HEADER = 50u;
 const uint GRAPH_NODE = 21u;
@@ -333,9 +337,12 @@ void main(){
     vec3 nm=vec3(0.0),lanePdf=vec3(1.0/400.0);
     if(spectralMode){float u=(float(s)+rnd(seed))/float(max(pc.frame.z,1u));
       nm=vec3(380.0+400.0*fract(u),380.0+400.0*fract(u+1.0/3.0),380.0+400.0*fract(u+2.0/3.0));}
+    // nmPath carries the path's wavelengths: the hero set until a fluorescence event changes
+    // the incident wavelength; nm (the hero set) stays for the output observer.
+    vec3 nmPath=nm;
     vec3 beta=vec3(1),radiance=vec3(0),mediumExt=vec3(0),mediumSigmaS=vec3(0),mediumEmission=vec3(0);float mediumIor=1.0,mediumG=0.0,previousPdf=0.0;int heroChannel=-1;bool previousDelta=true;bool collapsed=false;
     for(uint depth=0u;depth<max(pc.frame.w,1u);++depth){
-      Hit h;if(!traceClosest(o,d,1e-4,1e30,h)){float mis=previousDelta?1.0:powerHeuristic(previousPdf,environmentPdf());radiance+=beta*(spectralMode?vksp_lift(environmentRadiance(d),nm):environmentRadiance(d))*mis;break;}
+      Hit h;if(!traceClosest(o,d,1e-4,1e30,h)){float mis=previousDelta?1.0:powerHeuristic(previousPdf,environmentPdf());radiance+=beta*(spectralMode?vksp_lift(environmentRadiance(d),nmPath):environmentRadiance(d))*mis;break;}
       if(mediumIor>1.0001){if(spectralMode){beta*=exp(-mediumExt*h.t);}else{float sigmaT=max(mediumExt.r,max(mediumExt.g,mediumExt.b)),scatterT=sigmaT>1e-6?-log(max(1.0-rnd(seed),1e-6))/sigmaT:1e30,segment=min(scatterT,h.t);vec3 transmittance=exp(-mediumExt*segment);radiance+=beta*mediumEmission*(vec3(1)-transmittance)/max(mediumExt,vec3(1e-6));beta*=transmittance;if(scatterT<h.t&&max(mediumSigmaS.r,max(mediumSigmaS.g,mediumSigmaS.b))>1e-6){vec3 sp=o+d*scatterT;beta*=mediumSigmaS/max(sigmaT,1e-6);if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,lightConditional;bool lightDelta;int targetTri;if(sampleDirectLight(li,sp,seed,l,lr,lightT,lightConditional,lightDelta,targetTri)){Hit sh;bool blocked=traceClosest(sp+l*1e-4,l,1e-4,lightT,sh),visible=!blocked||(targetTri>=0&&sh.prim==uint(targetTri));if(visible){float phase=hgPhase(dot(d,l),mediumG),lightPdf=lightConditional*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,phase);radiance+=beta*lr*phase*mis/max(lightPdf,1e-8);}}}float phasePdf;d=sampleHg(d,mediumG,seed,phasePdf);o=sp+d*1e-4;previousPdf=phasePdf;previousDelta=false;continue;}}}
       bool front=dot(h.n,-d)>=0.0;if(!front)h.n=-h.n; uint mb=h.mat*MAT_STRIDE;
       vec3 base=max(vec3(materials[mb],materials[mb+1u],materials[mb+2u])*materials[mb+3u],vec3(0));
@@ -410,7 +417,7 @@ void main(){
       int alphaMode=int(round(materials[mb+54u]));
       if(alphaMode==0)opacity=1.0;else if(alphaMode==1)opacity=opacity>=materials[mb+55u]?1.0:0.0;
       if(opacity<1.0&&rnd(seed)>opacity){o=h.p+d*1e-4;continue;}
-      radiance+=beta*(spectralMode?vksp_lift(emission,nm):emission);
+      radiance+=beta*(spectralMode?vksp_lift(emission,nmPath):emission);
       // Material slot 71 selects LightBSDF (2: with multiple scattering in
       // thick glass); slot 51 != 0 is thin-walled.
       int lbModel=int(round(materials[mb+71u]));
@@ -443,24 +450,73 @@ void main(){
         lsp.coat_lo=s8lo;lsp.coat_hi=s8hi;lsp.coat_roughness=coatRough;lsp.coat_ior=coatIor;
         lsp.coat_b=vec3(0.0);lsp.coat_c=vec3(0.0);
         lsp.thin_walled=materials[mb+51u]!=0.0;lsp.compensate=lbModel==2;
-        // Fluorescence and the skin model stay in the CPU spectral tracer.
+        // Fluorescence comes from the per-material buffer (binding 10); the skin model stays in
+        // the CPU spectral tracer.
         lsp.fluor_yield=0.0;lsp.ex_lo=vec4(0.0);lsp.ex_hi=vec4(0.0);lsp.em_lo=vec4(0.0);lsp.em_hi=vec4(0.0);
         lsp.skin=LbsSkin(0.0,0.0,0.0,0.0,0.0,0.0);lsp.fluor_norm=0.0;
+        if(uint(fluor.length())>=(uint(h.mat)+1u)*FLUOR_STRIDE){
+          uint fb=uint(h.mat)*FLUOR_STRIDE;
+          lsp.fluor_yield=fluor[fb];
+          lsp.ex_lo=vec4(fluor[fb+1u],fluor[fb+2u],fluor[fb+3u],fluor[fb+4u]);
+          lsp.ex_hi=vec4(fluor[fb+5u],fluor[fb+6u],fluor[fb+7u],fluor[fb+8u]);
+          lsp.em_lo=vec4(fluor[fb+9u],fluor[fb+10u],fluor[fb+11u],fluor[fb+12u]);
+          lsp.em_hi=vec4(fluor[fb+13u],fluor[fb+14u],fluor[fb+15u],fluor[fb+16u]);
+          if(lsp.fluor_yield>0.0)vksp_fluor_prepare(lsp);
+        }
         lsp.film_weight=filmWeight;lsp.film_ior=clamp(filmIor,1.0,3.0);lsp.film_thickness=max(materials[mb+49u],0.0);
         // A dispersive surface collapses the set to its first wavelength: lane 0 x 3.
         if(!collapsed&&lbs_dispersive(lsp)){collapsed=true;beta.r*=3.0;beta.g=0.0;beta.b=0.0;}
         vec3 wo=vec3(dot(-d,T),dot(-d,B),dot(-d,N));
-        if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,conditionalPdf;bool lightDelta;int targetTri;if(sampleDirectLight(li,h.p,seed,l,lr,lightT,conditionalPdf,lightDelta,targetTri)){vec3 value;float bsdfPdf=lbs_eval(lsp,wo,vec3(dot(l,T),dot(l,B),dot(l,N)),nm,value);if(dot(value,vec3(1))>0.0){Hit sh;bool blocked=traceClosest(h.p+N*(dot(N,l)<0.0?-1e-4:1e-4),l,1e-4,lightT,sh);if(!blocked||(targetTri>=0&&sh.prim==uint(targetTri))){float lightPdf=conditionalPdf*selectionPdf,mis=lightDelta?1.0:powerHeuristic(lightPdf,bsdfPdf);radiance+=beta*vksp_lift(lr,nm)*value*mis/max(lightPdf,1e-8);}}}}
+        // Elastic and fluorescent light sampling. p_f is the probability of the indirect
+        // wavelength-changing branch; the elastic BSDF is only sampled with probability p_el,
+        // so the elastic MIS weight and the sampled weight both carry it (pathtrace_spec.c).
+        float p_f=vksp_fluor_branch_prob(lsp),p_el=1.0-p_f;
+        if(pc.path.w>0u){float selectionPdf;uint li=sampleLightIndex(seed,selectionPdf);vec3 l,lr;float lightT,conditionalPdf;bool lightDelta;int targetTri;if(sampleDirectLight(li,h.p,seed,l,lr,lightT,conditionalPdf,lightDelta,targetTri)){vec3 wiL=vec3(dot(l,T),dot(l,B),dot(l,N));vec3 value;float bsdfPdf=lbs_eval(lsp,wo,wiL,nmPath,value);Hit sh;bool blocked=traceClosest(h.p+N*(dot(N,l)<0.0?-1e-4:1e-4),l,1e-4,lightT,sh);bool visible=!blocked||(targetTri>=0&&sh.prim==uint(targetTri));float lightPdf=conditionalPdf*selectionPdf;if(visible){if(dot(value,vec3(1))>0.0){float mis=lightDelta?1.0:powerHeuristic(lightPdf,p_el*bsdfPdf);radiance+=beta*vksp_lift(lr,nmPath)*value*mis/max(lightPdf,1e-8);}if(lsp.fluor_yield>0.0&&int(round(lights[li*LIGHT_STRIDE+3u]))!=6){float phi=vksp_fluor_phi(lsp,wo,wiL,lr);radiance+=beta*vec3(lbs_fluor_emission(lsp,nmPath.x),lbs_fluor_emission(lsp,nmPath.y),lbs_fluor_emission(lsp,nmPath.z))*phi/max(lightPdf,1e-8);}}}}
+        // Fluorescence NEE against the environment light (the CPU tracer's env_sample term): a
+        // dome is sampled on its own so the indirect branch below can drop its direct environment.
+        bool domeLit=false;
+        if(lsp.fluor_yield>0.0&&pc.path.w>0u){
+          float domeTotal=0.0,totalL=totalLightWeight();
+          for(uint li=0u;li<pc.path.w;++li)if(int(round(lights[li*LIGHT_STRIDE+3u]))==6)domeTotal+=lightWeight(li);
+          if(domeTotal>1e-12){
+            float target=rnd(seed)*domeTotal,acc=0.0,dw=0.0;uint dli=0u;
+            for(uint li=0u;li<pc.path.w;++li){if(int(round(lights[li*LIGHT_STRIDE+3u]))!=6)continue;float w=lightWeight(li);acc+=w;if(target<=acc){dli=li;dw=w;break;}}
+            if(dw>0.0){vec3 ld,lr;float lt,cpdf;bool ldelta;int ttri;
+              if(sampleDirectLight(dli,h.p,seed,ld,lr,lt,cpdf,ldelta,ttri)){
+                Hit sh2;bool blocked2=traceClosest(h.p+N*(dot(N,ld)<0.0?-1e-4:1e-4),ld,1e-4,lt,sh2);
+                if(!blocked2){vec3 wiL=vec3(dot(ld,T),dot(ld,B),dot(ld,N));float phi=vksp_fluor_phi(lsp,wo,wiL,lr);
+                  radiance+=beta*vec3(lbs_fluor_emission(lsp,nmPath.x),lbs_fluor_emission(lsp,nmPath.y),lbs_fluor_emission(lsp,nmPath.z))*phi/max(dw/totalL*cpdf,1e-8);}
+                domeLit=true;
+              }
+            }
+          }
+        }
         vec3 wl,weight;float pdf;bool transmitted,deltaSample;
         float r0=rnd(seed),r1=rnd(seed),r2=rnd(seed),r3=rnd(seed);
+        if(p_f>0.0&&rnd(seed)<p_f){
+          // Indirect fluorescence (fluor_sample): sample a cosine direction and an excitation
+          // wavelength, weight the path lanes by the emission density, then continue the path
+          // at the incident wavelength.
+          vec3 wiF;float nmIn,wf,pdfDir;
+          if(!vksp_fluor_sample(lsp,wo,rnd(seed),rnd(seed),rnd(seed),rnd(seed),wiF,nmIn,wf,pdfDir))break;
+          beta*=vec3(lbs_fluor_emission(lsp,nmPath.x),lbs_fluor_emission(lsp,nmPath.y),lbs_fluor_emission(lsp,nmPath.z))*(wf/p_f);
+          nmPath=vec3(nmIn);
+          d=normalize(T*wiF.x+B*wiF.y+N*wiF.z);
+          o=h.p+N*(dot(N,d)<0.0?-1e-4:1e-4);
+          // With a dome light, its direct fluorescence is already in the NEE above, so the next
+          // miss drops the environment; without one the miss carries it at the sampled density.
+          previousDelta=false;previousPdf=domeLit?0.0:pdfDir;
+          if(depth>=pc.path.x){float p=clamp(max(beta.r,max(beta.g,beta.b)),0.05,0.95);if(rnd(seed)>p)break;beta/=p;}
+          continue;
+        }
         uint walkSeed=lsp.compensate?uint(rnd(seed)*16777216.0):0u;
-        if(!lbs_sample(lsp,wo,vec4(r0,r1,r2,r3),walkSeed,nm,wl,weight,pdf,transmitted,deltaSample))break;
-        d=normalize(T*wl.x+B*wl.y+N*wl.z);beta*=weight;previousPdf=pdf;previousDelta=deltaSample;
+        if(!lbs_sample(lsp,wo,vec4(r0,r1,r2,r3),walkSeed,nmPath,wl,weight,pdf,transmitted,deltaSample))break;
+        d=normalize(T*wl.x+B*wl.y+N*wl.z);beta*=weight/p_el;previousPdf=p_el*pdf;previousDelta=deltaSample;
         if(transmitted&&!lsp.thin_walled){
           mediumSigmaS=vec3(0);mediumEmission=vec3(0);mediumG=0.0;
           mediumIor=front?lb_ior(ior):1.0;
-          vec3 transLane=lbs_dispersive(lsp)?vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.x,0.0,1.0))
-              :vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.x,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.y,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nm.z,0.0,1.0));
+          vec3 transLane=lbs_dispersive(lsp)?vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nmPath.x,0.0,1.0))
+              :vec3(sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nmPath.x,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nmPath.y,0.0,1.0),sp_s8_eval(lsp.trans_lo,lsp.trans_hi,nmPath.z,0.0,1.0));
           mediumExt=front&&transmissionDepth>0.0?-log(clamp(transLane,vec3(1e-3),vec3(1)))/transmissionDepth:vec3(0);
         }
         o=h.p+N*(dot(N,d)<0.0?-1e-4:1e-4);

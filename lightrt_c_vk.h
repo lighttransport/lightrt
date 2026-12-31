@@ -267,7 +267,17 @@ typedef struct lrt_vk_material_path_desc {
      * spectral LightBSDF (vk/shaders/lightbsdf_spectral.glsl) under D65; see
      * examples/mtlxrender/pathtrace_spec.c for the CPU reference. */
     uint32_t spectral;
+    /* Per-material fluorescence for the spectral mode: nfluor blocks of
+     * LRT_VK_MATERIAL_PATH_FLUOR_FLOATS floats (material id = block index): yield, excitation
+     * spectrum8 lo (c0..c3) and hi (c4..c7), emission spectrum8 lo and hi, reserved. NULL
+     * (or nfluor == 0): no material fluoresces. Ignored in RGB mode. */
+    const float *fluor;
+    uint32_t nfluor;
 } lrt_vk_material_path_desc;
+
+/* Fluorescence block layout consumed by trace_materialx_path.comp: yield, excitation
+ * spectrum8 lo/hi, emission spectrum8 lo/hi, reserved (fluor[17]). */
+#define LRT_VK_MATERIAL_PATH_FLUOR_FLOATS 18u
 
 /* Material slot 71 == 1 shades that material with LightBSDF, 2 adds multiple
  * scattering in thick glass (slot 51 != 0: thin-walled); zero keeps the
