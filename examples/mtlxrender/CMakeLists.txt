@@ -157,6 +157,23 @@ target_compile_options(spectral_render_test PRIVATE $<$<BOOL:${HAS_SSE41}>:-msse
 target_link_libraries(spectral_render_test PRIVATE Threads::Threads m)
 add_test(NAME spectral_render_test COMMAND spectral_render_test ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/colorchecker_spectral)
 
+# CPU spectral reference (pathtrace_spec.c) vs the Vulkan spectral path tracer
+# (trace_materialx_path.comp + lightbsdf_spectral.glsl through lightrt_c_vk.c): the same
+# sphere, camera, dome, illuminant table, wavelength CDF and LightBSDF material, compared in
+# linear radiance over a central disc. Skips without a Vulkan ray-query device.
+add_executable(spectral_gpu_equiv_test
+    tests/spectral_gpu_equiv_test.c ${APP_LIB_SRC} ${TP_SRC} ${VERIFIED_SRC}
+    ${LIGHTRT_ROOT}/lightrt_vkew.c ${LIGHTRT_ROOT}/lightrt_c_vk.c
+    ${LIGHTRT_ROOT}/lightrt_c_subd.c)
+target_include_directories(spectral_gpu_equiv_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${LIGHTRT_ROOT} ${DEPS} ${DEPS}/tinyvdb ${TINYEXR}/include ${TINYEXR}/src)
+target_compile_definitions(spectral_gpu_equiv_test PRIVATE
+    _POSIX_C_SOURCE=200809L TINYGLTF3_ENABLE_FS EXR_NO_ZSTD EXR_USE_THREADS TINYVDB_NO_ZSTD)
+target_compile_options(spectral_gpu_equiv_test PRIVATE
+    $<$<BOOL:${HAS_SSE41}>:-msse4.1> $<$<BOOL:${HAS_AVX2}>:-mavx2> $<$<BOOL:${HAS_AVX2}>:-mfma>)
+target_link_libraries(spectral_gpu_equiv_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
+add_test(NAME spectral_gpu_equiv_test COMMAND spectral_gpu_equiv_test ${CMAKE_CURRENT_BINARY_DIR})
+
 # Normals of rotated and scaled glTF nodes.
 add_executable(gltf_normals tests/gltf_normals.c gltf_load.c mesh_build.c deps/tiny_gltf_v3.c
     ${LIGHTRT_ROOT}/lightrt_c_tri.c ${LIGHTRT_ROOT}/lightrt_c.c)
