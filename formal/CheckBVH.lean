@@ -1,6 +1,7 @@
 /-
   BVH validator: reads a scene dumped by `tools/bvhdump.c` (a BVH4/BVH8 built by
   the real C builder) on stdin and checks
+  0. preorder allocation, depth, block spans and coverage of the original IDs;
   1. `checkWF` — the hypothesis of `Check.checked_run_root`: child node indices
      increase and every child box contains its child boxes / the exact
      (rational) triangles its leaves intersect;
@@ -11,7 +12,9 @@
   3. how often it differs from brute force over all reachable slots (a
      difference would be a box-test false miss, i.e. `C1` failing).
 -/
-import LightRT
+import LightRT.BVH.Builder
+import LightRT.BVH.Check
+import LightRT.C.Ref
 
 open LightRT.C LightRT.FP.Binary32 LightRT.BVH LightRT.BVH.Check
 
@@ -65,6 +68,16 @@ def paths (G : Flat Box6 ℕ) : ℕ → CRef → List Box6 → List (ℕ × List
   | _ + 1, .leaf blk n, bs => (G.leafPrims blk n).map (·, bs)
   | f + 1, .node i, bs => (G.children i).flatMap fun c => paths G f c.2 (c.1 :: bs)
 
+/-- tri_collapse allocates each node before its children and tri_emit_leaf
+    consumes consecutive blocks. Check the cursors before unfolding denRef,
+    so shared subtrees and cycles fail before any potentially repeated walk. -/
+def allocation (G : Flat Box6 ℕ) : ℕ → CRef → ℕ × ℕ → Option (ℕ × ℕ)
+  | _, .leaf b n, (i,k) => if b = k then some (i,k+n) else none
+  | 0, .node _, _ => none
+  | d+1, .node j, (i,k) =>
+    if j = i then (G.children j).foldlM (fun s c => allocation G d c.2 s) (i+1,k)
+    else none
+
 def main : IO Unit := do
   let stdin ← IO.getStdin
   let mut lines : Array (List String) := #[]
@@ -79,6 +92,21 @@ def main : IO Unit := do
   let nB := hdr[7]!.toNat!
   let robust := hdr.getD 9 "0" == "1"
   let exactn := hdr.getD 11 "0" == "1"
+  unless hdr.length == 18 && hdr[12]! == "INPUTS" && hdr[14]! == "SPATIAL" &&
+      hdr[16]! == "DEPTH" do throw (IO.userError "missing builder metadata")
+  let inputs := hdr[13]!.toNat!
+  let spatial := hdr[15]! == "1"
+  let depth := hdr[17]!.toNat!
+  unless (W == 4 || W == 8) && depth ≤ 96 && lines.size ≥ 1+nN+nB do
+    throw (IO.userError "bad builder dimensions")
+  for i in List.range nN do
+    let row := lines[1+i]!
+    unless row.head? == some "N" && row.length == 2 + 7*row[1]!.toNat! do
+      throw (IO.userError "bad node row")
+  for b in List.range nB do
+    let row := lines[1+nN+b]!
+    unless row.head? == some "B" && row.length == 1 + 10*W do
+      throw (IO.userError "bad block row")
   let nodes : List (List (Box6 × CRef)) := (List.range nN).map fun i =>
     let ws := (lines[1 + i]!.drop 2).map hexU
     (chunks 7 ws.length ws).map fun c => ((c.take 6).toArray, decRef (c.getD 6 0))
@@ -88,6 +116,13 @@ def main : IO Unit := do
   let ids : ℕ → UInt32 := fun s => (blocks[s / W]!)[10 * (s % W) + 9]!
   let G : Flat Box6 ℕ := ⟨nodes, fun b => (List.range W).filterMap fun l =>
       if (blocks[b]!)[10 * l + 9]! == 0xffffffff then none else some (b * W + l), root⟩
+  unless allocation G depth root (0,0) == some (nN,nB) do
+    throw (IO.userError "invalid preorder allocation or depth")
+  unless G.checkShape W nB depth root do
+    throw (IO.userError "invalid child count or leaf span")
+  unless G.checkIDs (fun s => (ids s).toNat) inputs spatial do
+    throw (IO.userError "reachable IDs disagree with builder input")
+  IO.println s!"builder inputs={inputs} depth={depth} stackBound={1+(W-1)*depth}"
   let wf := G.checkWF (insideQ tri) subQ
   -- per-check diagnostics on failure
   let mut badLeaf := 0

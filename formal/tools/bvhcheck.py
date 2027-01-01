@@ -14,6 +14,43 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 FORMAL = os.path.join(ROOT, "formal")
 
+def check_builder(dumper, checker):
+    subprocess.run([dumper, "--depth-test"], check=True)
+
+    def run(rows, error=None):
+        result = subprocess.run([checker], input="".join(rows), text=True, capture_output=True)
+        if error is None:
+            if result.returncode or "builder inputs=" not in result.stdout:
+                raise RuntimeError(f"builder check failed: {result.stderr}")
+        elif not result.returncode or error not in result.stderr:
+            raise RuntimeError(f"expected {error}, got {result.stderr}")
+
+    def dump(n):
+        return subprocess.check_output([dumper, "1", str(n), "0", "1", "4", "0"],
+                                       text=True).splitlines(keepends=True)
+
+    # A leaf root bypasses the child checks in checkWF. Duplicate one ID
+    # while keeping all slot bounds and the number of live lanes intact.
+    header, block = dump(2)
+    run([header, block])
+    words = block.split()
+    words[20] = words[10]
+    duplicate = " ".join(words) + "\n"
+    run([header, duplicate], "reachable IDs")
+    run([header.replace("SPATIAL 0", "SPATIAL 1"), duplicate], "reachable IDs")
+    # A spatial split can repeat a covered ID, an object split cannot.
+    words = block.split()
+    words[21:31] = words[1:11]
+    extra = " ".join(words) + "\n"
+    run([header, extra], "reachable IDs")
+    run([header.replace("SPATIAL 0", "SPATIAL 1"), extra])
+    run([header.replace("80000001", "80000011"), block], "invalid preorder")
+    tree = dump(128)
+    run(tree)
+    run([re.sub(r"DEPTH [0-9]+", "DEPTH 0", tree[0]), *tree[1:]], "invalid preorder")
+    print("builder depth, leaf root, allocation and input-ID regressions passed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rays", type=int, default=200)
@@ -36,6 +73,7 @@ def main():
                                os.path.join(HERE, "bvhdump.c"), "-lm", "-lpthread"])
     subprocess.check_call(["lake", "build", "checkbvh"], cwd=FORMAL, stdout=subprocess.DEVNULL)
     chk = os.path.join(FORMAL, ".lake", "build", "bin", "checkbvh")
+    check_builder(exe["robust"], chk)
     # (ntris, quality, layout, scene): LBVH/SAH x BVH4/BVH8 x soup/heightfield
     cfgs = [(400, 0, 4, 0), (500, 1, 4, 0), (1000, 1, 4, 1), (800, 0, 8, 1), (800, 1, 8, 0)]
     hq = [(600, 2, 4, 1), (600, 2, 4, 0)]
@@ -73,6 +111,10 @@ def main():
                     bad += 1
                 need = int(re.search(r"stack need=(\d+)", out).group(1))
                 tot["need"] = max(tot.get("need", 0), need)
+                bound = int(re.search(r"stackBound=(\d+)", out).group(1))
+                if need > bound or bound > 1 + (w - 1) * 96:
+                    print(f"FAIL stack need {need}, depth bound {bound}, width {w}")
+                    bad += 1
                 if need > 1024:
                     print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: stack need {need} > TRI_STACK_SIZE")
                     bad += 1

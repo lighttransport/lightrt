@@ -274,12 +274,12 @@ static inline float tri_box_div_hi(float x, float w) { return x / w; }
 #define TRI_TRAV_COST 1.0f
 #define TRI_ISECT_COST 1.0f
 #define TRI_MAX_DEPTH 96u
-#define TRI_MEDIAN_DEPTH 48u /* force median splits beyond this depth */
+#define TRI_MEDIAN_DEPTH 48u /* stop SAH and spatial duplication here */
 #define TRI_ISECT_DET_EPS_SCALE 1e-8f
 #define TRI_ISECT_DET_EPS_MIN 1e-12f
 #define TRI_ISECT_DET_EPS_MAX 1e-6f
 /* Wide-tree depth <= binary depth (TRI_MAX_DEPTH); each level leaves at most
- * width-1 entries on the stack -> 96*7 = 672 worst case for BVH8. */
+ * width-1 entries on the stack -> 1 + 96*7 = 673 worst case for BVH8. */
 #define TRI_STACK_SIZE 1024
 #define TRI_INF_F 3.402823466e+38f
 
@@ -1364,6 +1364,24 @@ static uint32_t tri_partition(tri_build_ctx *c, uint32_t first, uint32_t num,
     return mid;
 }
 
+/* Each child has room for 2^(remaining levels) singleton leaves. Keep
+ * the chosen partition if it fits, otherwise bisect the reordered range.
+ * Before the final 32 levels every uint32_t count fits. Spatial duplication
+ * stops earlier, so the same budget applies to both object split paths.
+ * See formal/LightRT/BVH/Builder.lean (boundedSplit_children). */
+#if TRI_MEDIAN_DEPTH + 32u > TRI_MAX_DEPTH
+#error "spatial splits must stop before the depth budget becomes active"
+#endif
+static inline uint32_t tri_bounded_split(uint32_t num, uint32_t mid,
+                                         uint32_t depth) {
+    if (mid == 0 || mid == num) return num / 2;
+    if (depth >= TRI_MAX_DEPTH - 32u && depth < TRI_MAX_DEPTH) {
+        uint32_t limit = 1u << (TRI_MAX_DEPTH - depth - 1u);
+        if (mid > limit || num - mid > limit) return num / 2;
+    }
+    return mid;
+}
+
 /* Allocate and fill one binary node over indices[first, first+num): computes
  * bounds, makes it a leaf, or picks a split and partitions the range. Returns
  * the node index; *out_mid > 0 iff the node is inner (split position). */
@@ -1536,16 +1554,8 @@ static uint32_t tri_build_node(tri_build_ctx *c, uint32_t first, uint32_t num,
     } else {
         mid = tri_partition(c, first, num, best_axis, best_pos);
     }
-    if (mid == 0 || mid == num) mid = num / 2; /* fallback: median by index */
-
-    if (depth + 1 >= TRI_MAX_DEPTH) {
-        /* Pathological recursion: clamp into a (possibly oversized) chain of
-         * leaves by splitting evenly; depth grows by log2 only. */
-        mid = num / 2;
-    }
-
     node->count = 0;
-    *out_mid = mid;
+    *out_mid = tri_bounded_split(num, mid, depth);
     return node_idx;
 }
 
@@ -2403,7 +2413,7 @@ static uint32_t tri_sbvh_recursive(tri_sbvh_ctx *c, uint32_t first,
                 mid++;
             }
         }
-        if (mid == 0 || mid == num) mid = num / 2;
+        mid = tri_bounded_split(num, mid, depth);
         uint32_t slack = avail - num;
         l_num = mid;
         l_avail = mid + (uint32_t)((uint64_t)slack * mid / num);

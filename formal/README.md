@@ -23,3 +23,28 @@ Requirements:
 - Python 3
 
 MiniC, the logic files and `c2lean.py` were ported from tinygltf's `formal/` (MIT).
+
+## BVH builder checks
+
+Run `python3 tools/bvhcheck.py` from this directory. The dump includes
+the original triangle count after scene generation, the spatial-split
+policy and the reported wide depth. The validator checks preorder node
+allocation, contiguous leaf blocks, fanout, depth and reachable IDs before
+comparing rays. Object splits must preserve the input permutation. Spatial
+splits may duplicate a triangle but must still cover every input ID.
+The driver tests a leaf root, missing and repeated IDs, an invalid block
+reference, understated depth and a skewed split with three levels left.
+
+- `LightRT/BVH/Builder.lean` proves the remaining-depth budget for
+  `tri_bounded_split` and derives the stack bound from the checked shape.
+  `runAnyB_inputs` relates bounded any-hit to the original input IDs under
+  containment, conservative box tests and consistent hit decisions per ID.
+- `LightRT/BVH/Collapse.lean` models replacing an internal slot with its
+  left child and appending the right child. Every such expansion preserves
+  the primitive multiset and containment and keeps children strictly below
+  the binary root in height. The choice of surface-area heuristic is free.
+
+These proofs cover the mathematical split and collapse rules. The C
+implementation, dump decoding and the mapping from IDs to geometry still
+need independent checks. ID coverage alone does not certify clipped
+spatial boxes. The driver checks per-ray coverage for those scenes.

@@ -4,7 +4,7 @@
  * scalar traversal `tri_intersect_scalar`. All floats are hex bit patterns.
  *   usage: bvhdump <seed> <ntris> <nrays> <quality 0|1|2> <layout 4|8> <scene 0=soup|1=grid|2=all vertices identical|3=coplanar overlap>
  * Output:
- *   W <width> ROOT <ref> NODES <n> BLOCKS <b>
+ *   W <width> ROOT <ref> NODES <n> BLOCKS <b> ROBUST <r> EXACTN <e> INPUTS <n> SPATIAL <s> DEPTH <d>
  *   N <nchildren> {lo0 lo1 lo2 hi0 hi1 hi2 ref}*           (per node)
  *   B {v0x v0y v0z e1x e1y e1z e2x e2y e2z id}*width       (per block)
  *   R o0 o1 o2 tmin d0 d1 d2 tmax  hit t prim  hitS tS primS
@@ -18,7 +18,52 @@ static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; retur
 static float frand(void) { return (rnd() >> 8) * (1.0f / 16777216.0f); }
 static uint32_t fb(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
+/* A skewed centroid split at depth 93 would leave seven of eight items
+ * on one side with only two levels left. Exercise both recursive builders. */
+static unsigned binary_height(const tri_bnode *nodes, uint32_t i) {
+    if (nodes[i].count) return 0;
+    unsigned l = binary_height(nodes, nodes[i].a);
+    unsigned r = binary_height(nodes, nodes[i].b);
+    return 1 + (l > r ? l : r);
+}
+
+static int depth_test(void) {
+    tri_bnode nodes[15];
+    float xyz[24] = {0};
+    uint32_t ids[8];
+    tri_pref refs[8] = {0};
+    for (unsigned i = 0; i < 8; ++i) {
+        ids[i] = refs[i].prim = i;
+        xyz[3*i] = refs[i].lo[0] = refs[i].hi[0] = (float)(1u << (2*i));
+    }
+    tri_build_ctx c = {0};
+    c.plo = c.phi = xyz;
+    c.indices = ids;
+    c.bnodes = nodes;
+    c.node_end = 15;
+    c.max_leaf = 1;
+    c.block_shift = 2;
+    uint32_t root = tri_build_recursive(&c, 0, 8, TRI_MAX_DEPTH - 3);
+    if (c.failed || c.node_next != 15 || binary_height(nodes, root) != 3) {
+        fprintf(stderr, "object split exceeded remaining depth\n");
+        return 1;
+    }
+    tri_sbvh_ctx s = {0};
+    s.refs = refs;
+    s.bnodes = nodes;
+    s.node_end = 15;
+    s.max_leaf = 1;
+    s.block_shift = 2;
+    root = tri_sbvh_recursive(&s, 0, 8, 8, TRI_MAX_DEPTH - 3);
+    if (s.failed || s.node_next != 15 || binary_height(nodes, root) != 3) {
+        fprintf(stderr, "SBVH split exceeded remaining depth\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--depth-test")) return depth_test();
     if (argc < 7) { fprintf(stderr, "usage\n"); return 2; }
     rs = 0x9E3779B97F4A7C15ull ^ (uint64_t)atoll(argv[1]) * 0x2545F4914F6CDD1Dull;
     size_t n = (size_t)atoi(argv[2]);
@@ -83,7 +128,9 @@ int main(int argc, char **argv) {
 #else
     int exactn = 0;
 #endif
-    printf("W %d ROOT %08x NODES %u BLOCKS %u ROBUST %d EXACTN %d\n", W, s->root, s->node_count, s->block_count, robust, exactn);
+    printf("W %d ROOT %08x NODES %u BLOCKS %u ROBUST %d EXACTN %d INPUTS %zu SPATIAL %d DEPTH %u\n",
+           W, s->root, s->node_count, s->block_count, robust, exactn, n,
+           quality == LRT_TRI_BUILD_HQ, s->stats.max_depth);
     for (uint32_t i = 0; i < s->node_count; i++) {
         const float *lo[3], *hi[3]; const uint32_t *ch; uint32_t nc;
         if (W == 4) { const lrt_bvh4_node *nd = &s->nodes4[i];
@@ -92,6 +139,7 @@ int main(int argc, char **argv) {
         } else { const lrt_bvh8_node *nd = &s->nodes8[i];
             lo[0] = nd->lo_x; lo[1] = nd->lo_y; lo[2] = nd->lo_z;
             hi[0] = nd->hi_x; hi[1] = nd->hi_y; hi[2] = nd->hi_z; ch = nd->child; nc = nd->nchildren; }
+        if (nc < 2 || nc > (uint32_t)W) { fprintf(stderr, "bad fanout %u\n", nc); return 1; }
         printf("N %u", nc);
         for (uint32_t c = 0; c < nc; c++) {
             for (int a = 0; a < 3; a++) printf(" %08x", fb(lo[a][c]));
