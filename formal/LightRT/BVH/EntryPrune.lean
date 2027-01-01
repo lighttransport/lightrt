@@ -20,6 +20,27 @@ theorem coplanar :
     ltBits 0x3f800000 0x3f800000 = false ∧
     skip 0x3f800006 0x3f800000 = true := by decide +kernel
 
+/-- The root and child keys in wtcheck's first fp64 regression are exactly
+    representable in binary64. Storing the key in binary32 used to discard
+    a hit strictly before the far endpoint. -/
+theorem hp_endpoint :
+    let t : ℚ := 1 - 1 / 2^26
+    t < 1 ∧ rne t = 1 ∧ t < t + 1 / 2^53 ∧ t + 1 / 2^53 < rne t := by
+  decide +kernel
+
+/-- The raw entry at (1 - 1/4) / 2^148 lies halfway between the two
+    smallest positive binary32 subnormals. Rounding it first loses the
+    leaf even with the inflated pop limit. For this binade the binary64
+    spacing is 2^-201. Round the inflated limit on that grid. -/
+theorem hp_tiny_interval :
+    let t : ℚ := 3 / 2^150
+    let best := t + 1 / 2^201
+    let k : ℚ := 1 + 5 / 2^23
+    let far := (roundEven (best * k * 2^201) : ℚ) / 2^201
+    t < best ∧ rne t = 1 / 2^148 ∧ best * k < 1 / 2^148 ∧
+      max best far < rne t ∧ t ≤ max best far := by
+  decide +kernel
+
 /-- A queued box that passes the slab test at the *current* best cannot
     be discarded at pop. This also covers a closer hit since the push:
     the entry calculation is independent of the far limit. -/

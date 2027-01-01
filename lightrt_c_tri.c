@@ -12567,11 +12567,9 @@ static int tri_occluded_bvh8q_sve(const lrt_tri_scene *s, const lrt_ray *ray) {
 
 /* ========================================================================= */
 /* fp64 high-precision triangle query (HPC visualization).                   */
-/* Traverses the existing fp32 BVH (bounds promoted to double for a fully     */
-/* fp64-arithmetic slab) and runs the leaf Moller-Trumbore in double         */
-/* precision so t/u/v keep fp64 resolution along an fp64 ray. The leaf is     */
-/* SVE 8-wide fp64 on A64FX (svfloat64, svwhilelt_b64 over the block width),  */
-/* scalar double elsewhere. Triangle vertices are the build's fp32 values.    */
+/* Keep slab entries and traversal keys in double over the fp32 BVH.        */
+/* Vertex blocks use fp64 Woop. Edge blocks use fp64 Moller-Trumbore,        */
+/* including the 8-wide SVE kernel on A64FX.                                */
 /* ========================================================================= */
 typedef struct tri_ray_ctx_hp {
     double org[3], dir[3], invd[3];
@@ -12809,17 +12807,27 @@ static int tri_intersect_hp(const lrt_tri_scene *s, const lrt_ray_hp *ray,
     double best_t = ray->tmax, best_u = 0.0, best_v = 0.0;
     uint32_t best_prim = LRT_TRI_NO_HIT;
 
-    tri_stack_entry stack[TRI_STACK_SIZE];
+    /* A float key can round a valid entry up to the open far endpoint.
+     * Preserve the slab arithmetic's precision for the root and children. */
+    uint32_t refs[TRI_STACK_SIZE];
+    double entries[TRI_STACK_SIZE];
     int sp = 0;
-    stack[sp].ref = s->root;
-    stack[sp].tnear = (float)rc.tmin;
+    refs[sp] = s->root;
+    entries[sp] = rc.tmin;
     sp++;
 
     while (sp > 0) {
-        tri_stack_entry e = stack[--sp];
-        if ((double)e.tnear >= best_t) continue;
-        if (TRI_REF_IS_LEAF(e.ref)) {
-            uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
+        --sp;
+        uint32_t ref = refs[sp];
+        double entry = entries[sp];
+#ifdef LRT_TRI_SLAB_INFLATE
+        /* Use the same inclusive far margin as tri_slab_hp. */
+        if (entry > tri_maxd(best_t, best_t * (double)TRI_SLAB_K)) continue;
+#else
+        if (entry >= best_t) continue;
+#endif
+        if (TRI_REF_IS_LEAF(ref)) {
+            uint32_t blk0 = TRI_REF_BLOCK(ref), nblk = TRI_REF_NBLOCKS(ref);
             for (uint32_t b = 0; b < nblk; b++) {
                 const float *f =
                     tri_block_floats(s->blocks, blk0 + b, bw);
@@ -12830,7 +12838,7 @@ static int tri_intersect_hp(const lrt_tri_scene *s, const lrt_ray_hp *ray,
             continue;
         }
         if (bw == 8) {
-            const lrt_bvh8_node *n = &s->nodes8[TRI_REF_NODE(e.ref)];
+            const lrt_bvh8_node *n = &s->nodes8[TRI_REF_NODE(ref)];
             int nch = (int)n->nchildren;
             uint32_t hit_ref[8];
             double hit_tn[8];
@@ -12850,12 +12858,12 @@ static int tri_intersect_hp(const lrt_tri_scene *s, const lrt_ray_hp *ray,
                 }
             }
             for (int i = nhit - 1; i >= 0; i--) {
-                stack[sp].ref = hit_ref[i];
-                stack[sp].tnear = (float)hit_tn[i];
+                refs[sp] = hit_ref[i];
+                entries[sp] = hit_tn[i];
                 sp++;
             }
         } else {
-            const lrt_bvh4_node *n = &s->nodes4[TRI_REF_NODE(e.ref)];
+            const lrt_bvh4_node *n = &s->nodes4[TRI_REF_NODE(ref)];
             int nch = (int)n->nchildren;
             uint32_t hit_ref[4];
             double hit_tn[4];
@@ -12875,8 +12883,8 @@ static int tri_intersect_hp(const lrt_tri_scene *s, const lrt_ray_hp *ray,
                 }
             }
             for (int i = nhit - 1; i >= 0; i--) {
-                stack[sp].ref = hit_ref[i];
-                stack[sp].tnear = (float)hit_tn[i];
+                refs[sp] = hit_ref[i];
+                entries[sp] = hit_tn[i];
                 sp++;
             }
         }

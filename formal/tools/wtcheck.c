@@ -13,6 +13,8 @@
  *     batched (lrt_tri_intersect1N / occluded1N, both hints) and packet
  *     (lrt_tri_intersect4) entry points, and the scene after
  *     save_to_memory/load_from_memory and after lrt_tri_scene_refit.
+ *  3. FP64 traversal against a scan of all stored blocks with the same
+ *     fp64 leaf kernel, plus open-endpoint regressions for stack keys.
  *
  * Build: cc -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -DLRT_TRI_WATERTIGHT_TRI
  *        -I. formal/tools/wtcheck.c -lm -lpthread
@@ -150,6 +152,67 @@ static void scene_verts(int g, int n, float *v) {
                 v[9 * i + 3 * c + 2] = 0.0f;
             }
     }
+}
+
+static long hp_miss, hp_distance, hp_cross[4];
+
+/* Bypass every BVH node. Use the same binary64 leaf arithmetic and
+ * stored vertex/edge format, so this comparison isolates traversal. */
+static double hp_scan(const lrt_tri_scene *s, const lrt_ray_hp *ray) {
+    tri_ray_ctx_hp rc;
+    tri_ray_setup_hp(ray, &rc);
+    double best = ray->tmax, u = 0, v = 0;
+    uint32_t prim = LRT_TRI_NO_HIT;
+    int width = s->layout;
+    for (uint32_t b = 0; b < s->block_count; ++b) {
+        const float *f = tri_block_floats(s->blocks, b, width);
+        uint32_t ids[8];
+        memcpy(ids, f + 9 * width, width * sizeof(*ids));
+        tri_block_isect_hp(f, width, &rc, &best, &u, &v, &prim, ids, tri_vfmt(s));
+    }
+    return best;
+}
+
+/* The hit is inside [tmin,1) in double but rounds to 1 in float.
+ * One triangle exercises the root key. Separated triangles force child
+ * keys through both wide layouts. Check both segment endpoints too. */
+static int hp_endpoints(int width, int count) {
+    float vertices[9 * 16];
+    for (int i = 0; i < count; ++i) {
+        float x = 2.0f * i;
+        float v[] = {x,0,1, x+1,0,1, x,1,1};
+        memcpy(vertices + 9*i, v, sizeof v);
+    }
+    lrt_tri_build_options opts = {LRT_TRI_BUILD_DEFAULT, (lrt_tri_layout)width, 1, 1};
+    lrt_tri_scene *s = lrt_tri_scene_build(vertices, count, &opts, NULL);
+    if (!s) return 1;
+    int bad = s->layout != width || TRI_REF_IS_LEAF(s->root) != (count == 1);
+    const double t = 1.0 - 0x1p-26;
+    lrt_ray_hp ray = {{.25,.25,0x1p-26}, {0,0,1}, 0, 1};
+    const double limits[][2] = {{0,1}, {t,1}, {0,t}, {0,nextafter(t,1)}, {nextafter(t,1),1}};
+    for (size_t i = 0; i < sizeof limits / sizeof *limits; ++i) {
+        ray.tmin = limits[i][0];
+        ray.tmax = limits[i][1];
+        lrt_hit_hp hit;
+        int found = lrt_tri_intersect1_hp(s, &ray, &hit);
+        if (found != (ray.tmin <= t && t < ray.tmax) ||
+            (found && (hit.t != t || hit.prim_id != 0 || hit.u != .25 || hit.v != .25))) {
+            fprintf(stderr, "fp64 endpoint failed: width=%d count=%d case=%zu\n",
+                    width, count, i);
+            bad = 1;
+        }
+    }
+    /* This second hit is halfway between the first two positive binary32
+     * subnormals. Even slab inflation cannot hide an accidental float cast. */
+    const double tiny = 3 * 0x1p-150;
+    ray = (lrt_ray_hp){{.25,.25,.25}, {0,0,0x1p148}, tiny, nextafter(tiny,1)};
+    lrt_hit_hp hit;
+    if (!lrt_tri_intersect1_hp(s, &ray, &hit) || hit.t != tiny || hit.prim_id != 0) {
+        fprintf(stderr, "fp64 tiny interval failed: width=%d count=%d\n", width, count);
+        bad = 1;
+    }
+    lrt_tri_scene_free(s);
+    return bad;
 }
 
 /* A reported hit must be exactly tri_woop_one on the caller's input vertices
@@ -310,7 +373,13 @@ static void trav(int seed, int n, int q, int w, int g, int nrays) {
         lrt_hit_hp hh;
         int kh = lrt_tri_intersect1_hp(s, &rh, &hh);
         hp_rays++;
-        if (kh != (H[r].prim_id != LRT_TRI_NO_HIT)) hp_diff++;
+        double ref = hp_scan(s, &rh);
+        if (kh != (ref < rh.tmax)) hp_miss++;
+        else if (kh && hh.t != ref) hp_distance++;
+        if (kh != (H[r].prim_id != LRT_TRI_NO_HIT)) {
+            hp_diff++;
+            hp_cross[r % 4]++;
+        }
     }
     /* serialization: the loaded scene rebuilds wblk from the stored exact
      * vertices; its SIMD answers must equal the original's scalar ones */
@@ -460,7 +529,16 @@ int main(int argc, char **argv) {
 #else
     int exn_bad = exn_miss != 0;
 #endif
-    int bad = leaf_bad_blk || trav_bad || occ_bad || batch_bad || persist_bad || src_bad || reader_bad || exn_bad;
+    printf("fp64 vs scan: %ld hit/miss, %ld distance differences; fp32/fp64 random=%ld vertex=%ld edge=%ld\n",
+           hp_miss, hp_distance, hp_cross[0] + hp_cross[1], hp_cross[2], hp_cross[3]);
+    int endpoints = hp_endpoints(4, 1);
+    endpoints |= hp_endpoints(4, 16);
+#if LRT_TRI_HAS_AVX2 || LRT_TRI_HAS_SVE
+    endpoints |= hp_endpoints(8, 1);
+    endpoints |= hp_endpoints(8, 16);
+#endif
+    int bad = endpoints || hp_miss || hp_distance ||
+              leaf_bad_blk || trav_bad || occ_bad || batch_bad || persist_bad || src_bad || reader_bad || exn_bad;
     printf("RESULT: %s\n", bad ? "FAIL" : "PASS");
     return bad;
 }

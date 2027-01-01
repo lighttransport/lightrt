@@ -74,3 +74,19 @@ concurrently. The default is one. Robust MT distances and the Woop
 single-hit and first multi-hit distances are regression checks on the
 test vectors. The optional high-precision path uses separate arithmetic
 and its disagreement count is diagnostic.
+
+## FP64 triangle traversal
+
+`wtcheck` compares `lrt_tri_intersect1_hp` against a direct scan over the
+stored blocks using the same FP64 leaf kernel. A different hit flag or
+nearest distance fails the test. The separate comparison against the
+FP32 traversal is diagnostic. Rounding at vertices and edges can change
+the answer even when both traversals match their own leaf scans.
+
+Both root and child entry distances remain in double on the stack.
+Separate reference and distance arrays occupy 12 KiB for 1,024 entries,
+up from 8 KiB. With inflation enabled, a pop uses the same inclusive
+margin as `tri_slab_hp`. The leaf still enforces the open upper endpoint.
+`EntryPrune.hp_endpoint` and `hp_tiny_interval` check concrete rounding
+witnesses for the old narrowing step. They do not model all FP64 leaf
+operations or prove cross-precision equivalence.
