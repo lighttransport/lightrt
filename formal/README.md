@@ -26,6 +26,15 @@ MiniC, the logic files and `c2lean.py` were ported from tinygltf's `formal/` (MI
 
 ## BVH builder checks
 
+With slab inflation enabled, raw Woop traversal allows an extra 32u
+relative margin after a hit, capped at the original ray endpoint.
+Child slab tests and queued entries use this limit. Triangle tests
+keep the original strict comparison. The forced-scalar replay caught
+a five-ulp error on a coplanar ray without this guard. The
+`searchLimit` lemmas prove the interval bounds and agreement with the
+rounded expression for representable incumbents in the rounding model.
+The size of the margin is empirical. Exact-nearest keeps its own key.
+
 Run `python3 tools/bvhcheck.py` from this directory. The dump includes
 the original triangle count after scene generation, the spatial-split
 policy and the reported wide depth. The validator checks preorder node

@@ -1053,6 +1053,22 @@ static inline float tri_sphere_dist_f(const float *o, const float *d,
 #define TRI_CULL_T(best, tmax) (best)
 #define TRI_PUSH_TN(tn, tmin) (tn)
 #endif
+/* A Woop distance already rounded by the leaf can lie below the plane
+ * of a coplanar sibling. Allow 32u of relative slack when using it as
+ * a search limit, capped by the original segment. This is a heuristic
+ * for raw slab keys, not the dominant-axis proof used by EXACT_NEAREST.
+ * All triangle tests still compare strictly against the unmodified best. */
+static inline float tri_search_limit(const lrt_tri_scene *s, float best, float tmax) {
+#if defined(LRT_TRI_WATERTIGHT_TRI) && defined(LRT_TRI_SLAB_INFLATE) && !defined(LRT_TRI_EXACT_NEAREST)
+    if (s->wblk && best < tmax)
+        return tri_minf(tmax, best + fabsf(best) * 0x1p-19f);
+#else
+    (void)s;
+    (void)tmax;
+#endif
+    return best;
+}
+
 #define TRI_SLAB_K 0x1.00000ap+0f /* 1 + 10u: Robust/Slab.lean ize_constant_sufficient */
 
 /* Keep the slab's inclusive, inflated far bound when popping triangle
@@ -7124,7 +7140,8 @@ static int tri_intersect_scalar(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (s->prim_kind == TRI_PRIM_TRI ? tri_entry_pruned(e.tnear, best_t)
+        float search_t = tri_search_limit(s, best_t, ray->tmax);
+        if (s->prim_kind == TRI_PRIM_TRI ? tri_entry_pruned(e.tnear, search_t)
                                          : e.tnear >= best_t) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
@@ -7362,7 +7379,7 @@ static int tri_intersect_scalar(const lrt_tri_scene *s, const lrt_ray *ray,
         for (int i = 0; i < nchildren; i++) {
             float tnear;
             if (tri_slab_scalar(lo_x, lo_y, lo_z, hi_x, hi_y, hi_z, i, &rc,
-                                TRI_CULL_T(best_t, ray->tmax), &tnear)) {
+                                TRI_CULL_T(search_t, ray->tmax), &tnear)) {
 #ifdef LRT_TRI_EXACT_NEAREST
                 tnear = TRI_EXN_KEY(&xc, lo_x, lo_y, lo_z, hi_x, hi_y, hi_z, i, rc.tmin);
 #else
@@ -8298,7 +8315,8 @@ static int tri_intersect_bvh4_sse(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (tri_entry_pruned(e.tnear, best_t)) continue;
+        float search_t = tri_search_limit(s, best_t, ray->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -8323,7 +8341,7 @@ static int tri_intersect_bvh4_sse(const lrt_tri_scene *s, const lrt_ray *ray,
 
         const lrt_bvh4_node *n = &s->nodes4[TRI_REF_NODE(e.ref)];
         _Alignas(16) float tnear[4];
-        int mask = tri_bvh4_slab_sse(n, &sc, _mm_set1_ps(TRI_CULL_T(best_t, ray->tmax)), tnear);
+        int mask = tri_bvh4_slab_sse(n, &sc, _mm_set1_ps(TRI_CULL_T(search_t, ray->tmax)), tnear);
 #ifdef LRT_TRI_EXACT_NEAREST
         for (int k = 0; k < 4; k++)
             tnear[k] = TRI_EXN_KEY(&xc, n->lo_x, n->lo_y, n->lo_z, n->hi_x, n->hi_y, n->hi_z, k, rc.tmin);
@@ -10217,7 +10235,7 @@ static int tri_qtri_occluded_bvh4(const lrt_tri_scene *s, const lrt_ray *ray) {
 typedef struct tri_pipe4_state {
     tri_ray_ctx rc;
     tri_sse_ctx sc;
-    float best_t, best_u, best_v;
+    float best_t, tmax, best_u, best_v;
     uint32_t best_prim;
     lrt_hit *hit;
     int sp;
@@ -10236,7 +10254,7 @@ static inline void tri_pipe4_init(const lrt_tri_scene *s, tri_pipe4_state *st,
 #if defined(LRT_TRI_WATERTIGHT_TRI)
     st->wc_ready = 0; /* lazy: set up at the first leaf */
 #endif
-    st->best_t = ray->tmax;
+    st->best_t = st->tmax = ray->tmax;
     st->best_u = 0.0f;
     st->best_v = 0.0f;
     st->best_prim = LRT_TRI_NO_HIT;
@@ -10250,7 +10268,8 @@ static inline void tri_pipe4_init(const lrt_tri_scene *s, tri_pipe4_state *st,
 static inline int tri_pipe4_step(const lrt_tri_scene *s, tri_pipe4_state *st) {
     while (st->sp > 0) {
         tri_stack_entry e = st->stack[--st->sp];
-        if (tri_entry_pruned(e.tnear, st->best_t)) continue; /* culled pops cost no turn */
+        float search_t = tri_search_limit(s, st->best_t, st->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue; /* culled pops cost no turn */
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -10275,7 +10294,7 @@ static inline int tri_pipe4_step(const lrt_tri_scene *s, tri_pipe4_state *st) {
 
         const lrt_bvh4_node *n = &s->nodes4[TRI_REF_NODE(e.ref)];
         _Alignas(16) float tnear[4];
-        int mask = tri_bvh4_slab_sse(n, &st->sc, _mm_set1_ps(st->best_t), tnear);
+        int mask = tri_bvh4_slab_sse(n, &st->sc, _mm_set1_ps(search_t), tnear);
         mask &= (1 << n->nchildren) - 1;
         /* Exact tnear ordering: when latency-bound, the insertion sort hides
          * behind cache misses and the tighter order saves whole node visits
@@ -10797,7 +10816,8 @@ static int tri_intersect_bvh8_avx2(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (tri_entry_pruned(e.tnear, best_t)) continue;
+        float search_t = tri_search_limit(s, best_t, ray->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -10822,7 +10842,7 @@ static int tri_intersect_bvh8_avx2(const lrt_tri_scene *s, const lrt_ray *ray,
 
         const lrt_bvh8_node *n = &s->nodes8[TRI_REF_NODE(e.ref)];
         _Alignas(32) float tnear[8];
-        int mask = tri_bvh8_slab_avx(n, &ac, _mm256_set1_ps(TRI_CULL_T(best_t, ray->tmax)), tnear);
+        int mask = tri_bvh8_slab_avx(n, &ac, _mm256_set1_ps(TRI_CULL_T(search_t, ray->tmax)), tnear);
 #ifdef LRT_TRI_EXACT_NEAREST
         for (int k = 0; k < 8; k++)
             tnear[k] = TRI_EXN_KEY(&xc, n->lo_x, n->lo_y, n->lo_z, n->hi_x, n->hi_y, n->hi_z, k, rc.tmin);
@@ -11246,7 +11266,8 @@ static inline int tri_qleaf_occluded(const lrt_tri_scene *s, const lrt_tri8 *blk
         sp++;                                                                  \
         while (sp > 0) {                                                       \
             tri_stack_entry e = stack[--sp];                                  \
-            if (tri_entry_pruned(e.tnear, best_t)) continue;                  \
+            float search_t = tri_search_limit(s, best_t, ray->tmax);          \
+            if (tri_entry_pruned(e.tnear, search_t)) continue;                  \
             if (TRI_REF_IS_LEAF(e.ref)) {                                     \
                 uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref); \
                 const lrt_tri8 *blocks = (const lrt_tri8 *)s->blocks;         \
@@ -11257,7 +11278,7 @@ static inline int tri_qleaf_occluded(const lrt_tri_scene *s, const lrt_tri8 *blk
             }                                                                 \
             const NODET *n = &s->NODES[TRI_REF_NODE(e.ref)];                  \
             _Alignas(32) float tnear[8];                                      \
-            int mask = SLAB(n, &rc, ac.tmin, _mm256_set1_ps(best_t), tnear);  \
+            int mask = SLAB(n, &rc, ac.tmin, _mm256_set1_ps(search_t), tnear);  \
             mask &= (1 << n->nchildren) - 1;                                  \
             uint32_t hit_ref[8];                                              \
             float hit_tn[8];                                                  \
@@ -11338,7 +11359,7 @@ TRI_DEFINE_QNODE_KERNELS(bvh8q4, lrt_bvh8q4_node, nodes8q4, tri_bvh8q4_slab_avx)
 typedef struct tri_pipe8_state {
     tri_ray_ctx rc;
     tri_avx_ctx ac;
-    float best_t, best_u, best_v;
+    float best_t, tmax, best_u, best_v;
     uint32_t best_prim;
     lrt_hit *hit;
     int sp;
@@ -11356,7 +11377,7 @@ static inline void tri_pipe8_init(const lrt_tri_scene *s, tri_pipe8_state *st,
 #ifdef LRT_TRI_WATERTIGHT_TRI
     st->wc_ready = 0; /* lazy: set up at the first leaf */
 #endif
-    st->best_t = ray->tmax;
+    st->best_t = st->tmax = ray->tmax;
     st->best_u = 0.0f;
     st->best_v = 0.0f;
     st->best_prim = LRT_TRI_NO_HIT;
@@ -11369,7 +11390,8 @@ static inline void tri_pipe8_init(const lrt_tri_scene *s, tri_pipe8_state *st,
 static inline int tri_pipe8_step(const lrt_tri_scene *s, tri_pipe8_state *st) {
     while (st->sp > 0) {
         tri_stack_entry e = st->stack[--st->sp];
-        if (tri_entry_pruned(e.tnear, st->best_t)) continue;
+        float search_t = tri_search_limit(s, st->best_t, st->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -11398,12 +11420,12 @@ static inline int tri_pipe8_step(const lrt_tri_scene *s, tri_pipe8_state *st) {
         if (s->quantized) {
             const lrt_bvh8q_node *n = &s->nodes8q[TRI_REF_NODE(e.ref)];
             mask = tri_bvh8q_slab_avx(n, &st->rc, st->ac.tmin,
-                                      _mm256_set1_ps(st->best_t), tnear);
+                                      _mm256_set1_ps(search_t), tnear);
             mask &= (1 << n->nchildren) - 1;
             child = n->child;
         } else {
             const lrt_bvh8_node *n = &s->nodes8[TRI_REF_NODE(e.ref)];
-            mask = tri_bvh8_slab_avx(n, &st->ac, _mm256_set1_ps(st->best_t),
+            mask = tri_bvh8_slab_avx(n, &st->ac, _mm256_set1_ps(search_t),
                                      tnear);
             mask &= (1 << n->nchildren) - 1;
             child = n->child;
@@ -11959,7 +11981,8 @@ static int tri_intersect_bvh8_sve(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (tri_entry_pruned(e.tnear, best_t)) continue;
+        float search_t = tri_search_limit(s, best_t, ray->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -11981,7 +12004,7 @@ static int tri_intersect_bvh8_sve(const lrt_tri_scene *s, const lrt_ray *ray,
 
         const lrt_bvh8_node *n = &s->nodes8[TRI_REF_NODE(e.ref)];
         _Alignas(64) float tnear[8], tfar[8];
-        tri_bvh8_slab_sve(n, &rc, TRI_CULL_T(best_t, ray->tmax), tnear, tfar);
+        tri_bvh8_slab_sve(n, &rc, TRI_CULL_T(search_t, ray->tmax), tnear, tfar);
         int nch = (int)n->nchildren;
 #ifdef LRT_TRI_EXACT_NEAREST
         for (int k = 0; k < nch; k++)
@@ -12220,7 +12243,8 @@ static int tri_intersect_bvh16_sve(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (tri_entry_pruned(e.tnear, best_t)) continue;
+        float search_t = tri_search_limit(s, best_t, ray->tmax);
+        if (tri_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
             const lrt_tri16 *blocks = (const lrt_tri16 *)s->blocks;
@@ -12240,7 +12264,7 @@ static int tri_intersect_bvh16_sve(const lrt_tri_scene *s, const lrt_ray *ray,
         }
         const lrt_bvh16_node *n = &s->nodes16[TRI_REF_NODE(e.ref)];
         _Alignas(64) float tnear[16], tfar[16];
-        tri_bvh16_slab_sve(n, &rc, best_t, tnear, tfar);
+        tri_bvh16_slab_sve(n, &rc, search_t, tnear, tfar);
         int nch = (int)n->nchildren;
         uint32_t hit_ref[16];
         float hit_tn[16];
@@ -14894,7 +14918,8 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (tri_raw_entry_pruned(e.tnear, prune_t)) continue;
+        float search_t = tri_search_limit(s, prune_t, ray->tmax);
+        if (tri_raw_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
             for (uint32_t b = 0; b < nblk; b++) {
@@ -14981,7 +15006,7 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
                 _mm_max_ps(TRI_SLAB_TN_PS(tlz, thz), _mm_set1_ps(rc.tmin)));
             __m128 tfar = _mm_min_ps(
                 _mm_min_ps(_mm_max_ps(tlx, thx), _mm_max_ps(tly, thy)),
-                _mm_min_ps(_mm_max_ps(tlz, thz), _mm_set1_ps(prune_t)));
+                _mm_min_ps(_mm_max_ps(tlz, thz), _mm_set1_ps(search_t)));
 #ifdef LRT_TRI_SLAB_INFLATE
             tfar = _mm_mul_ps(tfar, _mm_set1_ps(TRI_SLAB_K));
 #endif
@@ -15004,7 +15029,7 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
         for (int i = 0; i < nv.n; i++) {
             float tnear;
             if (tri_slab_scalar(nv.lo_x, nv.lo_y, nv.lo_z, nv.hi_x, nv.hi_y,
-                                nv.hi_z, i, &rc, prune_t, &tnear)) {
+                                nv.hi_z, i, &rc, search_t, &tnear)) {
                 int j = m++;
                 while (j > 0 && cd[j - 1] < tnear) {
                     cd[j] = cd[j - 1];

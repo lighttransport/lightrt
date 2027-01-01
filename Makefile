@@ -375,6 +375,8 @@ formal:
 	for s in 1 2; do formal/.lake/tlascheck $$s 1000 && formal/.lake/tlascheck_exn $$s 1000 || exit 1; done
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -o formal/.lake/wtcheck formal/tools/wtcheck.c -lm -lpthread
 	formal/.lake/wtcheck 2 3000
+	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -DLRT_TRI_FORCE_SCALAR -o formal/.lake/wtcheck_scalar formal/tools/wtcheck.c -lm -lpthread
+	formal/.lake/wtcheck_scalar 2 3000
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -DLRT_TRI_EXACT_NEAREST -o formal/.lake/wtcheck_exn formal/tools/wtcheck.c -lm -lpthread
 	formal/.lake/wtcheck_exn 2 3000
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -o formal/.lake/mtcheck formal/tools/mtcheck.c -lm -lpthread

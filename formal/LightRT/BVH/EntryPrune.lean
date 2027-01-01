@@ -63,6 +63,35 @@ theorem hit_retained (R : RoundingModel) (r : Ray) (b : Box) (K : ℝ)
   rw [← min_assoc] at pass
   exact retained R K _ _ _ hk pass
 
+/-- Raw Woop search limit. The outer max extends the C rule to
+    nonrepresentable incumbents for the abstract traversal loop. -/
+noncomputable def searchLimit (R : RoundingModel) (tmax best : ℝ) : ℝ :=
+  if best < tmax then max best (min tmax (R.fl (best + R.mul |best| (1 / 524288))))
+  else best
+
+theorem searchLimit_wide (R : RoundingModel) (tmax best : ℝ) :
+    best ≤ searchLimit R tmax best := by
+  unfold searchLimit
+  split
+  · exact le_max_left _ _
+  · exact le_rfl
+
+theorem searchLimit_cap (R : RoundingModel) {tmax best : ℝ} (h : best ≤ tmax) :
+    searchLimit R tmax best ≤ tmax := by
+  unfold searchLimit
+  split
+  · exact max_le h (min_le_left _ _)
+  · exact h
+
+theorem searchLimit_eq (R : RoundingModel) {tmax best : ℝ}
+    (hb : R.Repr best) (h : best < tmax) :
+    searchLimit R tmax best = min tmax (R.fl (best + R.mul |best| (1 / 524288))) := by
+  rw [searchLimit, ite_eq_left h]
+  apply max_eq_right
+  refine le_min h.le ?_
+  have hp : 0 ≤ R.mul |best| (1 / 524288) := R.fl_nonneg (by positivity)
+  exact (show R.fl best = best from hb).symm.le.trans (R.mono (le_add_of_nonneg_right hp))
+
 /-- Closest-hit result with the inflated stack rule. The entry may exceed
     the returned primitive distance up to the same rounded far bound used
     in the slab test. C1 still requires a conservative test for the leaf's
@@ -73,13 +102,14 @@ theorem run_root {B α : Type} {inside : α → B → Prop} {sub : B → B → P
     (width blocks depth cap : ℕ) (shape : F.checkShape width blocks depth F.root = true)
     (space : 1 + (width - 1) * depth ≤ cap)
     (R : RoundingModel) (K : ℝ) (hk : 0 ≤ K)
+    (limit : ℝ → ℝ) (wide : ∀ b, b ≤ limit b)
     (test : B → ℝ → Option ℝ) (isect : α → Option ℝ)
     (order : List (CRef × ℝ) → List (CRef × ℝ)) (perm : ∀ l, (order l).Perm l)
     (C1 : ∀ p b t best, inside p b → isect p = some t → t < best → (test b best).isSome)
     (C2 : ∀ p b t best tn, test b best = some tn → inside p b → isect p = some t →
       t < best → tn ≤ max t (R.mul t K))
     (tmin tmax : ℝ) (lo : ∀ p ∈ F.denRef F.root, ∀ t, isect p = some t → tmin ≤ t) :
-    F.runBWith cap (fun best tn => decide (max best (R.mul best K) < tn)) test isect order
+    F.runBWith cap (fun best tn => decide (max (limit best) (R.mul (limit best) K) < tn)) test isect order
       (F.visitsRef F.root + 1) [(F.root, tmin)] tmax =
       some ((F.denRef F.root).foldl (Flat.step isect) tmax) := by
   have fit := (F.checkShape_need _ _ _ _ shape).trans space
@@ -88,12 +118,13 @@ theorem run_root {B α : Type} {inside : α → B → Prop} {sub : B → B → P
     (by simp only [List.map_cons, List.map_nil, Flat.Good, List.length_nil, zero_add]
         exact ⟨fit, trivial⟩)]
   have keep : ∀ t best tn : ℝ, t < best → tn ≤ max t (R.mul t K) →
-      decide (max best (R.mul best K) < tn) = false := by
+      decide (max (limit best) (R.mul (limit best) K) < tn) = false := by
     intro t best tn lt h
+    have le := lt.le.trans (wide best)
     exact decide_eq_false (not_lt_of_ge (h.trans
-      (max_le_max lt.le (R.mono (mul_le_mul_of_nonneg_right lt.le hk)))))
+      (max_le_max le (R.mono (mul_le_mul_of_nonneg_right le hk)))))
   have result := F.runWith_spec hw mono test isect order perm (fun t => max t (R.mul t K))
-    (fun best tn => decide (max best (R.mul best K) < tn)) keep C1 C2
+    (fun best tn => decide (max (limit best) (R.mul (limit best) K) < tn)) keep C1 C2
     (F.visitsRef F.root + 1) [(F.root,tmin)] tmax (by
       intro e he
       obtain rfl := List.mem_singleton.mp he
