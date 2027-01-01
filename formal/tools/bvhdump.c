@@ -29,6 +29,24 @@ static unsigned binary_height(const tri_bnode *nodes, uint32_t i) {
 }
 
 static int depth_test(void) {
+    /* Compare the compiled helper against the natural-number rule
+     * at every depth, especially the first 32-bit shift and the last. */
+    if (TRI_MAX_DEPTH != 96) return 1;
+    for (uint32_t depth = 0; depth < 96; ++depth) {
+        uint32_t d = 95 - depth;
+        uint64_t limit = d >= 32 ? UINT32_MAX : UINT64_C(1) << d;
+        uint32_t cases[] = {2, 3, 17, 65535, 0x80000000u, UINT32_MAX};
+        for (size_t k = 0; k < sizeof cases / sizeof *cases; ++k) {
+            uint32_t n = cases[k];
+            uint32_t mids[] = {0, 1, n/2, n-1, n, (uint32_t)limit, (uint32_t)(limit+1)};
+            for (size_t j = 0; j < sizeof mids / sizeof *mids; ++j) {
+                uint32_t mid = mids[j];
+                if (mid > n) continue;
+                uint32_t want = !mid || mid == n || mid > limit || n-mid > limit ? n/2 : mid;
+                if (tri_bounded_split(n, mid, depth) != want) return 1;
+            }
+        }
+    }
     tri_bnode nodes[15];
     float xyz[24] = {0};
     uint32_t ids[8];

@@ -54,6 +54,29 @@ and the same leaf function on the stored words. Dump decoding and the
 C per-slot results are trusted. The checks validate individual builder
 outputs and do not prove the C implementation correct for all inputs.
 
+### Exact geometry of spatial copies
+
+`BVH/Spatial.lean` generalizes the geometry check to every ray for each
+accepted Woop dump. `builder_sound` combines the shape, node index,
+input ID and vertex word checks with a certificate for each input box.
+It proves a stack bound and a path to the original triangle for every
+exact half-open ray hit. Each path includes all ancestor boxes. A single
+copy need not enclose the whole triangle.
+
+The checker partitions the input AABB at faces of the candidate boxes.
+Each closed cell needs one complete path enclosing it. All coordinates
+are decoded as exact rationals. A failed check may reflect incomplete
+coverage of empty space in the AABB. The condition is sufficient.
+The checker rejects nonfinite data and the regression suite removes
+part of a root slot in two spatial scenes without changing any IDs.
+
+`split32_refines` connects unsigned division, subtraction and the masked
+32-bit shift to the natural-number split model for depths below 96.
+`split32_children` derives the child capacity bounds. The C depth test
+exercises every depth including 63 and 64 and counts up to UINT32_MAX.
+These results concern the arithmetic model and accepted C outputs.
+They do not prove that every C execution produces an accepted output.
+
 Unconditional original segment coverage is false. In
 `EntryPrune.guard_counterexample` the ray can end at 1/8, before the
 box at 1/4, while the leaf returns zero. The driver requires the

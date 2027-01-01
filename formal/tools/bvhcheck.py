@@ -56,6 +56,15 @@ def check_builder(dumper, checker, woop):
     words[1] = f"{int(words[1], 16) ^ 1:08x}"
     run([rows[0], " ".join(words) + "\n", *rows[2:]], "Woop vertex mismatch")
     run([rows[0], rows[1], rows[3], rows[2]], "Woop vertex mismatch")
+    # Remove the interior of one root slot without changing geometry,
+    # IDs or child indices. The all-point certificate must fail with no rays.
+    for scene in ("0", "1"):
+        spatial = subprocess.check_output([woop, "1", "600", "0", "2", "4", scene],
+                                          text=True).splitlines(keepends=True)
+        run(spatial)
+        node = spatial[1].split()
+        node[2] = node[5]
+        run([spatial[0], " ".join(node) + "\n", *spatial[2:]], "incomplete geometric coverage")
     # The known failure of unconditional segment coverage must be detected.
     for width in ("4", "8"):
         tiny = subprocess.check_output([woop, "1", "32", "1", "1", width, "4"])
@@ -150,7 +159,7 @@ def main():
                       f"vs SIMD {rays-aD}, uncovered rays {unc}")
                 bad += 1
             if name == "woop":
-                if full != rays or (not wf and (n, q, w, g) not in hq):
+                if "exact geometry covered=" not in out or full != rays or (not wf and (n, q, w, g) not in hq):
                     print(f"FAIL {case}: Woop SIMD mismatch or invalid object tree")
                     bad += 1
                 continue

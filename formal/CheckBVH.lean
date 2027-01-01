@@ -13,6 +13,7 @@
      difference would be a box-test false miss, i.e. `C1` failing).
 -/
 import LightRT.BVH.Builder
+import LightRT.BVH.Spatial
 import LightRT.BVH.EntryPrune
 import LightRT.BVH.Check
 import LightRT.C.Ref
@@ -78,6 +79,26 @@ def allocation (G : Flat Box6 ℕ) : ℕ → CRef → ℕ × ℕ → Option (ℕ
     if j = i then (G.children j).foldlM (fun s c => allocation G d c.2 s) (i+1,k)
     else none
 
+/-- Decode once. Every caller checks length and finiteness first. -/
+def coord (w : Array UInt32) (offset : ℕ) : Spatial.Coord :=
+  fun j => (q w[offset+j.val]!).getD 0
+
+def checkGeometry (G : Flat Box6 ℕ) (depth : ℕ) (id : ℕ → ℕ)
+    (src : Array (Array UInt32)) : IO Unit := do
+  unless G.nodes.all (fun cs => cs.all (fun c => c.1.all (fun w => (q w).isSome))) &&
+      src.all (fun v => v.all (fun w => (q w).isSome)) do
+    throw (IO.userError "nonfinite Woop geometry")
+  let cells : Flat Spatial.Cell ℕ := ⟨G.nodes.map (fun cs => cs.map fun c =>
+    (⟨coord c.1 0,coord c.1 3⟩,c.2)), G.block, G.root⟩
+  unless cells.checkWF (fun _ _ => true) (fun _ _ => true) do
+    throw (IO.userError "invalid geometry indices")
+  let ps := Spatial.paths cells (depth+1) cells.root
+  for i in List.range src.size do
+    let v := src[i]!
+    unless Spatial.check ps id i ⟨coord v 0,coord v 3,coord v 6⟩ do
+      throw (IO.userError s!"incomplete geometric coverage for input {i}")
+  IO.println s!"exact geometry covered={src.size}"
+
 def main : IO Unit := do
   let stdin ← IO.getStdin
   let mut lines : Array (List String) := #[]
@@ -134,6 +155,7 @@ def main : IO Unit := do
       src := src.push ((row.drop 1).map hexU).toArray
     unless G.checkCopies (fun s => (ids s).toNat) tri src do
       throw (IO.userError "Woop vertex mismatch")
+    checkGeometry G depth (fun s => (ids s).toNat) src
   let inside := if woop then insideW tri else insideQ tri
   let wf := G.checkWF inside subQ
   -- per-check diagnostics on failure

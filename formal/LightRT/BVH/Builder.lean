@@ -181,4 +181,47 @@ theorem input_coverage {V T : Type} [DecidableEq V] [DecidableEq T]
     (by simp only [Function.comp_apply, geom, hit])
   exact ⟨q,hq.trans hid,ht,path⟩
 
+/-- UInt32 evaluation of tri_bounded_split with TRI_MAX_DEPTH = 96. -/
+def split32 (n m depth : UInt32) : UInt32 :=
+  if m = 0 ∨ m = n then n / 2
+  else if 64 ≤ depth ∧ depth < 96 then
+    let limit : UInt32 := 1 <<< (96 - depth - 1)
+    if m > limit ∨ n - m > limit then n / 2 else m
+  else m
+
+theorem split32_refines (n m depth : UInt32) (part : m ≤ n) (hd : depth < 96) :
+    (split32 n m depth).toNat = boundedSplit n.toNat m.toNat (95-depth.toNat) := by
+  have sub := UInt32.toNat_sub_of_le n m part
+  have ex : (96 - depth - 1 : UInt32).toNat = 95-depth.toNat := by
+    have hn : depth.toNat < 96 := hd
+    have d := UInt32.toNat_sub_of_le 96 depth (show depth.toNat ≤ 96 from Nat.le_of_lt hn)
+    have pos : (1:UInt32) ≤ 96-depth := by
+      change 1 ≤ (96-depth).toNat
+      rw [d]; change 1 ≤ 96-depth.toNat; omega
+    rw [UInt32.toNat_sub_of_le _ _ pos, d]
+    change 96-depth.toNat-1 = 95-depth.toNat
+    omega
+  by_cases small : 64 ≤ depth
+  · have sm : 95-depth.toNat < 32 := by change 64 ≤ depth.toNat at small; omega
+    have lim : ((1 : UInt32) <<< (96-depth-1)).toNat = 2^(95-depth.toNat) := by
+      rw [UInt32.toNat_shiftLeft, ex]
+      simp [Nat.shiftLeft_eq, Nat.mod_eq_of_lt sm]
+      exact Nat.pow_lt_pow_right (by decide : 1 < (2:ℕ)) sm
+    have cmp : (m > (1 : UInt32) <<< (96-depth-1) ∨ n-m > (1 : UInt32) <<< (96-depth-1)) ↔
+        (m.toNat > 2^(95-depth.toNat) ∨ n.toNat-m.toNat > 2^(95-depth.toNat)) := by
+      simp only [gt_iff_lt, UInt32.lt_iff_toNat_lt, lim, sub]
+    simp only [split32, small, hd, and_self, ↓reduceIte, cmp, boundedSplit, sm,
+      true_and, ← UInt32.toNat_inj, UInt32.toNat_zero]
+    split_ifs <;> simp_all
+    all_goals omega
+  · have big : ¬95-depth.toNat < 32 := by change ¬64 ≤ depth.toNat at small; omega
+    simp [split32, small, boundedSplit, big, ← UInt32.toNat_inj, apply_ite UInt32.toNat]
+
+theorem split32_children (n m depth : UInt32) (part : m ≤ n) (hd : depth < 96)
+    (inner : 2 ≤ n.toNat) (budget : n.toNat ≤ 2^(95-depth.toNat+1)) :
+    let k := (split32 n m depth).toNat
+    0 < k ∧ k < n.toNat ∧ k ≤ 2^(95-depth.toNat) ∧ n.toNat-k ≤ 2^(95-depth.toNat) := by
+  rw [split32_refines n m depth part hd]
+  exact boundedSplit_children _ _ _ inner n.toNat_lt_size part budget
+
 end LightRT.BVH.Flat

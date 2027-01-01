@@ -51,6 +51,7 @@ import LightRT.BVH.Region
 import LightRT.BVH.KNearest
 import LightRT.BVH.Flat
 import LightRT.BVH.Check
+import LightRT.BVH.Spatial
 import LightRT.BVH.AnyHit
 import LightRT.BVH.Builder
 import LightRT.BVH.EntryPrune
