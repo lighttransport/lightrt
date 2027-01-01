@@ -22,7 +22,9 @@
  *                           (opt out: -DLRT_TRI_NO_SLAB_ROBUST)
  *  LRT_TRI_SLAB_INFLATE   : (with SLAB_ROBUST) the slab far value is scaled by
  *                           1 + 10u, which rules out false misses of rays
- *                           touching a box at an edge or corner (Robust/Slab)
+ *                           touching a box at an edge or corner (Robust/Slab).
+ *                           CPU triangle stack pops keep this margin for raw
+ *                           slab keys. The leaf far endpoint stays open.
  *                           (opt out: -DLRT_TRI_NO_SLAB_INFLATE)
  *  LRT_TRI_LEAF_BOX_EXACT : node boxes exactly contain the stored triangles
  *                           (opt out: -DLRT_TRI_NO_LEAF_BOX_EXACT)

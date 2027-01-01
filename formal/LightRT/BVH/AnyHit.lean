@@ -313,19 +313,25 @@ bounded loop equals `run`, and with `run_root` / `run_exact` / `run_cover_root`
 its answer is theirs. -/
 
 /-- `tri_intersect_scalar` with the capacity check. -/
-def runB {T : Type} [LinearOrder T] (F : Flat B α) (cap : ℕ) (test : B → T → Option T)
+def runBWith {T : Type} [LinearOrder T] (F : Flat B α) (cap : ℕ) (skip : T → T → Bool)
+    (test : B → T → Option T)
     (isect : α → Option T) (order : List (CRef × T) → List (CRef × T)) :
     ℕ → List (CRef × T) → T → Option T
   | 0, _, _ => none
   | _ + 1, [], best => some best
   | f + 1, (r, tn) :: st, best =>
-    if best ≤ tn then runB F cap test isect order f st best else
+    if skip best tn then runBWith F cap skip test isect order f st best else
     match r with
-    | .leaf blk n => runB F cap test isect order f st ((F.leafPrims blk n).foldl (step isect) best)
+    | .leaf blk n => runBWith F cap skip test isect order f st ((F.leafPrims blk n).foldl (step isect) best)
     | .node i =>
       let Y := (F.children i).filterMap fun c => (test c.1 best).map (c.2, ·)
       if cap < st.length + Y.length then none else
-      runB F cap test isect order f (order Y ++ st) best
+      runBWith F cap skip test isect order f (order Y ++ st) best
+
+/-- Bounded traversal using the lower-bound key policy. -/
+def runB {T : Type} [LinearOrder T] (F : Flat B α) (cap : ℕ) (test : B → T → Option T)
+    (isect : α → Option T) (order : List (CRef × T) → List (CRef × T)) :=
+  F.runBWith cap (fun best tn => decide (best ≤ tn)) test isect order
 
 theorem length_filterMap_le' {β γ : Type} (g : β → Option γ) (l : List β) :
     (l.filterMap g).length ≤ l.length := by
@@ -335,12 +341,12 @@ theorem length_filterMap_le' {β γ : Type} (g : β → Option γ) (l : List β)
 
 /-- **The closest-hit capacity check never fires** under the stack invariant:
     the bounded loop equals `run`. -/
-theorem runB_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap : ℕ)
-    (test : B → T → Option T) (isect : α → Option T)
+theorem runBWith_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap : ℕ)
+    (skip : T → T → Bool) (test : B → T → Option T) (isect : α → Option T)
     (order : List (CRef × T) → List (CRef × T)) (hord : ∀ l, (order l).Perm l) :
     ∀ f (st : List (CRef × T)) best, (∀ e ∈ st, ∀ j, e.1 = .node j → j < F.nodes.length) →
       F.Good cap (st.map Prod.fst) →
-      runB F cap test isect order f st best = run F test isect order f st best := by
+      runBWith F cap skip test isect order f st best = runWith F skip test isect order f st best := by
   intro f
   induction f with
   | zero => intros; rfl
@@ -352,7 +358,7 @@ theorem runB_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap :
       have hvst : ∀ e ∈ st, ∀ j, e.1 = .node j → j < F.nodes.length :=
         fun e he => hv e (by simp [he])
       have hg2 : F.Good cap (st.map Prod.fst) := hg.2
-      simp only [runB, run]
+      simp only [runBWith, runWith]
       split_ifs with hb
       · exact ih st best hvst hg2
       · cases r with
@@ -373,7 +379,7 @@ theorem runB_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap :
           have hcap : ¬ cap < st.length + Y.length := by
             have := children_le_need F i; omega
           show (if cap < st.length + Y.length then none else
-            runB F cap test isect order f (order Y ++ st) best) = _
+            runBWith F cap skip test isect order f (order Y ++ st) best) = _
           rw [if_neg hcap]
           apply ih
           · intro e he j hj
@@ -390,6 +396,14 @@ theorem runB_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap :
             have h2 : ((order Y).map Prod.fst).length ≤ (F.children i).length := by
               rw [List.length_map, (hord Y).length_eq]; exact hYlen
             rw [hce]; simp only [List.length_map] at h2 ⊢; omega
+
+theorem runB_eq {T : Type} [LinearOrder T] (F : Flat B α) (hw : F.WFidx) (cap : ℕ)
+    (test : B → T → Option T) (isect : α → Option T)
+    (order : List (CRef × T) → List (CRef × T)) (hord : ∀ l, (order l).Perm l) :
+    ∀ f (st : List (CRef × T)) best, (∀ e ∈ st, ∀ j, e.1 = .node j → j < F.nodes.length) →
+      F.Good cap (st.map Prod.fst) →
+      runB F cap test isect order f st best = run F test isect order f st best := by
+  exact runBWith_eq F hw cap (fun best tn => decide (best ≤ tn)) test isect order hord
 
 /-- **Root form**: if the tree's stack requirement fits in `TRI_STACK_SIZE`, the
     C closest-hit loop (with its overflow `return 0`) returns `run_root`'s answer,

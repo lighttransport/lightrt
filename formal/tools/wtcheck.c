@@ -296,12 +296,8 @@ static void trav(int seed, int n, int q, int w, int g, int nrays) {
             if (d > mh_maxulp) mh_maxulp = d;
         }
         if ((k > 0) != (H[r].prim_id != LRT_TRI_NO_HIT)) {
-            /* both searches prune nodes by a rounded tnear against a running
-             * bound (intersect1: the best hit; intersect_n: its max_hits-th),
-             * so either may miss the true nearest by the pruning slack
-             * (Flat.run_approx, <= 4 ulp measured); ties at a shared edge may
-             * also pick another prim with the same t. Exact only under
-             * LRT_TRI_EXACT_NEAREST. */
+            /* Equal-distance ties can pick different primitives, but both
+             * searches must agree on hit existence. */
             if (reader_bad - gv_bad < 6)
                 fprintf(stderr, "cfg (%d %d %d %d) ray %d: n=%zu first %u t=%.9g | closest %u t=%.9g tmax %g\n",
                         n, q, w, g, r, k, k ? mh[0].prim_id : 0u, k ? mh[0].t : 0.f, H[r].prim_id, H[r].t, R[r].tmax);
@@ -452,16 +448,17 @@ int main(int argc, char **argv) {
     printf("wtcheck readers: get_verts != input or intersect_n hit/miss != intersect1: %ld; "
            "fp64 path (Woop on vertex format, MT otherwise) hit/miss != watertight %ld of %ld (report only)\n",
            reader_bad, hp_diff, hp_rays);
-    printf("  (get_verts part: %ld; intersect_n[0].t != intersect1 t on %ld rays, max %ld ulp: the pruning slack\n"
-           "   of both searches, Flat.run_approx; exact only under LRT_TRI_EXACT_NEAREST; report only)\n",
+    printf("wtcheck get_verts errors: %ld; multi-hit first distance differs on %ld rays, max %ld ulp\n",
            gv_bad, mh_slack, mh_maxulp);
-#ifdef LRT_TRI_EXACT_NEAREST
-    printf("wtcheck EXACT_NEAREST (pruning key): intersect1 t != brute-force watertight t: %ld\n", exn_diff);
+    printf("wtcheck intersect1 t != brute force: %ld rays (%ld misses), max %ld ulp\n",
+           exn_diff, exn_miss, exn_maxulp);
+#if defined(LRT_TRI_SLAB_INFLATE)
+    /* Regression gate on these vectors, not a general nearest-hit proof. */
+    int exn_bad = exn_diff != 0 || exn_miss != 0 || mh_slack != 0;
+#elif defined(LRT_TRI_EXACT_NEAREST)
     int exn_bad = exn_diff != 0;
 #else
-    printf("wtcheck intersect1 t != brute force: %ld rays (%ld misses, must be 0), max %ld ulp (t: report only)\n",
-           exn_diff, exn_miss, exn_maxulp);
-    int exn_bad = exn_miss != 0; /* a miss where brute force hits = a slab false miss */
+    int exn_bad = exn_miss != 0;
 #endif
     int bad = leaf_bad_blk || trav_bad || occ_bad || batch_bad || persist_bad || src_bad || reader_bad || exn_bad;
     printf("RESULT: %s\n", bad ? "FAIL" : "PASS");

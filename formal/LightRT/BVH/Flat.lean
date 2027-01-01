@@ -3,7 +3,7 @@
 
   `tri_intersect_scalar` walks an array of wide nodes. Each node lists children
   `(box, ref)`; a ref is an inner node index or a leaf range of primitive blocks.
-  The loop pops `(ref, tnear)`, skips it if `tnear ≥ best`, intersects a leaf's
+  The loop pops `(ref, tnear)`, applies the stack pruning policy, intersects a leaf's
   primitives (keeping `t` only if `t < best`), or slab-tests every child of an
   inner node and pushes the hits (sorted, nearest on top).
 
@@ -183,17 +183,22 @@ def step (isect : α → Option T) (b : T) (p : α) : T :=
   | some t => min b t
   | none => b
 
-/-- `tri_intersect_scalar`'s loop: pop, cull on `tnear ≥ best`, leaf or push hits. -/
-def run (F : Flat B α) (test : B → T → Option T) (isect : α → Option T)
+/-- Closest-hit traversal with a separate comparison for queued entries. -/
+def runWith (F : Flat B α) (skip : T → T → Bool) (test : B → T → Option T) (isect : α → Option T)
     (order : List (CRef × T) → List (CRef × T)) : ℕ → List (CRef × T) → T → Option T
   | 0, _, _ => none
   | _ + 1, [], best => some best
   | f + 1, (r, tn) :: st, best =>
-    if best ≤ tn then run F test isect order f st best else
+    if skip best tn then runWith F skip test isect order f st best else
     match r with
-    | .leaf blk n => run F test isect order f st ((F.leafPrims blk n).foldl (step isect) best)
-    | .node i => run F test isect order f
+    | .leaf blk n => runWith F skip test isect order f st ((F.leafPrims blk n).foldl (step isect) best)
+    | .node i => runWith F skip test isect order f
         (order ((F.children i).filterMap fun c => (test c.1 best).map (c.2, ·)) ++ st) best
+
+/-- Lower-bound key policy (also the non-inflated traversal). -/
+def run (F : Flat B α) (test : B → T → Option T) (isect : α → Option T)
+    (order : List (CRef × T) → List (CRef × T)) :=
+  F.runWith (fun best tn => decide (best ≤ tn)) test isect order
 
 theorem step_comm (isect : α → Option T) (b : T) (p q : α) :
     step isect (step isect b p) q = step isect (step isect b q) p := by
@@ -243,35 +248,38 @@ theorem filterMap_facts (F : Flat B α) (test : B → T → Option T) (best : T)
 /-- **Flat BVH traversal = brute force** (with termination): with fuel above the
     number of reachable entries, the stack loop returns `best` folded over every
     primitive reachable from the stack. -/
-theorem run_spec {inside : α → B → Prop} {sub : B → B → Prop} (F : Flat B α)
+theorem runWith_spec {inside : α → B → Prop} {sub : B → B → Prop} (F : Flat B α)
     (hw : F.WF inside sub) (mono : ∀ p b b', inside p b' → sub b' b → inside p b)
     (test : B → T → Option T) (isect : α → Option T)
     (order : List (CRef × T) → List (CRef × T)) (hord : ∀ l, (order l).Perm l)
+    (bound : T → T) (skip : T → T → Bool)
+    (keep : ∀ t best tn, t < best → tn ≤ bound t → skip best tn = false)
     (C1 : ∀ p b t best, inside p b → isect p = some t → t < best → (test b best).isSome)
-    (C2 : ∀ p b t best tn, test b best = some tn → inside p b → isect p = some t → t < best → tn ≤ t) :
+    (C2 : ∀ p b t best tn, test b best = some tn → inside p b → isect p = some t → t < best → tn ≤ bound t) :
     ∀ f (st : List (CRef × T)) best,
       (∀ e ∈ st, (∀ j, e.1 = .node j → j < F.nodes.length) ∧
-        ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < best → e.2 ≤ t) →
+        ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < best → e.2 ≤ bound t) →
       (st.map (F.visitsRef ∘ Prod.fst)).sum < f →
-      run F test isect order f st best = some ((st.flatMap (F.denRef ∘ Prod.fst)).foldl (step isect) best) := by
+      runWith F skip test isect order f st best = some ((st.flatMap (F.denRef ∘ Prod.fst)).foldl (step isect) best) := by
   intro f
   induction f with
   | zero => intro st best _ hf; omega
   | succ f ih =>
     intro st best hv hf
     match st with
-    | [] => simp [run]
+    | [] => simp [runWith]
     | (r, tn) :: st =>
       have hvst : ∀ b' ≤ best, ∀ e ∈ st, (∀ j, e.1 = .node j → j < F.nodes.length) ∧
-          ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < b' → e.2 ≤ t := fun b' hb' e he =>
+          ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < b' → e.2 ≤ bound t := fun b' hb' e he =>
         ⟨(hv e (by simp [he])).1, fun p hp t ht hlt =>
           (hv e (by simp [he])).2 p hp t ht (lt_of_lt_of_le hlt hb')⟩
       have hr := hv (r, tn) (by simp)
       simp only [List.map_cons, List.sum_cons, Function.comp] at hf
-      simp only [run, List.flatMap_cons, List.foldl_append, Function.comp]
+      simp only [runWith, List.flatMap_cons, List.foldl_append, Function.comp]
       split_ifs with hskip
-      · rw [foldl_nohit isect _ best (fun p hp t ht hlt => absurd (hr.2 p hp t ht hlt)
-          (not_le.2 (lt_of_lt_of_le hlt hskip)))]
+      · rw [foldl_nohit isect _ best (fun p hp t ht hlt => by
+          have := keep t best tn hlt (hr.2 p hp t ht hlt)
+          simp [this] at hskip)]
         exact ih st best (hvst best le_rfl) (by have := F.visitsRef_pos r; omega)
       · cases r with
         | leaf blk n =>
@@ -283,7 +291,7 @@ theorem run_spec {inside : α → B → Prop} {sub : B → B → Prop} (F : Flat
           obtain ⟨hX1, hX2⟩ := filterMap_facts F test best (F.children i)
           rw [← hX] at hX1 hX2
           have hvX : ∀ e ∈ order X ++ st, (∀ j, e.1 = .node j → j < F.nodes.length) ∧
-              ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < best → e.2 ≤ t := by
+              ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < best → e.2 ≤ bound t := by
             intro e he
             rcases List.mem_append.1 he with he | he
             · have he' := (hord X).mem_iff.1 he
@@ -324,6 +332,20 @@ theorem run_spec {inside : α → B → Prop} {sub : B → B → Prop} (F : Flat
             rw [List.map_append, List.sum_append, ((hord X).map _).sum_eq]
             rw [show F.visitsRef (.node i) = F.visits i from rfl, visits_wf hw hi] at hf
             simp only [Function.comp_def] at hX2 hf ⊢; omega), E, List.foldl_append]
+
+theorem run_spec {inside : α → B → Prop} {sub : B → B → Prop} (F : Flat B α)
+    (hw : F.WF inside sub) (mono : ∀ p b b', inside p b' → sub b' b → inside p b)
+    (test : B → T → Option T) (isect : α → Option T)
+    (order : List (CRef × T) → List (CRef × T)) (hord : ∀ l, (order l).Perm l)
+    (C1 : ∀ p b t best, inside p b → isect p = some t → t < best → (test b best).isSome)
+    (C2 : ∀ p b t best tn, test b best = some tn → inside p b → isect p = some t → t < best → tn ≤ t) :
+    ∀ f (st : List (CRef × T)) best,
+      (∀ e ∈ st, (∀ j, e.1 = .node j → j < F.nodes.length) ∧
+        ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < best → e.2 ≤ t) →
+      (st.map (F.visitsRef ∘ Prod.fst)).sum < f →
+      run F test isect order f st best = some ((st.flatMap (F.denRef ∘ Prod.fst)).foldl (step isect) best) := by
+  exact runWith_spec F hw mono test isect order hord id (fun best tn => decide (best ≤ tn))
+    (fun _ _ _ lt le => decide_eq_false (not_le.mpr (lt_of_le_of_lt le lt))) C1 C2
 
 /-- **Root form.** Starting `tri_intersect_scalar`'s loop from `(root, tmin)` with
     `best = tmax`, fuel `visitsRef root + 1` suffices, and the result is the
@@ -408,7 +430,7 @@ theorem run_approx {inside : α → B → Prop} {sub : B → B → Prop} (F : Fl
   | succ f ih =>
     intro st best hv hf
     match st with
-    | [] => exact ⟨best, by simp [run], by simp, le_rfl, by simp⟩
+    | [] => exact ⟨best, by simp [run, runWith], by simp, le_rfl, by simp⟩
     | (r0, tn) :: st =>
       have hvst : ∀ b' ≤ best, ∀ e ∈ st, (∀ j, e.1 = .node j → j < F.nodes.length) ∧
           ∀ p ∈ F.denRef e.1, ∀ t, isect p = some t → t < b' → e.2 ≤ g t := fun b' hb' e he =>
@@ -416,7 +438,7 @@ theorem run_approx {inside : α → B → Prop} {sub : B → B → Prop} (F : Fl
           (hv e (by simp [he])).2 p hp t ht (lt_of_lt_of_le hlt hb')⟩
       have hr := hv (r0, tn) (by simp)
       simp only [List.map_cons, List.sum_cons, Function.comp] at hf
-      simp only [run, List.flatMap_cons, List.mem_append]
+      simp only [run, runWith, decide_eq_true_eq, List.flatMap_cons, List.mem_append]
       split_ifs with hskip
       · obtain ⟨r, hrun, ha, hb, hc⟩ := ih st best (hvst best le_rfl)
           (by have := F.visitsRef_pos r0; omega)
@@ -599,13 +621,13 @@ theorem run_cover (F : Flat B α) (hw : F.WFidx) (hitIn : α → B → Prop)
   | succ f ih =>
     intro st best hv hf
     match st with
-    | [] => exact ⟨best, by simp [run], by simp, le_rfl, by simp⟩
+    | [] => exact ⟨best, by simp [run, runWith], by simp, le_rfl, by simp⟩
     | (r0, tn) :: st =>
       have hvst : ∀ e ∈ st, ∀ j, e.1 = .node j → j < F.nodes.length :=
         fun e he => hv e (by simp [he])
       have hr := hv (r0, tn) (by simp)
       simp only [List.map_cons, List.sum_cons, Function.comp] at hf
-      simp only [run, List.flatMap_cons]
+      simp only [run, runWith, decide_eq_true_eq, List.flatMap_cons]
       split_ifs with hskip
       · obtain ⟨r, hrun, ha, hb, hc⟩ := ih st best hvst (by have := F.visitsRef_pos r0; omega)
         refine ⟨r, hrun, ?_, hb, ?_⟩

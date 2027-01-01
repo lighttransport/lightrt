@@ -1,0 +1,82 @@
+import LightRT.BVH.Builder
+import LightRT.Robust.Slab
+import LightRT.C.Ref
+
+/-! Popping raw slab entries in the inflated CPU triangle traversal. -/
+namespace LightRT.BVH.EntryPrune
+open LightRT.FP LightRT.Geom LightRT.Robust LightRT.C LightRT.FP.Binary32
+
+/-- Binary32 mirror of tri_entry_pruned for a raw inflated-slab key. -/
+def skip (entry best : Ref.F) : Bool :=
+  ltBits (Ref.fmax best (mulBits best Ref.slabK)) entry
+
+/-- Coplanar regression: entry rounds to 1, but the leaf t is two steps
+    below it. The old pop rejected the leaf before its strict test. -/
+theorem coplanar :
+    leBits 0x3f800000 0x3f800000 = true ∧
+    skip 0x3f800000 0x3f800000 = false ∧
+    skip 0x3f800000 0x3f7fffff = false ∧
+    ltBits 0x3f7ffffe 0x3f7fffff = true ∧
+    ltBits 0x3f800000 0x3f800000 = false ∧
+    skip 0x3f800006 0x3f800000 = true := by decide +kernel
+
+/-- A queued box that passes the slab test at the *current* best cannot
+    be discarded at pop. This also covers a closer hit since the push:
+    the entry calculation is independent of the far limit. -/
+theorem retained (R : RoundingModel) (K entry far best : ℝ) (hk : 0 ≤ K)
+    (pass : entry ≤ R.mul (min far best) K) :
+    ¬ max best (R.mul best K) < entry := by
+  exact not_lt_of_ge (pass.trans (le_max_of_le_right
+    (R.mono (mul_le_mul_of_nonneg_right (min_le_right far best) hk))))
+
+/-- The existing conservative slab theorem extends through the stack
+    comparison. This concerns geometric hits in the shortened segment. -/
+theorem hit_retained (R : RoundingModel) (r : Ray) (b : Box) (K : ℝ)
+    (hd : ∀ i, r.d i ≠ 0) (htmin : 0 ≤ r.tmin)
+    (hu : 6 * R.u < 1) (hK : InflationOK R.u K) (hk : 0 ≤ K)
+    (hrange : SlabInRange R r b K) (hit : HitsBox r b) :
+    ¬ max r.tmax (R.mul r.tmax K) <
+      max (max (fpNear R r b 0) (fpNear R r b 1)) (max (fpNear R r b 2) r.tmin) := by
+  have pass := slab_no_false_miss R r b K hd htmin hu hK hrange hit
+  unfold fpSlab at pass
+  rw [← min_assoc] at pass
+  exact retained R K _ _ _ hk pass
+
+/-- Closest-hit result with the inflated stack rule. The entry may exceed
+    the returned primitive distance up to the same rounded far bound used
+    in the slab test. C1 still requires a conservative test for the leaf's
+    computed hit, including any error in the leaf itself. -/
+theorem run_root {B α : Type} {inside : α → B → Prop} {sub : B → B → Prop}
+    (F : Flat B α) (hw : F.WF inside sub)
+    (mono : ∀ p b b', inside p b' → sub b' b → inside p b)
+    (width blocks depth cap : ℕ) (shape : F.checkShape width blocks depth F.root = true)
+    (space : 1 + (width - 1) * depth ≤ cap)
+    (R : RoundingModel) (K : ℝ) (hk : 0 ≤ K)
+    (test : B → ℝ → Option ℝ) (isect : α → Option ℝ)
+    (order : List (CRef × ℝ) → List (CRef × ℝ)) (perm : ∀ l, (order l).Perm l)
+    (C1 : ∀ p b t best, inside p b → isect p = some t → t < best → (test b best).isSome)
+    (C2 : ∀ p b t best tn, test b best = some tn → inside p b → isect p = some t →
+      t < best → tn ≤ max t (R.mul t K))
+    (tmin tmax : ℝ) (lo : ∀ p ∈ F.denRef F.root, ∀ t, isect p = some t → tmin ≤ t) :
+    F.runBWith cap (fun best tn => decide (max best (R.mul best K) < tn)) test isect order
+      (F.visitsRef F.root + 1) [(F.root, tmin)] tmax =
+      some ((F.denRef F.root).foldl (Flat.step isect) tmax) := by
+  have fit := (F.checkShape_need _ _ _ _ shape).trans space
+  rw [F.runBWith_eq hw.idx cap _ test isect order perm _ _ _
+    (by intro e he; obtain rfl := List.mem_singleton.mp he; exact hw.1)
+    (by simp only [List.map_cons, List.map_nil, Flat.Good, List.length_nil, zero_add]
+        exact ⟨fit, trivial⟩)]
+  have keep : ∀ t best tn : ℝ, t < best → tn ≤ max t (R.mul t K) →
+      decide (max best (R.mul best K) < tn) = false := by
+    intro t best tn lt h
+    exact decide_eq_false (not_lt_of_ge (h.trans
+      (max_le_max lt.le (R.mono (mul_le_mul_of_nonneg_right lt.le hk)))))
+  have result := F.runWith_spec hw mono test isect order perm (fun t => max t (R.mul t K))
+    (fun best tn => decide (max best (R.mul best K) < tn)) keep C1 C2
+    (F.visitsRef F.root + 1) [(F.root,tmin)] tmax (by
+      intro e he
+      obtain rfl := List.mem_singleton.mp he
+      exact ⟨hw.1, fun p hp t ht _ => le_max_of_le_left (lo p hp t ht)⟩) (by simp)
+  simpa using result
+
+end LightRT.BVH.EntryPrune

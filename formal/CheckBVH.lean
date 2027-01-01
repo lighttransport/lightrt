@@ -13,6 +13,7 @@
      difference would be a box-test false miss, i.e. `C1` failing).
 -/
 import LightRT.BVH.Builder
+import LightRT.BVH.EntryPrune
 import LightRT.BVH.Check
 import LightRT.C.Ref
 
@@ -45,7 +46,8 @@ def runC (robust exactn : Bool) (tmax : UInt32) (G : Flat Box6 ℕ) (ids : ℕ �
   | 0, _, best, prim => (best, prim)
   | _ + 1, [], best, prim => (best, prim)
   | f + 1, (r, tn) :: st, best, prim =>
-    if leBits best tn then runC robust exactn tmax G ids tab rc f st best prim else
+    let prune := if robust && !exactn then EntryPrune.skip tn best else leBits best tn
+    if prune then runC robust exactn tmax G ids tab rc f st best prim else
     match r with
     | .leaf blk n =>
       let (b', p') := (G.leafPrims blk n).foldl (fun (b, p) s =>

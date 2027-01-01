@@ -82,7 +82,7 @@ theorem runT_eq_run (F : Flat B ι) (test : B → T → Option T) (blas : ι →
     match st with
     | [] => rfl
     | (r, tn) :: st =>
-      simp only [runT, run]
+      simp only [runT, run, runWith, decide_eq_true_eq]
       split_ifs
       · exact ih st best
       · cases r with
@@ -90,7 +90,7 @@ theorem runT_eq_run (F : Flat B ι) (test : B → T → Option T) (blas : ι →
           dsimp only
           have hf : (fun b i => blas i b) = (fun b i => (P i).foldl (step (isect i)) b) := by
             funext b i; exact hb i b
-          rw [leafPrims_flat2, fold_pairs, hf, ih]
+          rw [leafPrims_flat2, fold_pairs, hf, ih, run]
         | node i => exact ih _ best
 
 /-- `visits` depends only on the node lists. -/

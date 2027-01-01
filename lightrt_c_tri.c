@@ -1054,6 +1054,27 @@ static inline float tri_sphere_dist_f(const float *o, const float *d,
 #define TRI_PUSH_TN(tn, tmin) (tn)
 #endif
 #define TRI_SLAB_K 0x1.00000ap+0f /* 1 + 10u: Robust/Slab.lean ize_constant_sufficient */
+
+/* Keep the slab's inclusive, inflated far bound when popping triangle
+ * nodes. A rounded box entry can equal or slightly exceed best even when
+ * a leaf rounds below it. Only the leaf may update best, still strictly.
+ * EXN uses a separate lower-bound key, not the raw slab entry. */
+static inline int tri_raw_entry_pruned(float entry, float best) {
+#ifdef LRT_TRI_SLAB_INFLATE
+    return entry > tri_maxf(best, best * TRI_SLAB_K);
+#else
+    return entry >= best;
+#endif
+}
+
+static inline int tri_entry_pruned(float entry, float best) {
+#ifdef LRT_TRI_EXACT_NEAREST
+    return entry >= best;
+#else
+    return tri_raw_entry_pruned(entry, best);
+#endif
+}
+
 /* Per-axis slab entry: min(tl, th); under LRT_TRI_SLAB_ROBUST the operands are
  * swapped so a NaN plane (parallel ray on it) is dropped (see tri_slab_scalar). */
 #ifdef LRT_TRI_SLAB_ROBUST
@@ -7103,7 +7124,8 @@ static int tri_intersect_scalar(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (s->prim_kind == TRI_PRIM_TRI ? tri_entry_pruned(e.tnear, best_t)
+                                         : e.tnear >= best_t) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -8276,7 +8298,7 @@ static int tri_intersect_bvh4_sse(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -10228,7 +10250,7 @@ static inline void tri_pipe4_init(const lrt_tri_scene *s, tri_pipe4_state *st,
 static inline int tri_pipe4_step(const lrt_tri_scene *s, tri_pipe4_state *st) {
     while (st->sp > 0) {
         tri_stack_entry e = st->stack[--st->sp];
-        if (e.tnear >= st->best_t) continue; /* culled pops cost no turn */
+        if (tri_entry_pruned(e.tnear, st->best_t)) continue; /* culled pops cost no turn */
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -10775,7 +10797,7 @@ static int tri_intersect_bvh8_avx2(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -10986,7 +11008,7 @@ static int tri_intersect_bvh8q_avx2(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -11224,7 +11246,7 @@ static inline int tri_qleaf_occluded(const lrt_tri_scene *s, const lrt_tri8 *blk
         sp++;                                                                  \
         while (sp > 0) {                                                       \
             tri_stack_entry e = stack[--sp];                                  \
-            if (e.tnear >= best_t) continue;                                  \
+            if (tri_entry_pruned(e.tnear, best_t)) continue;                  \
             if (TRI_REF_IS_LEAF(e.ref)) {                                     \
                 uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref); \
                 const lrt_tri8 *blocks = (const lrt_tri8 *)s->blocks;         \
@@ -11347,7 +11369,7 @@ static inline void tri_pipe8_init(const lrt_tri_scene *s, tri_pipe8_state *st,
 static inline int tri_pipe8_step(const lrt_tri_scene *s, tri_pipe8_state *st) {
     while (st->sp > 0) {
         tri_stack_entry e = st->stack[--st->sp];
-        if (e.tnear >= st->best_t) continue;
+        if (tri_entry_pruned(e.tnear, st->best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -11937,7 +11959,7 @@ static int tri_intersect_bvh8_sve(const lrt_tri_scene *s, const lrt_ray *ray,
 
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref);
             uint32_t nblk = TRI_REF_NBLOCKS(e.ref);
@@ -12198,7 +12220,7 @@ static int tri_intersect_bvh16_sve(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
             const lrt_tri16 *blocks = (const lrt_tri16 *)s->blocks;
@@ -12342,7 +12364,7 @@ static int tri_intersect_bvh8q_sve(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= best_t) continue;
+        if (tri_entry_pruned(e.tnear, best_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
             const lrt_tri8 *blocks = (const lrt_tri8 *)s->blocks;
@@ -14864,7 +14886,7 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        if (e.tnear >= prune_t) continue;
+        if (tri_raw_entry_pruned(e.tnear, prune_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);
             for (uint32_t b = 0; b < nblk; b++) {

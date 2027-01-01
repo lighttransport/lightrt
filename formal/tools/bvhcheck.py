@@ -4,10 +4,11 @@
 Built with -DLRT_TRI_LEAF_BOX_EXACT every tree must pass `checkWF` (the hypothesis
 of `Check.checked_run_root` / `Flat.run_approx`), and the Lean mirror of the
 traversal loop (verified Ref.raySetup / Ref.slab) must reproduce the C scalar
-traversal bit for bit. Differences from brute force are reported, not failed:
-1-ulp tnear culling (run_approx) and the parallel-ray false miss
-(slab_parallel_false_miss) are known, proved behaviours of the default kernel.
+traversal bit for bit. Robust triangle builds must reproduce brute-force
+distances on this corpus, including the coplanar far-endpoint regression.
+Legacy builds without slab inflation report differences for comparison.
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +54,7 @@ def check_builder(dumper, checker):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", type=int, default=1, help="maximum concurrent dump and replay processes")
     ap.add_argument("--rays", type=int, default=200)
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--only-patho", action="store_true", help="run only the pathological scenes")
@@ -85,71 +87,80 @@ def main():
     bad = 0
     tot = {"rays": 0, "brute": 0, "miss": 0, "wf_plain_fail": 0, "trees": 0,
            "rob_miss": 0, "rob_brute": 0, "rob_simd": 0, "hq": 0}
-    for seed in range(1, a.seeds + 1):
-        for (n, q, w, g) in cfgs + hq:
-            for name in ("plain", "exact", "robust", "exactn"):
-                if (n, q, w, g) in hq and name not in ("plain", "robust"):
-                    continue
-                dump = subprocess.run([exe[name], str(seed), str(n), str(a.rays), str(q), str(w), str(g)],
-                                      check=True, capture_output=True).stdout
-                out = subprocess.run([chk], input=dump, check=True, capture_output=True).stdout.decode()
-                m = dict(re.findall(r"([\w/\-\(\)=]+?)=(\w+)", out.replace("\n", " ")))
-                wf = "checkWF=true" in out
-                rays = int(re.search(r"rays=(\d+)", out).group(1))
-                same = int(re.search(r"lean==C-scalar\(t,prim\)=(\d+)", out).group(1))
-                brute = int(re.search(r"t==brute=(\d+)", out).group(1))
-                miss = int(re.search(r" hit/miss-vs-brute=(\d+)", out).group(1))
-                smiss = int(re.search(r"dispatched-hit/miss-vs-brute=(\d+)", out).group(1))
-                if same != rays:
-                    print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: Lean mirror != C on {rays-same} rays")
+    def replay(case):
+        seed, (n, q, w, g), name = case
+        dump = subprocess.check_output([exe[name], str(seed), str(n), str(a.rays), str(q), str(w), str(g)])
+        check = subprocess.run([chk], input=dump, capture_output=True)
+        if check.returncode:
+            raise RuntimeError(f"{case}: {check.stderr.decode()}")
+        return check.stdout.decode()
+
+    cases = [(seed, cfg, name) for seed in range(1, a.seeds + 1) for cfg in cfgs + hq
+             for name in (("plain", "robust") if cfg in hq else ("plain", "exact", "robust", "exactn"))]
+    with ThreadPoolExecutor(max_workers=a.jobs) as pool:
+        for idx, (case, out) in enumerate(zip(cases, pool.map(replay, cases)), 1):
+            seed, (n, q, w, g), name = case
+            if idx % 10 == 0:
+                print(f"Replayed {idx}/{len(cases)} builds", flush=True)
+            wf = "checkWF=true" in out
+            rays = int(re.search(r"rays=(\d+)", out).group(1))
+            same = int(re.search(r"lean==C-scalar\(t,prim\)=(\d+)", out).group(1))
+            brute = int(re.search(r"t==brute=(\d+)", out).group(1))
+            miss = int(re.search(r" hit/miss-vs-brute=(\d+)", out).group(1))
+            smiss = int(re.search(r"dispatched-hit/miss-vs-brute=(\d+)", out).group(1))
+            if name == "robust" and (brute != rays or smiss):
+                print(f"FAIL {case}: robust closest-hit differs from brute force")
+                bad += 1
+            if same != rays:
+                print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: Lean mirror != C on {rays-same} rays")
+                bad += 1
+            full = int(re.search(r"\(t,prim\)==C-dispatched=(\d+)", out).group(1))
+            aC, aD, aB, unc = map(int, re.search(
+                r"anyhit lean==C-scalar=(\d+) lean==C-dispatched=(\d+) lean==brute=(\d+) uncovered-hits=(\d+)", out).groups())
+            if aC != rays:
+                print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit Lean runAny != C scalar on {rays-aC} rays")
+                bad += 1
+            need = int(re.search(r"stack need=(\d+)", out).group(1))
+            tot["need"] = max(tot.get("need", 0), need)
+            bound = int(re.search(r"stackBound=(\d+)", out).group(1))
+            if need > bound or bound > 1 + (w - 1) * 96:
+                print(f"FAIL stack need {need}, depth bound {bound}, width {w}")
+                bad += 1
+            if need > 1024:
+                print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: stack need {need} > TRI_STACK_SIZE")
+                bad += 1
+            key = ("hq_" + name) if (n, q, w, g) in hq else name
+            st = tot.setdefault("any_" + key, [0, 0, 0, 0])
+            st[0] += rays; st[1] += rays - aD; st[2] += rays - aB; st[3] += unc
+            if name in ("robust", "exactn") and (aB != rays or aD != rays or unc):
+                print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit vs brute {rays-aB}, "
+                      f"vs SIMD {rays-aD}, uncovered hits {unc}")
+                bad += 1
+            if (n, q, w, g) in hq:
+                tot["hq"] += 1
+                continue
+            if name == "exactn":
+                tot["exn"] = tot.get("exn", 0) + 1
+                if brute != rays or full != rays or not wf:
+                    print(f"FAIL seed={seed} cfg={(n,q,w,g)}: exact-nearest != brute on {rays-brute} rays "
+                          f"(SIMD!=scalar {rays-full}, wf={wf})")
                     bad += 1
-                full = int(re.search(r"\(t,prim\)==C-dispatched=(\d+)", out).group(1))
-                aC, aD, aB, unc = map(int, re.search(
-                    r"anyhit lean==C-scalar=(\d+) lean==C-dispatched=(\d+) lean==brute=(\d+) uncovered-hits=(\d+)", out).groups())
-                if aC != rays:
-                    print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit Lean runAny != C scalar on {rays-aC} rays")
+                continue
+            if name == "robust":
+                tot["rob_miss"] += miss; tot["rob_brute"] += rays - brute
+                if full != rays:
+                    print(f"FAIL seed={seed} cfg={(n,q,w,g)}: SIMD != scalar on {rays-full} rays under LRT_TRI_BITEXACT")
                     bad += 1
-                need = int(re.search(r"stack need=(\d+)", out).group(1))
-                tot["need"] = max(tot.get("need", 0), need)
-                bound = int(re.search(r"stackBound=(\d+)", out).group(1))
-                if need > bound or bound > 1 + (w - 1) * 96:
-                    print(f"FAIL stack need {need}, depth bound {bound}, width {w}")
+                if not wf:
+                    print(f"FAIL seed={seed} cfg={(n,q,w,g)}: checkWF false (robust)"); bad += 1
+            if name == "exact":
+                tot["trees"] += 1; tot["rays"] += rays
+                tot["brute"] += rays - brute; tot["miss"] += miss; tot["smiss"] = tot.get("smiss", 0) + smiss
+                if not wf:
+                    print(f"FAIL seed={seed} cfg={(n,q,w,g)}: checkWF false with LRT_TRI_LEAF_BOX_EXACT")
                     bad += 1
-                if need > 1024:
-                    print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: stack need {need} > TRI_STACK_SIZE")
-                    bad += 1
-                key = ("hq_" + name) if (n, q, w, g) in hq else name
-                st = tot.setdefault("any_" + key, [0, 0, 0, 0])
-                st[0] += rays; st[1] += rays - aD; st[2] += rays - aB; st[3] += unc
-                if name in ("robust", "exactn") and (aB != rays or aD != rays or unc):
-                    print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit vs brute {rays-aB}, "
-                          f"vs SIMD {rays-aD}, uncovered hits {unc}")
-                    bad += 1
-                if (n, q, w, g) in hq:
-                    tot["hq"] += 1
-                    continue
-                if name == "exactn":
-                    tot["exn"] = tot.get("exn", 0) + 1
-                    if brute != rays or full != rays or not wf:
-                        print(f"FAIL seed={seed} cfg={(n,q,w,g)}: exact-nearest != brute on {rays-brute} rays "
-                              f"(SIMD!=scalar {rays-full}, wf={wf})")
-                        bad += 1
-                    continue
-                if name == "robust":
-                    tot["rob_miss"] += miss; tot["rob_brute"] += rays - brute
-                    if full != rays:
-                        print(f"FAIL seed={seed} cfg={(n,q,w,g)}: SIMD != scalar on {rays-full} rays under LRT_TRI_BITEXACT")
-                        bad += 1
-                    if not wf:
-                        print(f"FAIL seed={seed} cfg={(n,q,w,g)}: checkWF false (robust)"); bad += 1
-                if name == "exact":
-                    tot["trees"] += 1; tot["rays"] += rays
-                    tot["brute"] += rays - brute; tot["miss"] += miss; tot["smiss"] = tot.get("smiss", 0) + smiss
-                    if not wf:
-                        print(f"FAIL seed={seed} cfg={(n,q,w,g)}: checkWF false with LRT_TRI_LEAF_BOX_EXACT")
-                        bad += 1
-                elif not wf:
-                    tot["wf_plain_fail"] += 1
+            elif not wf:
+                tot["wf_plain_fail"] += 1
     print(f"{tot['trees']} C-built BVHs x {a.rays} rays: Lean traversal == C scalar on all; "
           f"checkWF true on all with LRT_TRI_LEAF_BOX_EXACT (false on {tot['wf_plain_fail']} without); "
           f"{tot['brute']} rays differ from brute force ({tot['miss']} hit/miss, rest <= few-ulp t; SIMD path {tot.get('smiss', 0)} hit/miss); "

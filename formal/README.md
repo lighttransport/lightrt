@@ -48,3 +48,29 @@ These proofs cover the mathematical split and collapse rules. The C
 implementation, dump decoding and the mapping from IDs to geometry still
 need independent checks. ID coverage alone does not certify clipped
 spatial boxes. The driver checks per-ray coverage for those scenes.
+
+## Closest-hit stack comparisons
+
+For CPU triangle traversal with slab inflation, a queued raw entry is
+discarded only when it is strictly greater than
+`max(best, fl(best * TRI_SLAB_K))`. The leaf still accepts only
+`tmin ≤ t < best`. In the coplanar regression (seed 1, 500 triangles,
+SAH BVH4, scene 3, ray 42 counting from one), the box entry rounds to
+one while a leaf returns the binary32 word `0x3f7ffffe`. Comparing the
+entry directly against one used to discard that leaf. Exact-nearest
+traversal retains its separate lower-bound key comparison.
+
+`Flat.runWith_spec` and `Flat.runBWith_eq` separate the pop policy from
+the leaf test. `BVH/EntryPrune.lean` proves that a box passing the inflated
+slab test at the current distance survives the pop. Its `run_root` theorem
+uses the checked builder shape and capacity. It assumes containment,
+conservative box decisions for computed leaf hits and an entry bounded
+by the inflated hit distance. The geometric slab theorem alone cannot
+establish these conditions for arbitrary rounded triangle hits or clipped
+spatial references.
+
+Run `python3 tools/bvhcheck.py --jobs 4` to replay up to four builds
+concurrently. The default is one. Robust MT distances and the Woop
+single-hit and first multi-hit distances are regression checks on the
+test vectors. The optional high-precision path uses separate arithmetic
+and its disagreement count is diagnostic.
