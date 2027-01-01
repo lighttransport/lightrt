@@ -131,4 +131,108 @@ theorem run_root {B α : Type} {inside : α → B → Prop} {sub : B → B → P
       exact ⟨hw.1, fun p hp t ht _ => le_max_of_le_left (lo p hp t ht)⟩) (by simp)
   simpa using result
 
+set_option maxHeartbeats 2000000 in
+/-- Under gradual underflow the projected area is one subnormal unit,
+    but the weighted depth rounds to zero. A 32u incumbent expansion
+    loses this accepted hit both at the slab and on the stack. -/
+theorem guard_counterexample :
+    let o : Fin 3 → Ref.F := fun _ => 0
+    let d : Fin 3 → Ref.F := ![0, 0, 0x3f800000]
+    let a : Fin 3 → Ref.F := ![0, 0, 0x3e800000]
+    let b : Fin 3 → Ref.F := ![0, 0x1a800000, 0x3e800000]
+    let c : Fin 3 → Ref.F := ![0x1a000000, 0, 0x3e800000]
+    let lo : Fin 3 → Ref.F := ![0xbf800000, 0xbf800000, 0x3e800000]
+    let hi : Fin 3 → Ref.F := ![0x3f800000, 0x3f800000, 0x3e800000]
+    let best : Ref.F := 0x3e000000
+    let guard := addBits best (mulBits best 0x36000000)
+    let rc := Ref.raySetup o d 0
+    Ref.woop o d a b c 0 best = some (0, 0, 0) ∧
+    Ref.slabRobust rc lo hi 0x3f800000 = (true, 0x3e800000) ∧
+    (Ref.slabRobust rc lo hi guard).1 = false ∧
+    skip 0x3e800000 guard = true := by
+  decide +kernel
+
+/-- Raw slab test with the original segment limit, independent of the
+    incumbent. The two inputs are the reduced near and far slab values. -/
+noncomputable def segmentTest (R : RoundingModel) (K tmax : ℝ) (near far : ℝ) : Option ℝ :=
+  if near ≤ R.mul (min far tmax) K then some near else none
+
+/-- A fixed-segment traversal needs no error bound relating the leaf
+    distance to the entry. Only coverage by the original segment test
+    is required. The leaf oracle already rejects out-of-segment hits. -/
+theorem segment_root {B α : Type} {inside : α → B → Prop} {sub : B → B → Prop}
+    (F : Flat B α) (hw : F.WF inside sub)
+    (mono : ∀ p b b', inside p b' → sub b' b → inside p b)
+    (width blocks depth cap : ℕ) (shape : F.checkShape width blocks depth F.root = true)
+    (space : 1 + (width - 1) * depth ≤ cap)
+    (R : RoundingModel) (K : ℝ) (hk : 0 ≤ K)
+    (tmin tmax : ℝ) (seg : tmin ≤ tmax) (near far : B → ℝ)
+    (isect : α → Option ℝ)
+    (order : List (CRef × ℝ) → List (CRef × ℝ)) (perm : ∀ l, (order l).Perm l)
+    (cover : ∀ p b t, inside p b → isect p = some t →
+      near b ≤ R.mul (min (far b) tmax) K) :
+    F.runBWith cap (fun _ tn => decide (max tmax (R.mul tmax K) < tn))
+      (fun b _ => segmentTest R K tmax (near b) (far b)) isect order
+      (F.visitsRef F.root + 1) [(F.root, tmin)] tmax =
+      some ((F.denRef F.root).foldl (Flat.step isect) tmax) := by
+  have fit := (F.checkShape_need _ _ _ _ shape).trans space
+  rw [F.runBWith_eq hw.idx cap _ _ isect order perm _ _ _
+    (by intro e he; obtain rfl := List.mem_singleton.mp he; exact hw.1)
+    (by simp only [List.map_cons, List.map_nil, Flat.Good, List.length_nil, zero_add]
+        exact ⟨fit, trivial⟩)]
+  have result := F.runWith_spec hw mono
+    (fun b _ => segmentTest R K tmax (near b) (far b)) isect order perm
+    (fun _ => max tmax (R.mul tmax K))
+    (fun _ tn => decide (max tmax (R.mul tmax K) < tn))
+    (fun _ _ _ _ h => decide_eq_false (not_lt_of_ge h))
+    (by intro p b t _ hp ht _; simp [segmentTest, cover p b t hp ht])
+    (by
+      intro p b t _ tn h hp ht _
+      have pass := cover p b t hp ht
+      simp [segmentTest, pass] at h
+      subst tn
+      exact le_of_not_gt (retained R K _ _ _ hk pass))
+    (F.visitsRef F.root + 1) [(F.root,tmin)] tmax (by
+      intro e he
+      obtain rfl := List.mem_singleton.mp he
+      exact ⟨hw.1, fun _ _ _ _ _ => le_max_of_le_left seg⟩) (by simp)
+  simpa using result
+
+/-- For fixed segment tests and pops there is a single candidate list
+    independent of ALL leaf outcomes and initial incumbents. Even a fuel
+    or stack failure (none) is independent of them. No geometric coverage,
+    entry-to-hit bound, or tree well-formedness assumption is needed. -/
+theorem fixed_candidates {B α T : Type} [LinearOrder T] (F : Flat B α) (cap : ℕ)
+    (skipKey : T → Bool) (box : B → Option T)
+    (order : List (CRef × T) → List (CRef × T)) (fuel : ℕ) (st : List (CRef × T)) :
+    ∃ ps : Option (List α), ∀ (isect : α → Option T) (best : T),
+      F.runBWith cap (fun _ => skipKey) (fun b _ => box b) isect order fuel st best =
+        ps.map (fun xs => xs.foldl (Flat.step isect) best) := by
+  induction fuel generalizing st with
+  | zero => exact ⟨none, fun _ _ => rfl⟩
+  | succ fuel ih =>
+    match st with
+    | [] => exact ⟨some [], fun _ _ => rfl⟩
+    | (r, tn) :: st =>
+      cases h : skipKey tn with
+      | true =>
+        obtain ⟨ps, hp⟩ := ih st
+        exact ⟨ps, fun i b => by simpa only [Flat.runBWith, h, ↓reduceIte] using hp i b⟩
+      | false =>
+        cases r with
+        | leaf blk n =>
+          obtain ⟨ps, hp⟩ := ih st
+          refine ⟨ps.map (F.leafPrims blk n ++ ·), ?_⟩
+          intro i b
+          simp [Flat.runBWith, h, hp, Option.map_map, Function.comp_def, List.foldl_append]
+        | node j =>
+          let ys := (F.children j).filterMap fun c => (box c.1).map (c.2, ·)
+          by_cases full : cap < st.length + ys.length
+          · unfold ys at full
+            exact ⟨none, fun _ _ => by simp [Flat.runBWith, h, full]⟩
+          · obtain ⟨ps, hp⟩ := ih (order ys ++ st)
+            refine ⟨ps, fun i b => ?_⟩
+            unfold ys at full hp
+            simpa [Flat.runBWith, h, full] using hp i b
+
 end LightRT.BVH.EntryPrune

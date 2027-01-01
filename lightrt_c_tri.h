@@ -25,6 +25,8 @@
  *                           touching a box at an edge or corner (Robust/Slab).
  *                           CPU triangle stack pops keep this margin for raw
  *                           slab keys. The leaf far endpoint stays open.
+ *                           Raw CPU Woop keys use the original segment for
+ *                           slab tests and pops, even after a closer hit.
  *                           (opt out: -DLRT_TRI_NO_SLAB_INFLATE)
  *  LRT_TRI_LEAF_BOX_EXACT : node boxes exactly contain the stored triangles
  *                           (opt out: -DLRT_TRI_NO_LEAF_BOX_EXACT)

@@ -1053,20 +1053,28 @@ static inline float tri_sphere_dist_f(const float *o, const float *d,
 #define TRI_CULL_T(best, tmax) (best)
 #define TRI_PUSH_TN(tn, tmin) (tn)
 #endif
-/* A Woop distance already rounded by the leaf can lie below the plane
- * of a coplanar sibling. Allow 32u of relative slack when using it as
- * a search limit, capped by the original segment. This is a heuristic
- * for raw slab keys, not the dominant-axis proof used by EXACT_NEAREST.
- * All triangle tests still compare strictly against the unmodified best. */
-static inline float tri_search_limit(const lrt_tri_scene *s, float best, float tmax) {
-#if defined(LRT_TRI_WATERTIGHT_TRI) && defined(LRT_TRI_SLAB_INFLATE) && !defined(LRT_TRI_EXACT_NEAREST)
-    if (s->wblk && best < tmax)
-        return tri_minf(tmax, best + fabsf(best) * 0x1p-19f);
+/* Keep the original segment for raw Woop box tests and queued entries.
+ * Even an inflated incumbent can hide a smaller computed hit when the
+ * weighted depth underflows (EntryPrune.guard_counterexample). The
+ * strict incumbent comparison stays in the leaf (EntryPrune.segment_root). */
+static inline float tri_raw_search_limit(const lrt_tri_scene *s, float best, float tmax) {
+#if defined(LRT_TRI_WATERTIGHT_TRI) && defined(LRT_TRI_SLAB_INFLATE)
+    if (s->wblk) return tmax;
 #else
     (void)s;
     (void)tmax;
 #endif
     return best;
+}
+
+static inline float tri_search_limit(const lrt_tri_scene *s, float best, float tmax) {
+#ifdef LRT_TRI_EXACT_NEAREST
+    (void)s;
+    (void)tmax;
+    return best; /* dominant-axis key */
+#else
+    return tri_raw_search_limit(s, best, tmax);
+#endif
 }
 
 #define TRI_SLAB_K 0x1.00000ap+0f /* 1 + 10u: Robust/Slab.lean ize_constant_sufficient */
@@ -14918,7 +14926,7 @@ static size_t tri_intersect_n_impl(const lrt_tri_scene *s, const lrt_ray *ray,
     sp++;
     while (sp > 0) {
         tri_stack_entry e = stack[--sp];
-        float search_t = tri_search_limit(s, prune_t, ray->tmax);
+        float search_t = tri_raw_search_limit(s, prune_t, ray->tmax);
         if (tri_raw_entry_pruned(e.tnear, search_t)) continue;
         if (TRI_REF_IS_LEAF(e.ref)) {
             uint32_t blk0 = TRI_REF_BLOCK(e.ref), nblk = TRI_REF_NBLOCKS(e.ref);

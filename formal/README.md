@@ -26,15 +26,6 @@ MiniC, the logic files and `c2lean.py` were ported from tinygltf's `formal/` (MI
 
 ## BVH builder checks
 
-With slab inflation enabled, raw Woop traversal allows an extra 32u
-relative margin after a hit, capped at the original ray endpoint.
-Child slab tests and queued entries use this limit. Triangle tests
-keep the original strict comparison. The forced-scalar replay caught
-a five-ulp error on a coplanar ray without this guard. The
-`searchLimit` lemmas prove the interval bounds and agreement with the
-rounded expression for representable incumbents in the rounding model.
-The size of the margin is empirical. Exact-nearest keeps its own key.
-
 Run `python3 tools/bvhcheck.py` from this directory. The dump includes
 the original triangle count after scene generation, the spatial-split
 policy and the reported wide depth. The validator checks preorder node
@@ -62,7 +53,8 @@ spatial boxes. The driver checks per-ray coverage for those scenes.
 
 For CPU triangle traversal with slab inflation, a queued raw entry is
 discarded only when it is strictly greater than
-`max(best, fl(best * TRI_SLAB_K))`. The leaf still accepts only
+`max(limit, fl(limit * TRI_SLAB_K))`. Raw Woop traversal uses the
+original ray endpoint as the limit. MT uses the current best. The leaf still accepts only
 `tmin ≤ t < best`. In the coplanar regression (seed 1, 500 triangles,
 SAH BVH4, scene 3, ray 42 counting from one), the box entry rounds to
 one while a leaf returns the binary32 word `0x3f7ffffe`. Comparing the
@@ -77,6 +69,21 @@ conservative box decisions for computed leaf hits and an entry bounded
 by the inflated hit distance. The geometric slab theorem alone cannot
 establish these conditions for arbitrary rounded triangle hits or clipped
 spatial references.
+
+For raw Woop keys, `guard_counterexample` refutes the old 32u relative
+margin in binary32. With gradual underflow the projected area is one
+subnormal unit and the weighted depth at 1/4 rounds to zero. An earlier
+hit at 1/8 then hides a smaller computed hit. `wtcheck` reproduces this
+in BVH4 and BVH8 for single-hit and multi-hit queries.
+
+With inflation enabled these walks use the original segment for child
+tests and raw stack keys. This can cost more node visits. In the bounded
+closest-hit model `fixed_candidates` proves that candidate enumeration
+is independent of leaf outcomes. Given original segment coverage and
+the usual tree and capacity invariants, `segment_root` proves the same
+distance as folding over all leaves without any bound on the error in
+their returned distances. This does not guarantee geometric accuracy
+of a rounded hit or coverage by the original segment.
 
 Run `python3 tools/bvhcheck.py --jobs 4` to replay up to four builds
 concurrently. The default is one. Robust MT distances and the Woop

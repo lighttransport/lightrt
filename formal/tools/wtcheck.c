@@ -481,6 +481,31 @@ static void leaf_fuzz_sve(int W, int iters) {
 }
 #endif
 
+#if defined(LRT_TRI_SLAB_INFLATE) && !defined(LRT_TRI_EXACT_NEAREST)
+/* EntryPrune.guard_counterexample, with an earlier hit in another
+ * child. The far group's determinant is the smallest subnormal. */
+static int underflow_hit(int width) {
+    float vertices[9 * 32];
+    const float near_tri[] = {-1,-1,.125f, 0,1,.125f, 1,-1,.125f};
+    const float far_tri[] = {0,0,.25f, 0,0x1p-74f,.25f, 0x1p-75f,0,.25f};
+    for (int i = 0; i < 32; ++i)
+        memcpy(vertices + 9*i, i < 16 ? near_tri : far_tri, sizeof near_tri);
+    lrt_tri_build_options opts = {LRT_TRI_BUILD_DEFAULT, (lrt_tri_layout)width, 1, 1};
+    lrt_tri_scene *s = lrt_tri_scene_build(vertices, 32, &opts, NULL);
+    if (!s) return 1;
+    lrt_ray ray = {{0,0,0}, 0, {0,0,1}, 1};
+    lrt_hit hit, first;
+    int found = lrt_tri_intersect1(s, &ray, &hit);
+    size_t n = lrt_tri_intersect_n(s, &ray, &first, 1);
+    int bad = TRI_REF_IS_LEAF(s->root) || !found || hit.t != 0 || hit.prim_id < 16 ||
+              n != 1 || first.t != 0 || first.prim_id < 16;
+    if (bad) fprintf(stderr, "underflow width=%d single=%g multi=%g\n",
+                     width, found ? hit.t : -1, n ? first.t : -1);
+    lrt_tri_scene_free(s);
+    return bad;
+}
+#endif
+
 int main(int argc, char **argv) {
     int seeds = argc > 1 ? atoi(argv[1]) : 2;
     int nrays = argc > 2 ? atoi(argv[2]) : 3000;
@@ -536,6 +561,12 @@ int main(int argc, char **argv) {
 #if LRT_TRI_HAS_AVX2 || LRT_TRI_HAS_SVE
     endpoints |= hp_endpoints(8, 1);
     endpoints |= hp_endpoints(8, 16);
+#endif
+#if defined(LRT_TRI_SLAB_INFLATE) && !defined(LRT_TRI_EXACT_NEAREST)
+    endpoints |= underflow_hit(4);
+#if LRT_TRI_HAS_AVX2
+    endpoints |= underflow_hit(8);
+#endif
 #endif
     int bad = endpoints || hp_miss || hp_distance ||
               leaf_bad_blk || trav_bad || occ_bad || batch_bad || persist_bad || src_bad || reader_bad || exn_bad;
