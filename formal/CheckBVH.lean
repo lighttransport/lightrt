@@ -41,34 +41,32 @@ def insRev : List (CRef × Ref.F) → CRef × Ref.F → List (CRef × Ref.F)
   | e :: rest, x => if ltBits x.2 e.2 then e :: insRev rest x else x :: e :: rest
 
 /-- Lean mirror of `tri_intersect_scalar` (prim-id tracking, bit-level). -/
-def runC (robust exactn : Bool) (tmax : UInt32) (G : Flat Box6 ℕ) (ids : ℕ → UInt32) (tab : ℕ → Option UInt32) (rc : Ref.RayCtx) :
+def runC (robust exactn woop : Bool) (tmax : UInt32) (G : Flat Box6 ℕ) (ids : ℕ → UInt32) (tab : ℕ → Option UInt32) (rc : Ref.RayCtx) :
     ℕ → List (CRef × Ref.F) → Ref.F → UInt32 → Ref.F × UInt32
   | 0, _, best, prim => (best, prim)
   | _ + 1, [], best, prim => (best, prim)
   | f + 1, (r, tn) :: st, best, prim =>
-    let prune := if robust && !exactn then EntryPrune.skip tn best else leBits best tn
-    if prune then runC robust exactn tmax G ids tab rc f st best prim else
+    let prune := if robust && !exactn then EntryPrune.skip tn (if woop then tmax else best) else leBits best tn
+    if prune then runC robust exactn woop tmax G ids tab rc f st best prim else
     match r with
     | .leaf blk n =>
       let (b', p') := (G.leafPrims blk n).foldl (fun (b, p) s =>
         match tab s with
         | some t => if !(leBits b t) then (t, ids s) else (b, p)
         | none => (b, p)) (best, prim)
-      runC robust exactn tmax G ids tab rc f st b' p'
+      runC robust exactn woop tmax G ids tab rc f st b' p'
     | .node i =>
       let hits := (G.children i).foldl (fun acc c =>
         let lo : Fin 3 → Ref.F := fun k => c.1[k.val]!
         let hi : Fin 3 → Ref.F := fun k => c.1[k.val + 3]!
-        let tb := if exactn then tmax else best
+        let tb := if exactn || (robust && woop) then tmax else best
         let (ok, tnear) := if robust then Ref.slabRobust rc lo hi tb else Ref.slab rc lo hi tb
         if ok then insRev acc (c.2, if exactn then rc.tmin else tnear) else acc) []
-      runC robust exactn tmax G ids tab rc f (hits.reverse ++ st) best prim
+      runC robust exactn woop tmax G ids tab rc f (hits.reverse ++ st) best prim
 
-/-- Every (slot, box path from the root) pair: the SBVH coverage witness. -/
-def paths (G : Flat Box6 ℕ) : ℕ → CRef → List Box6 → List (ℕ × List Box6)
-  | 0, _, _ => []
-  | _ + 1, .leaf blk n, bs => (G.leafPrims blk n).map (·, bs)
-  | f + 1, .node i, bs => (G.children i).flatMap fun c => paths G f c.2 (c.1 :: bs)
+def insideW (tri : ℕ → Array UInt32) (p : ℕ) (b : Box6) : Bool :=
+  (List.range 3).all fun k => (List.range 3).all fun j =>
+    inQ (q b[k]!) (q (tri p)[3*j+k]!) (q b[k+3]!)
 
 /-- tri_collapse allocates each node before its children and tri_emit_leaf
     consumes consecutive blocks. Check the cursors before unfolding denRef,
@@ -94,8 +92,9 @@ def main : IO Unit := do
   let nB := hdr[7]!.toNat!
   let robust := hdr.getD 9 "0" == "1"
   let exactn := hdr.getD 11 "0" == "1"
-  unless hdr.length == 18 && hdr[12]! == "INPUTS" && hdr[14]! == "SPATIAL" &&
+  unless hdr.length == 20 && hdr[18]! == "WOOP" && hdr[12]! == "INPUTS" && hdr[14]! == "SPATIAL" &&
       hdr[16]! == "DEPTH" do throw (IO.userError "missing builder metadata")
+  let woop := hdr[19]! == "1"
   let inputs := hdr[13]!.toNat!
   let spatial := hdr[15]! == "1"
   let depth := hdr[17]!.toNat!
@@ -125,7 +124,18 @@ def main : IO Unit := do
   unless G.checkIDs (fun s => (ids s).toNat) inputs spatial do
     throw (IO.userError "reachable IDs disagree with builder input")
   IO.println s!"builder inputs={inputs} depth={depth} stackBound={1+(W-1)*depth}"
-  let wf := G.checkWF (insideQ tri) subQ
+  let start := 1 + nN + nB
+  if woop then
+    let mut src : Array (Array UInt32) := #[]
+    for j in List.range inputs do
+      let row := lines[start+j]?.getD []
+      unless row.head? == some "V" && row.length == 10 do
+        throw (IO.userError "bad source row")
+      src := src.push ((row.drop 1).map hexU).toArray
+    unless G.checkCopies (fun s => (ids s).toNat) tri src do
+      throw (IO.userError "Woop vertex mismatch")
+  let inside := if woop then insideW tri else insideQ tri
+  let wf := G.checkWF inside subQ
   -- per-check diagnostics on failure
   let mut badLeaf := 0
   let mut badSub := 0
@@ -134,13 +144,13 @@ def main : IO Unit := do
     for c in G.children i do
       match c.2 with
       | .leaf blk n => for p in G.leafPrims blk n do
-          if !insideQ tri p c.1 then
+          if !inside p c.1 then
             badLeaf := badLeaf + 1
             if badLeaf ≤ 3 then
               let t := tri p
               for k in List.range 3 do
                 let v0 := (q t[k]!).getD 0
-                let cs := [v0, v0 + (q t[3+k]!).getD 0, v0 + (q t[6+k]!).getD 0]
+                let cs := if woop then [v0,(q t[3+k]!).getD 0,(q t[6+k]!).getD 0] else [v0, v0 + (q t[3+k]!).getD 0, v0 + (q t[6+k]!).getD 0]
                 let lo := (q c.1[k]!).getD 0
                 let hi := (q c.1[k+3]!).getD 0
                 for x in cs do
@@ -149,8 +159,8 @@ def main : IO Unit := do
       | .node j =>
         if !(decide (i < j) && decide (j < nN)) then badIdx := badIdx + 1
         for c' in G.children j do if !subQ c'.1 c.1 then badSub := badSub + 1
+  unless badIdx == 0 do throw (IO.userError "invalid child indices")
   let reach := G.denRef root
-  let pths := paths G (nN + 2) root []
   let mut rays := 0
   let mut agreeC := 0
   let mut agreeS := 0
@@ -165,9 +175,12 @@ def main : IO Unit := do
   let mut anyD := 0
   let mut anyB := 0
   let mut uncovered := 0
-  let mut i := 1 + nN + nB
+  let mut i := start + (if woop then inputs else 0)
   let fuel := G.visitsRef root + 1
-  while i + 1 < lines.size do
+  while i < lines.size do
+    unless i+1 < lines.size && lines[i]!.head? == some "R" && lines[i]!.length == 17 &&
+        lines[i+1]!.head? == some "T" && lines[i+1]!.length == 1+nB*W do
+      throw (IO.userError "invalid ray or hit table")
     let R := (lines[i]!.drop 1)
     let T := (lines[i + 1]!.drop 1)
     i := i + 2
@@ -179,7 +192,7 @@ def main : IO Unit := do
       | some "-" => none
       | some x => some (hexU x)
       | none => none
-    let (bt, bp) := runC robust exactn w[7]! G ids tab rc fuel [(root, rc.tmin)] w[7]! 0xffffffff
+    let (bt, bp) := runC robust exactn woop w[7]! G ids tab rc fuel [(root, rc.tmin)] w[7]! 0xffffffff
     let res : Nat × UInt32 × UInt32 := if bp == 0xffffffff then (0, 0, bp) else (1, bt, bp)
     let cS : Nat × UInt32 × UInt32 := (R[8]!.toNat!, hexU R[9]!, hexU R[10]!)
     let cV : Nat × UInt32 × UInt32 := (R[11]!.toNat!, hexU R[12]!, hexU R[13]!)
@@ -207,11 +220,10 @@ def main : IO Unit := do
     if anyL == oS then anyC := anyC + 1 else IO.eprintln s!"ray {rays+1}: any-hit lean {anyL} C {oS}"
     if anyL == oD then anyD := anyD + 1
     if anyL == anyBr then anyB := anyB + 1
-    -- coverage hypothesis of `runAny_cover_root`/`run_cover`: each hitting primitive
-    -- has a reference whose whole box path passes the test
-    for P in (reach.filter hitp).map ids |>.eraseDups do
-      if !(pths.any fun (s, bs) => ids s == P && hitp s && bs.all test0) then
-        uncovered := uncovered + 1
+    -- Every computed hit must have a passing copy with the same ID and distance.
+    let accepted := fun s => if hitp s then tab s else none
+    unless G.checkCoverage (fun s => (ids s).toNat) accepted test0 (depth+1) do
+      uncovered := uncovered + 1
     rays := rays + 1
     if res == cS then agreeC := agreeC + 1
     else IO.eprintln s!"ray {rays}: lean {res} C {cS}"
@@ -230,4 +242,4 @@ def main : IO Unit := do
   IO.println s!"W={W} nodes={nN} blocks={nB} reachable={reach.length} checkWF={wf} (bad leaf={badLeaf} sub={badSub} idx={badIdx})"
   IO.println s!"rays={rays} hits={hits} lean==C-scalar(t,prim)={agreeC} t==C-dispatched={agreeS} (t,prim)==C-dispatched={fullS} dispatched-hit/miss-vs-brute={missS} t==brute={agreeBrute} hit/miss-vs-brute={missB} max-ulp(t-brute)={maxUlpB} max-ulp(scalar-dispatched)={maxUlpS}"
   IO.println s!"stack need={G.needRef root}"
-  IO.println s!"anyhit lean==C-scalar={anyC} lean==C-dispatched={anyD} lean==brute={anyB} uncovered-hits={uncovered}"
+  IO.println s!"anyhit lean==C-scalar={anyC} lean==C-dispatched={anyD} lean==brute={anyB} uncovered-rays={uncovered}"

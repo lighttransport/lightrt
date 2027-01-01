@@ -17,6 +17,8 @@
 #ifndef LIGHTRT_C_TRI_H
 #define LIGHTRT_C_TRI_H
 
+/* Optional LRT_TRI_EARLY_TMIN stops scalar, SSE BVH4 and AVX2 BVH8
+ * closest-hit walks at the inclusive lower endpoint. See formal/README.md. */
 /* Robustness defaults (see formal/PLAN.md M7). All are on unless opted out:
  *  LRT_TRI_SLAB_ROBUST    : no false miss for rays lying on a slab plane
  *                           (opt out: -DLRT_TRI_NO_SLAB_ROBUST)

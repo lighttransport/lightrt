@@ -134,7 +134,8 @@ theorem run_root {B α : Type} {inside : α → B → Prop} {sub : B → B → P
 set_option maxHeartbeats 2000000 in
 /-- Under gradual underflow the projected area is one subnormal unit,
     but the weighted depth rounds to zero. A 32u incumbent expansion
-    loses this accepted hit both at the slab and on the stack. -/
+    loses this accepted hit both at the slab and on the stack. Even
+    an original segment ending at best excludes the computed hit. -/
 theorem guard_counterexample :
     let o : Fin 3 → Ref.F := fun _ => 0
     let d : Fin 3 → Ref.F := ![0, 0, 0x3f800000]
@@ -148,6 +149,7 @@ theorem guard_counterexample :
     let rc := Ref.raySetup o d 0
     Ref.woop o d a b c 0 best = some (0, 0, 0) ∧
     Ref.slabRobust rc lo hi 0x3f800000 = (true, 0x3e800000) ∧
+    (Ref.slabRobust rc lo hi best).1 = false ∧
     (Ref.slabRobust rc lo hi guard).1 = false ∧
     skip 0x3e800000 guard = true := by
   decide +kernel
@@ -234,5 +236,23 @@ theorem fixed_candidates {B α T : Type} [LinearOrder T] (F : Flat B α) (cap : 
             refine ⟨ps, fun i b => ?_⟩
             unfold ys at full hp
             simpa [Flat.runBWith, h, full] using hp i b
+
+/-- Once a leaf reaches the inclusive lower endpoint, the full
+    remaining candidate sequence cannot improve its distance. -/
+theorem floor_stop {α T : Type} [LinearOrder T] (isect : α → Option T)
+    (lo : T) (valid : ∀ p t, isect p = some t → lo ≤ t)
+    (done rest : List α) (start : T)
+    (atFloor : done.foldl (Flat.step isect) start = lo) :
+    (done ++ rest).foldl (Flat.step isect) start = lo := by
+  rw [List.foldl_append, atFloor]
+  induction rest with
+  | nil => rfl
+  | cons p ps ih =>
+    have h : Flat.step isect lo p = lo := by
+      unfold Flat.step
+      cases e : isect p with
+      | none => rfl
+      | some t => exact min_eq_left (valid p t e)
+    rw [List.foldl_cons, h, ih]
 
 end LightRT.BVH.EntryPrune

@@ -377,6 +377,9 @@ formal:
 	formal/.lake/wtcheck 2 3000
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -DLRT_TRI_FORCE_SCALAR -o formal/.lake/wtcheck_scalar formal/tools/wtcheck.c -lm -lpthread
 	formal/.lake/wtcheck_scalar 2 3000
+	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -DLRT_TRI_EARLY_TMIN -o formal/.lake/wtcheck_floor formal/tools/wtcheck.c -lm -lpthread
+	formal/.lake/wtcheck_floor --bench-floor
+	formal/.lake/wtcheck_floor 2 3000
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -DLRT_TRI_WATERTIGHT_TRI -DLRT_TRI_EXACT_NEAREST -o formal/.lake/wtcheck_exn formal/tools/wtcheck.c -lm -lpthread
 	formal/.lake/wtcheck_exn 2 3000
 	$(CC) -O1 -ffp-contract=off -msse4.1 -mavx2 -mfma -w -I. -o formal/.lake/mtcheck formal/tools/mtcheck.c -lm -lpthread

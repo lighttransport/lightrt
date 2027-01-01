@@ -4,11 +4,12 @@
  * scalar traversal `tri_intersect_scalar`. All floats are hex bit patterns.
  *   usage: bvhdump <seed> <ntris> <nrays> <quality 0|1|2> <layout 4|8> <scene 0=soup|1=grid|2=all vertices identical|3=coplanar overlap>
  * Output:
- *   W <width> ROOT <ref> NODES <n> BLOCKS <b> ROBUST <r> EXACTN <e> INPUTS <n> SPATIAL <s> DEPTH <d>
+ *   W <width> ROOT <ref> NODES <n> BLOCKS <b> ROBUST <r> EXACTN <e> INPUTS <n> SPATIAL <s> DEPTH <d> WOOP <w>
  *   N <nchildren> {lo0 lo1 lo2 hi0 hi1 hi2 ref}*           (per node)
  *   B {v0x v0y v0z e1x e1y e1z e2x e2y e2z id}*width       (per block)
+ *   V {xyz}*3 per original triangle in Woop mode (B uses vertices there)
  *   R o0 o1 o2 tmin d0 d1 d2 tmax  hit t prim  hitS tS primS
- *   T {t|-}*(b*width)        per ray: tri_isect_lane(t_best=+inf) per slot
+ *   T {t|-}*(b*width)        per ray: tri_isect_lane_s(t_best=+inf) per slot
  * `hitS..` is the dispatched (SIMD) lrt_tri_intersect1 for comparison. */
 #include "../../lightrt_c_tri.c"
 #include <stdio.h>
@@ -71,7 +72,14 @@ int main(int argc, char **argv) {
     int grid = atoi(argv[6]);
     float *v;
     int hf = grid == 1 || grid == 3; /* rays come from above a y = const layer */
-    if (grid == 2) { /* pathological: every vertex at one point (all degenerate) */
+    if (grid == 4) { /* EntryPrune.guard_counterexample at the original endpoint */
+        v = malloc(sizeof(float) * 9 * n);
+        for (size_t i = 0; i < n; ++i) {
+            float z = i < n/2 ? .25f : .5f;
+            float t[] = {0,0,z, 0,0x1p-74f,z, 0x1p-75f,0,z};
+            memcpy(v+9*i, t, sizeof t);
+        }
+    } else if (grid == 2) { /* pathological: every vertex at one point (all degenerate) */
         v = malloc(sizeof(float) * 9 * n);
         for (size_t i = 0; i < 9 * n; i++) v[i] = 0.5f;
     } else if (grid == 3) { /* pathological: n distinct triangles overlapping in one plane */
@@ -128,9 +136,14 @@ int main(int argc, char **argv) {
 #else
     int exactn = 0;
 #endif
-    printf("W %d ROOT %08x NODES %u BLOCKS %u ROBUST %d EXACTN %d INPUTS %zu SPATIAL %d DEPTH %u\n",
+    int woop = 0;
+#ifdef LRT_TRI_WATERTIGHT_TRI
+    if (!s->wblk) return 1;
+    woop = 1;
+#endif
+    printf("W %d ROOT %08x NODES %u BLOCKS %u ROBUST %d EXACTN %d INPUTS %zu SPATIAL %d DEPTH %u WOOP %d\n",
            W, s->root, s->node_count, s->block_count, robust, exactn, n,
-           quality == LRT_TRI_BUILD_HQ, s->stats.max_depth);
+           quality == LRT_TRI_BUILD_HQ, s->stats.max_depth, woop);
     for (uint32_t i = 0; i < s->node_count; i++) {
         const float *lo[3], *hi[3]; const uint32_t *ch; uint32_t nc;
         if (W == 4) { const lrt_bvh4_node *nd = &s->nodes4[i];
@@ -151,11 +164,20 @@ int main(int argc, char **argv) {
     for (uint32_t b = 0; b < s->block_count; b++) {
         const float *f = tri_block_floats(s->blocks, b, W);
         const uint32_t *ids = (const uint32_t *)(f + 9 * W);
+#ifdef LRT_TRI_WATERTIGHT_TRI
+        f = s->wblk + (size_t)b * 10 * W;
+        if (memcmp(ids, f + 9 * W, W * sizeof *ids)) return 1;
+#endif
         printf("B");
         for (int l = 0; l < W; l++) {
             for (int q = 0; q < 9; q++) printf(" %08x", fb(f[q * W + l]));
             printf(" %08x", ids[l]);
         }
+        printf("\n");
+    }
+    if (woop) for (size_t i = 0; i < n; ++i) {
+        printf("V");
+        for (int k = 0; k < 9; ++k) printf(" %08x", fb(v[9*i+k]));
         printf("\n");
     }
     for (int r = 0; r < nrays; r++) {
@@ -172,6 +194,7 @@ int main(int argc, char **argv) {
         if (r % 7 == 3) { ray.dir[0] = 0.0f; ray.org[0] = tgt[0]; }
         if (r % 11 == 5) { ray.dir[0] = 0.0f; ray.dir[2] = 0.0f; ray.org[0] = tgt[0]; ray.org[2] = tgt[2]; }
         ray.tmin = 0.0f; ray.tmax = (r % 5 == 1) ? 1.0f : 1e30f;
+        if (grid == 4) ray = (lrt_ray){{0,0,0}, 0, {0,0,1}, .125f};
         lrt_hit h1, h2;
         int k1 = tri_intersect_scalar(s, &ray, &h1);
         int k2 = lrt_tri_intersect1(s, &ray, &h2);
@@ -187,7 +210,7 @@ int main(int argc, char **argv) {
             const uint32_t *ids = (const uint32_t *)(f + 9 * W);
             for (int l = 0; l < W; l++) {
                 float t, u, vv;
-                if (ids[l] != LRT_TRI_NO_HIT && tri_isect_lane(f, W, l, &rc, INFINITY, &t, &u, &vv))
+                if (ids[l] != LRT_TRI_NO_HIT && tri_isect_lane_s(s, f, W, l, &rc, INFINITY, &t, &u, &vv))
                     printf(" %08x", fb(t));
                 else printf(" -");
             }

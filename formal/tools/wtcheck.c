@@ -21,6 +21,7 @@
  */
 #include "../../lightrt_c_tri.c"
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 
 #ifndef LRT_TRI_WATERTIGHT_TRI
@@ -506,7 +507,38 @@ static int underflow_hit(int width) {
 }
 #endif
 
+/* Deliberately overlapping layers. tmin=0 is the control, tmin=1
+ * admits the first layer exactly at the inclusive lower endpoint. */
+static int floor_bench(int width) {
+    float v[512 * 9];
+    for (int i = 0; i < 512; ++i) {
+        float z = 1 + i * 0x1p-9f;
+        float tri[] = {-1,-1,z, 0,1,z, 1,-1,z};
+        memcpy(v + i*9, tri, sizeof tri);
+    }
+    lrt_tri_build_options opts = {LRT_TRI_BUILD_DEFAULT, (lrt_tri_layout)width, 1, 1};
+    lrt_tri_scene *s = lrt_tri_scene_build(v, 512, &opts, NULL);
+    if (!s) return 1;
+    int bad = 0;
+    for (int lower = 0; lower <= 1; ++lower) {
+        lrt_ray ray = {{0,0,0}, (float)lower, {0,0,1}, 3};
+        clock_t start = clock();
+        for (int i = 0; i < 20000; ++i) {
+            ray.org[0] = (float)(i % 128) * 0x1p-9f;
+            lrt_hit hit;
+            if (!lrt_tri_intersect1(s, &ray, &hit) || hit.t != 1 || hit.prim_id != 0)
+                bad = 1;
+        }
+        printf("width=%d tmin=%d ns/ray=%.1f errors=%d\n", width, lower,
+               1e9 * (clock()-start) / CLOCKS_PER_SEC / 20000, bad);
+    }
+    lrt_tri_scene_free(s);
+    return bad;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--bench-floor"))
+        return floor_bench(4) || floor_bench(8);
     int seeds = argc > 1 ? atoi(argv[1]) : 2;
     int nrays = argc > 2 ? atoi(argv[2]) : 3000;
     for (int seed = 1; seed <= seeds; seed++) {

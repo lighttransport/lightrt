@@ -44,10 +44,22 @@ reference, understated depth and a skewed split with three levels left.
   the primitive multiset and containment and keeps children strictly below
   the binary root in height. The choice of surface-area heuristic is free.
 
-These proofs cover the mathematical split and collapse rules. The C
-implementation, dump decoding and the mapping from IDs to geometry still
-need independent checks. ID coverage alone does not certify clipped
-spatial boxes. The driver checks per-ray coverage for those scenes.
+The Woop dump carries all nine original vertex words per input. For every
+live slot, including spatial copies, `checkCopies` checks those words at
+the stored ID. `input_coverage` combines this check with ID coverage and
+a per-ray certificate. Every computed input hit has a reference with
+the same ID and distance whose entire box path passes. This permits
+clipped copies on other paths. The theorem assumes valid node indices
+and the same leaf function on the stored words. Dump decoding and the
+C per-slot results are trusted. The checks validate individual builder
+outputs and do not prove the C implementation correct for all inputs.
+
+Unconditional original segment coverage is false. In
+`EntryPrune.guard_counterexample` the ray can end at 1/8, before the
+box at 1/4, while the leaf returns zero. The driver requires the
+checker to flag this ray on both BVH4 and BVH8. The normal robust and
+Woop replay sets require zero uncovered rays. The driver also rejects
+a one-bit vertex mutation and swapped source rows.
 
 ## Closest-hit stack comparisons
 
@@ -90,6 +102,21 @@ concurrently. The default is one. Robust MT distances and the Woop
 single-hit and first multi-hit distances are regression checks on the
 test vectors. The optional high-precision path uses separate arithmetic
 and its disagreement count is diagnostic.
+
+## Lower-endpoint early exit
+
+`-DLRT_TRI_EARLY_TMIN` enables an optional closest-hit exit after a
+leaf in scalar, SSE BVH4 and AVX2 BVH8 traversal. `EntryPrune.floor_stop`
+proves the distance is unchanged for any remaining candidate list with
+accepted distances at least tmin. Strict leaf comparisons preserve the
+first winner at a tie. Multi-hit queries must still collect other hits.
+
+Build `tools/wtcheck.c` with the flags in its header, using `-O2`, with
+and without the option. Run both binaries with `--bench-floor` for
+20,000 rays at each endpoint over 512 overlapping layers. The benchmark
+checks the winner and distance and reports CPU time. The control rays
+start below the first layer and pay for the extra comparison. The
+option stays off by default.
 
 ## FP64 triangle traversal
 

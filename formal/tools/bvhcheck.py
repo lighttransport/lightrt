@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 FORMAL = os.path.join(ROOT, "formal")
 
-def check_builder(dumper, checker):
+def check_builder(dumper, checker, woop):
     subprocess.run([dumper, "--depth-test"], check=True)
 
     def run(rows, error=None):
@@ -49,7 +49,20 @@ def check_builder(dumper, checker):
     tree = dump(128)
     run(tree)
     run([re.sub(r"DEPTH [0-9]+", "DEPTH 0", tree[0]), *tree[1:]], "invalid preorder")
-    print("builder depth, leaf root, allocation and input-ID regressions passed")
+    rows = subprocess.check_output([woop, "1", "2", "0", "1", "4", "0"],
+                                   text=True).splitlines(keepends=True)
+    run(rows)
+    words = rows[1].split()
+    words[1] = f"{int(words[1], 16) ^ 1:08x}"
+    run([rows[0], " ".join(words) + "\n", *rows[2:]], "Woop vertex mismatch")
+    run([rows[0], rows[1], rows[3], rows[2]], "Woop vertex mismatch")
+    # The known failure of unconditional segment coverage must be detected.
+    for width in ("4", "8"):
+        tiny = subprocess.check_output([woop, "1", "32", "1", "1", width, "4"])
+        probe = subprocess.run([checker], input=tiny, capture_output=True, check=True)
+        if b"uncovered-rays=1" not in probe.stdout or b"anyhit lean==C-scalar=1" not in probe.stdout:
+            raise RuntimeError(f"BVH{width} failed to detect original segment underflow")
+    print("builder depth, allocation, ID, vertex and segment regressions passed")
 
 
 def main():
@@ -61,9 +74,7 @@ def main():
     a = ap.parse_args()
     tmp = tempfile.mkdtemp()
     exe = {}
-    # The Lean mirror (checkbvh) models the Moller-Trumbore leaf, so every variant
-    # opts out of the default watertight leaf; that one is checked by wtcheck.c.
-    variants = (("plain", ["-DLRT_TRI_NO_SLAB_ROBUST", "-DLRT_TRI_NO_LEAF_BOX_EXACT", "-DLRT_TRI_NO_BITEXACT", "-DLRT_TRI_NO_WATERTIGHT_TRI"]),
+    variants = (("woop", []), ("plain", ["-DLRT_TRI_NO_SLAB_ROBUST", "-DLRT_TRI_NO_LEAF_BOX_EXACT", "-DLRT_TRI_NO_BITEXACT", "-DLRT_TRI_NO_WATERTIGHT_TRI"]),
                 ("exact", ["-DLRT_TRI_NO_SLAB_ROBUST", "-DLRT_TRI_LEAF_BOX_EXACT", "-DLRT_TRI_NO_BITEXACT", "-DLRT_TRI_NO_WATERTIGHT_TRI"]),
                 ("robust", ["-DLRT_TRI_LEAF_BOX_EXACT", "-DLRT_TRI_SLAB_ROBUST", "-DLRT_TRI_BITEXACT", "-DLRT_TRI_NO_WATERTIGHT_TRI"]),
                 ("exactn", ["-DLRT_TRI_LEAF_BOX_EXACT", "-DLRT_TRI_SLAB_ROBUST", "-DLRT_TRI_BITEXACT",
@@ -75,7 +86,7 @@ def main():
                                os.path.join(HERE, "bvhdump.c"), "-lm", "-lpthread"])
     subprocess.check_call(["lake", "build", "checkbvh"], cwd=FORMAL, stdout=subprocess.DEVNULL)
     chk = os.path.join(FORMAL, ".lake", "build", "bin", "checkbvh")
-    check_builder(exe["robust"], chk)
+    check_builder(exe["robust"], chk, exe["woop"])
     # (ntris, quality, layout, scene): LBVH/SAH x BVH4/BVH8 x soup/heightfield
     cfgs = [(400, 0, 4, 0), (500, 1, 4, 0), (1000, 1, 4, 1), (800, 0, 8, 1), (800, 1, 8, 0)]
     hq = [(600, 2, 4, 1), (600, 2, 4, 0)]
@@ -96,7 +107,7 @@ def main():
         return check.stdout.decode()
 
     cases = [(seed, cfg, name) for seed in range(1, a.seeds + 1) for cfg in cfgs + hq
-             for name in (("plain", "robust") if cfg in hq else ("plain", "exact", "robust", "exactn"))]
+             for name in (("plain", "robust", "woop") if cfg in hq else ("plain", "exact", "robust", "exactn", "woop"))]
     with ThreadPoolExecutor(max_workers=a.jobs) as pool:
         for idx, (case, out) in enumerate(zip(cases, pool.map(replay, cases)), 1):
             seed, (n, q, w, g), name = case
@@ -108,7 +119,9 @@ def main():
             brute = int(re.search(r"t==brute=(\d+)", out).group(1))
             miss = int(re.search(r" hit/miss-vs-brute=(\d+)", out).group(1))
             smiss = int(re.search(r"dispatched-hit/miss-vs-brute=(\d+)", out).group(1))
-            if name == "robust" and (brute != rays or smiss):
+            if rays != a.rays:
+                raise RuntimeError(f"{case}: missing replay rays")
+            if name in ("robust", "woop") and (brute != rays or smiss):
                 print(f"FAIL {case}: robust closest-hit differs from brute force")
                 bad += 1
             if same != rays:
@@ -116,7 +129,7 @@ def main():
                 bad += 1
             full = int(re.search(r"\(t,prim\)==C-dispatched=(\d+)", out).group(1))
             aC, aD, aB, unc = map(int, re.search(
-                r"anyhit lean==C-scalar=(\d+) lean==C-dispatched=(\d+) lean==brute=(\d+) uncovered-hits=(\d+)", out).groups())
+                r"anyhit lean==C-scalar=(\d+) lean==C-dispatched=(\d+) lean==brute=(\d+) uncovered-rays=(\d+)", out).groups())
             if aC != rays:
                 print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit Lean runAny != C scalar on {rays-aC} rays")
                 bad += 1
@@ -132,10 +145,15 @@ def main():
             key = ("hq_" + name) if (n, q, w, g) in hq else name
             st = tot.setdefault("any_" + key, [0, 0, 0, 0])
             st[0] += rays; st[1] += rays - aD; st[2] += rays - aB; st[3] += unc
-            if name in ("robust", "exactn") and (aB != rays or aD != rays or unc):
+            if name in ("robust", "exactn", "woop") and (aB != rays or aD != rays or unc):
                 print(f"FAIL seed={seed} cfg={(n,q,w,g)} {name}: any-hit vs brute {rays-aB}, "
-                      f"vs SIMD {rays-aD}, uncovered hits {unc}")
+                      f"vs SIMD {rays-aD}, uncovered rays {unc}")
                 bad += 1
+            if name == "woop":
+                if full != rays or (not wf and (n, q, w, g) not in hq):
+                    print(f"FAIL {case}: Woop SIMD mismatch or invalid object tree")
+                    bad += 1
+                continue
             if (n, q, w, g) in hq:
                 tot["hq"] += 1
                 continue
@@ -168,11 +186,11 @@ def main():
           f"{tot['hq']} SBVH trees: Lean traversal == C scalar; "
           f"exact-nearest: t == brute force (and SIMD == scalar) on all rays of {tot.get('exn', 0)} trees")
     print(f"stack: max need over all trees {tot.get('need', 0)} <= TRI_STACK_SIZE 1024 (runAnyB_root hypothesis)")
-    for k in ("plain", "exact", "robust", "exactn", "hq_plain", "hq_robust"):
+    for k in ("plain", "exact", "robust", "exactn", "hq_plain", "hq_robust", "woop", "hq_woop"):
         if "any_" + k in tot:
             r_, d_, b_, u_ = tot["any_" + k]
             print(f"any-hit [{k}]: {r_} rays, Lean runAny == C scalar on all; != SIMD {d_}, != brute {b_}, "
-                  f"hits without a covering box path {u_}")
+                  f"rays missing a covering box path {u_}")
     sys.exit(1 if bad else 0)
 
 if __name__ == "__main__":

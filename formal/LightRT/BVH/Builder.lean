@@ -107,4 +107,78 @@ theorem runAnyB_inputs {inside : α → B → Prop} {sub : B → B → Prop} (F 
   apply Bool.eq_iff_iff.mpr
   simp only [List.any_eq_true, F.checkIDs_mem id count spatial ids, List.mem_range]
 
+/-- Slots with an entirely passing box path. Fuel exhaustion never adds a
+    witness. Clipped copies of one triangle can follow different paths. -/
+def passing (F : Flat B α) (test : B → Bool) : ℕ → CRef → List α
+  | 0, _ => []
+  | _+1, .leaf b n => F.leafPrims b n
+  | f+1, .node i => (F.children i).flatMap fun c =>
+    if test c.1 then F.passing test f c.2 else []
+
+theorem passing_good (F : Flat B α) (hw : F.WFidx) (test : B → Bool)
+    (fuel : ℕ) (r : CRef) (valid : ∀ j, r = .node j → j < F.nodes.length)
+    (p : α) (hp : p ∈ F.passing test fuel r) :
+    F.goodRef (fun _ b => test b = true) p r := by
+  induction fuel generalizing r with
+  | zero => simp [passing] at hp
+  | succ f ih =>
+    cases r with
+    | leaf b n => exact hp
+    | node i =>
+      have hi := valid i rfl
+      rw [passing, List.mem_flatMap] at hp
+      obtain ⟨c, hc, hp⟩ := hp
+      split at hp
+      · exact (goodN_iff hw _ _ hi).mpr
+          ⟨c, hc, by assumption, ih c.2 (fun j h => (hw.2 i hi c hc j h).2) hp⟩
+      · simp at hp
+
+/-- Check every live copy against the original input geometry. -/
+def checkCopies {V : Type} [DecidableEq V] (F : Flat B α) (id : α → ℕ)
+    (stored : α → V) (src : Array V) : Bool :=
+  (F.denRef F.root).all fun p => decide (src[id p]? = some (stored p))
+
+theorem input_copy {V : Type} [DecidableEq V] (F : Flat B α) (id : α → ℕ)
+    (stored : α → V) (src : Array V) (spatial : Bool)
+    (ids : F.checkIDs id src.size spatial = true)
+    (copies : F.checkCopies id stored src = true) (i : ℕ) (hi : i < src.size) :
+    ∃ p ∈ F.denRef F.root, id p = i ∧ stored p = src[i] := by
+  obtain ⟨p,hp,rfl⟩ := List.mem_map.mp ((F.checkIDs_mem id _ _ ids i).mpr hi)
+  have h := List.all_eq_true.mp copies p hp
+  exact ⟨p,hp,rfl,by simpa [hi, eq_comm] using h⟩
+
+/-- A passing copy must have the same ID and computed distance. -/
+def checkCoverage {T : Type} [DecidableEq T] (F : Flat B α) (id : α → ℕ)
+    (hit : α → Option T) (test : B → Bool) (fuel : ℕ) : Bool :=
+  let live := F.passing test fuel F.root
+  (F.denRef F.root).all fun p => match hit p with
+    | none => true
+    | some t => live.any fun q => decide (id q = id p ∧ hit q = some t)
+
+theorem coverage_good {T : Type} [DecidableEq T] (F : Flat B α) (hw : F.WFidx)
+    (id : α → ℕ) (hit : α → Option T) (test : B → Bool) (fuel : ℕ)
+    (ok : F.checkCoverage id hit test fuel = true)
+    (p : α) (hp : p ∈ F.denRef F.root) (t : T) (ht : hit p = some t) :
+    ∃ q, id q = id p ∧ hit q = some t ∧ F.goodRef (fun _ b => test b = true) q F.root := by
+  have h := List.all_eq_true.mp ok p hp
+  simp only [ht, List.any_eq_true, decide_eq_true_eq] at h
+  obtain ⟨q,hq,he,hv⟩ := h
+  exact ⟨q,he,hv,F.passing_good hw test fuel _ hw.1 q hq⟩
+
+/-- Combine input fidelity with the per-ray certificate. A clipped
+    reference need not pass if a copy gives the same input hit. -/
+theorem input_coverage {V T : Type} [DecidableEq V] [DecidableEq T]
+    (F : Flat B α) (hw : F.WFidx) (id : α → ℕ) (stored : α → V)
+    (src : Array V) (spatial : Bool) (ids : F.checkIDs id src.size spatial = true)
+    (copies : F.checkCopies id stored src = true) (leaf : V → Option T)
+    (test : B → Bool) (fuel : ℕ)
+    (ok : F.checkCoverage id (leaf ∘ stored) test fuel = true)
+    (i : ℕ) (hi : i < src.size) (t : T) (hit : leaf src[i] = some t) :
+    ∃ q, id q = i ∧ leaf (stored q) = some t ∧
+      F.goodRef (fun _ b => test b = true) q F.root := by
+  obtain ⟨p,hp,hid,geom⟩ := F.input_copy id stored src spatial ids copies i hi
+  obtain ⟨q,hq,ht,path⟩ := F.coverage_good hw id _ test fuel ok p hp t
+    (by simp only [Function.comp_apply, geom, hit])
+  exact ⟨q,hq.trans hid,ht,path⟩
+
 end LightRT.BVH.Flat

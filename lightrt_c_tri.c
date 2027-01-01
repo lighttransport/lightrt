@@ -7350,6 +7350,10 @@ static int tri_intersect_scalar(const lrt_tri_scene *s, const lrt_ray *ray,
                     }
                 }
             }
+#ifdef LRT_TRI_EARLY_TMIN
+            /* No later accepted distance can beat the inclusive lower endpoint. */
+            if (best_t == rc.tmin) break;
+#endif
             continue;
         }
 
@@ -8344,6 +8348,10 @@ static int tri_intersect_bvh4_sse(const lrt_tri_scene *s, const lrt_ray *ray,
                 tri_block_isect_sse(&blocks[blk0 + b], &sc, &best_t, &best_u,
                                     &best_v, &best_prim);
             }
+#ifdef LRT_TRI_EARLY_TMIN
+            /* No later accepted distance can beat the inclusive lower endpoint. */
+            if (best_t == rc.tmin) break;
+#endif
             continue;
         }
 
@@ -10845,6 +10853,10 @@ static int tri_intersect_bvh8_avx2(const lrt_tri_scene *s, const lrt_ray *ray,
                 tri_block_isect_avx(&blocks[blk0 + b], &ac, &best_t, &best_u,
                                     &best_v, &best_prim);
             }
+#ifdef LRT_TRI_EARLY_TMIN
+            /* No later accepted distance can beat the inclusive lower endpoint. */
+            if (best_t == rc.tmin) break;
+#endif
             continue;
         }
 
